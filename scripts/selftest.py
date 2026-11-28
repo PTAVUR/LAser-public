@@ -272,6 +272,8 @@ def main() -> int:
                       "BAD_ARGS"))
     case("路线程序目录缺失时给 ROUTE_MISSING")(
         lambda: _code(_route_missing(tmp), "ROUTE_MISSING"))
+    case("城市没有火车站时给 NO_STATION，提示先搜附近站")(
+        lambda: _ok(_route_no_station(tmp)))
     case("只加载一次，不重复 exec 模块")(lambda: _ok(_route_load_once()))
     case("打包后仍按 ext/route 定位数据")(lambda: _ok(_route_frozen_paths()))
     case("路线结构化输出：直连")(lambda: _ok(_route_rows_direct()))
@@ -802,6 +804,15 @@ def _route_ctx(tmp: Path, route_home: Path | None = None) -> ToolContext:
 def _route_missing(tmp: Path):
     return REG.call("route_plan", {"from_station": "北京", "to_station": "上海"},
                     _route_ctx(tmp, tmp / "no_route_program"))
+
+
+def _route_no_station(tmp: Path) -> bool:
+    """舟山目前没有火车站；工具应当先返回 NO_STATION，而不是让模型原样重试。"""
+    r = REG.call("route_plan", {"from_station": "宁波", "to_station": "舟山"},
+                 _route_ctx(tmp))
+    return (r.error_code == "NO_STATION"
+            and "web_search" in (r.error or "")
+            and "附近" in (r.error or ""))
 
 
 def _route_load_once() -> bool:

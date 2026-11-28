@@ -92,6 +92,14 @@ class TravelPlanArgs(BaseModel):
         default="",
         description="出发城市。必须来自用户的明确表述；用户没说就留空，不要自己猜",
     )
+    from_station: str = Field(
+        default="",
+        description="可选：离出发城市最近的火车站。城市没有火车站时，先用 web_search 找到再填",
+    )
+    to_station: str = Field(
+        default="",
+        description="可选：离目的地城市最近的火车站。城市没有火车站时，先用 web_search 找到再填",
+    )
     date: str = Field(default="", description="出发日期 YYYY-MM-DD，留空按今天")
     days: int = Field(default=2, ge=1, le=15, description="玩几天，默认 2 天")
     preferences: list[str] = Field(
@@ -160,7 +168,8 @@ def _route_task(ctx: ToolContext, planner, args: TravelPlanArgs,
     try:
         # 走缓存：改天数/改偏好时起终点没变，没必要把同一个 OD 再枚举一遍
         routes, age = _route().cached_search(
-            planner, args.from_city, args.to_city, 0, args.max_transfers,
+            planner, args.from_station or args.from_city,
+            args.to_station or args.to_city, 0, args.max_transfers,
             # 预算和墙钟都收紧：路线程序按候选站逐个探测，放开了能跑好几分钟。
             # 旅行计划只要 2~3 个像样的方案，不需要把全网换乘点都试一遍。
             budget=55, on_fetch=on_fetch,
@@ -435,6 +444,8 @@ def _travel_plan(
     ctx: ToolContext,
     to_city: str,
     from_city: str = "",
+    from_station: str = "",
+    to_station: str = "",
     date: str = "",
     days: int = 2,
     preferences: list[str] | None = None,
@@ -470,7 +481,10 @@ def _travel_plan(
             date_note = f"你给的 {day} 已经过去了，这次按今天 {today} 算"
             day = today
     args = TravelPlanArgs(
-        to_city=to_city, from_city=from_city, date=day.isoformat(), days=days,
+        to_city=to_city, from_city=from_city,
+        from_station=(from_station or "").strip(),
+        to_station=(to_station or "").strip(),
+        date=day.isoformat(), days=days,
         preferences=[str(p).strip() for p in (preferences or []) if str(p).strip()],
         max_transfers=max_transfers, include_flights=include_flights, timeout_s=timeout_s,
     )
@@ -486,6 +500,29 @@ def _travel_plan(
         planner = rt.planner_module(ctx.cfg)
     except (FileNotFoundError, ImportError) as e:
         return ToolResult(ok=False, error_code="ROUTE_MISSING", error=str(e))
+
+    # 城市没有火车站时，别把城市名直接丢给路线程序空跑一轮；让模型先搜附近站。
+    for side, label, name in (
+        ("from", "出发地", args.from_station or args.from_city),
+        ("to", "目的地", args.to_station or args.to_city),
+    ):
+        try:
+            stations = planner.resolve(name)[0]
+        except Exception:  # noqa: BLE001 —— 站名库不可用时按原路径继续
+            continue
+        if not stations:
+            field = "from_station" if side == "from" else "to_station"
+            return ToolResult(
+                ok=False,
+                error_code="NO_STATION",
+                error=(
+                    f"{label}「{name}」没有查到火车站。请先用 web_search 搜索"
+                    f"「{name} 附近 火车站」或「{name} 附近 高铁站」，把最近的站名填到"
+                    f" travel_plan 的 `{field}`，并在回答中说明用了附近站；"
+                    "如果搜不到，直接问用户最近的火车站，不要用同一个城市名反复调用。"
+                ),
+                data={"side": side, "city": name},
+            )
 
     q = _queries(args.to_city, args.preferences, day)
     ctx.emit({"type": "notice", "level": "info",
@@ -613,7 +650,8 @@ TOOLS = [
         name="travel_plan",
         description=(
             "旅行计划：给出发地、目的地、日期与偏好，并发做三件事 —— 查铁路/空铁路线、"
-            "搜当地景点与美食、整理天气穿衣与注意事项，最后出一份可预览的行程单"
+            "搜当地景点与美食、整理天气穿衣与注意事项，最后出一份可预览的行程单。"
+            "城市没有火车站时，先用 web_search 找最近站，填 from_station / to_station"
         ),
         category="net",
         args_model=TravelPlanArgs,

@@ -6,9 +6,10 @@
 1. **不改原程序**。路线程序原样放在 `ext/route/`，这里按文件路径 import 它的
    `planner.py`，调 `search_routes()` / `check_route()` 拿结构化数据 ——
    不去解析它的 stdout。文本解析在换行、编码、进度行上一碰就碎。
-2. **不进 exe**。planner 会把 cache/ 和 data/ 写在**自己所在目录**，塞进 PyInstaller
-   的临时解压目录等于每次启动都白干。所以它始终是程序旁边的一个文件夹，
-   路径可由 `.env` 的 `ROUTE_HOME` 改。
+2. **代码可以随 exe 释放，但数据/缓存必须落在可写目录**。planner 会把 cache/ 和
+   data/ 写在**自己所在目录**；`app/skills.py` 首次启动会把 exe 内的 ext/route 代码
+   释放到 exe 旁边，再让 planner 在这里生成数据。直接让 planner 在 PyInstaller
+   临时解压目录里跑，退出就白干。路径可由 `.env` 的 `ROUTE_HOME` 改。
 3. **它要联网**。查询会访问 12306 与火车票网，所以 `network=True`，走执行器的授权门；
    工具内部不再自作主张放行。
 
@@ -254,8 +255,14 @@ def _render_html(title: str, meta: str, rows: list[dict]) -> str:
 
 # ---------- 工具本体 ----------
 class RoutePlanArgs(BaseModel):
-    from_station: str = Field(min_length=1, description="出发车站或城市，如 北京南 / 上海")
-    to_station: str = Field(min_length=1, description="到达车站或城市，如 上海虹桥 / 杭州")
+    from_station: str = Field(
+        min_length=1,
+        description="出发车站或城市，如 北京南 / 上海。城市名先用 web_search 确认有无火车站；没有就换附近站",
+    )
+    to_station: str = Field(
+        min_length=1,
+        description="到达车站或城市，如 上海虹桥 / 杭州。城市名先用 web_search 确认有无火车站；没有就换附近站",
+    )
     min_transfers: int = Field(default=0, ge=0, le=4, description="最少换乘次数，默认 0")
     max_transfers: int = Field(default=2, ge=0, le=4, description="最多换乘次数，默认 2；只要直达就填 0")
     top: int = Field(default=5, ge=1, le=15, description="返回几条方案，默认 5")
@@ -303,6 +310,29 @@ def _route_plan(
         planner = planner_module(ctx.cfg)
     except (FileNotFoundError, ImportError) as e:
         return ToolResult(ok=False, error_code="ROUTE_MISSING", error=str(e))
+
+    # 站/城市预检：没有火车站的城市直接交给 planner，会只得到一条“没路线”，
+    # 模型很容易把同一句再问一遍。这里先明确告诉它：换附近站，别再原样重试。
+    def _resolved_stations(name: str):
+        try:
+            return planner.resolve(name)[0]
+        except Exception:  # noqa: BLE001 —— 站名库暂时不可用时不拦路，继续走原查询
+            return None
+
+    for side, label, name in (("from", "出发地", frm), ("to", "目的地", to)):
+        stations = _resolved_stations(name)
+        if stations is not None and not stations:
+            return ToolResult(
+                ok=False,
+                error_code="NO_STATION",
+                error=(
+                    f"{label}「{name}」没有查到火车站。请先用 web_search 搜索"
+                    f"「{name} 附近 火车站」或「{name} 附近 高铁站」，把最近的站名"
+                    f"传给 route_plan，并在回答中说明「{name} 没有火车站，我用了附近的站」；"
+                    "如果搜不到，直接问用户最近的火车站，不要用同一个城市名反复调用。"
+                ),
+                data={"side": side, "city": name},
+            )
 
     # 进度回调：planner 每抓一次数据就回一句，这里按 1.5 秒节流再往界面上推，
     # 否则一次查询能刷出上百条 notice，把步骤区顶没。
@@ -460,7 +490,8 @@ TOOLS = [
         name="route_plan",
         description=(
             "铁路 / 空铁联程路线规划：给出发地、目的地（车站名或城市名）和换乘次数范围，"
-            "返回若干可行方案（车次、时刻、换乘等待、票价估算），可顺带查指定日期余票"
+            "返回若干可行方案（车次、时刻、换乘等待、票价估算），可顺带查指定日期余票。"
+            "城市名先用 web_search 确认有无火车站；没有就换最近站，并在回答里说明"
         ),
         category="net",
         args_model=RoutePlanArgs,
