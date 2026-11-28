@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import shutil
 import sys
 import threading
 from dataclasses import dataclass, field
@@ -53,12 +54,45 @@ MANIFEST = "skill.json"
 PROMPT_FILE = "prompt.md"
 TOOLS_DIR = "tools"
 
+def _ensure_bundled_route(cfg) -> Path:
+    """把 exe 里的 ext/route 代码释放到 exe 旁边（只在默认路径上做）。
+
+    数据/缓存不打包：路线引擎会在自己的目录里按需联网抓。这里只复制代码，
+    而且**不覆盖**用户已经改过的文件。源码方式运行时 packed 和 dest 是同一个目录，
+    直接返回，不会自己复制自己。
+    """
+    dest = Path(cfg.route_home)
+    try:
+        from .config import BASE_DIR, RESOURCE_DIR
+
+        default = (Path(BASE_DIR) / "ext" / "route").resolve()
+        if dest.resolve() != default:
+            return dest
+        packed = Path(RESOURCE_DIR) / "ext" / "route"
+    except OSError:
+        return dest
+    if not (packed / "planner.py").is_file():
+        return dest
+    if (dest / "planner.py").is_file():
+        return dest
+    try:
+        dest.mkdir(parents=True, exist_ok=True)
+        for name in ("planner.py", "app.py", "scrape.py", "README.md", "NOTICE.md"):
+            src = packed / name
+            target = dest / name
+            if src.is_file() and not target.exists():
+                shutil.copy2(src, target)
+    except OSError as e:
+        print(f"[LAser] 路线程序释放失败：{e}")
+    return dest
+
+
 # 技能声明的外部依赖 → 怎么判断满不满足。
 # 新增一类依赖时在这里加一条，并在 skills/README.md 里写清楚。
 _NEED_CHECKS = {
     # 路线程序：ext/route（或 ROUTE_HOME 指到的地方）里必须有 planner.py
     "route_home": lambda cfg: (
-        (cfg.route_home / "planner.py").is_file(),
+        (_ensure_bundled_route(cfg) / "planner.py").is_file(),
         f"没找到路线程序：{cfg.route_home}",
     ),
     # 格式转换：要找到 FlyingMouse Format 的 exe。它是**第三方开源程序**

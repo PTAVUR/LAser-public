@@ -882,12 +882,14 @@ python scripts/make_release.py   # 打 exe + 技能 + 路线程序 + 使用说�
 
 ### 一、单文件 exe
 
-`LAser.exe`（约 59 MB）已内置技能（`skills/` 的内容）。第一次双击时，exe 会在自己旁边自动释放：
+`LAser.exe`（约 59 MB）已内置全部技能代码（`skills/`）和路线引擎代码（`ext/route/`）。
+第一次双击时，exe 会在自己旁边自动释放：
 
 ```
 LAser.exe
 ├── .env            配置（默认 MOCK_LLM=1，离线可用；没有任何 Key）
 ├── skills/         从 exe 里释放出来的技能（可改、可加、可卸载）
+├── ext/route/      路线引擎代码（只有代码；缓存和数据首次查询时联网生成）
 ├── workspace/      工作目录
 │   ├── data/       放自己的 csv / xlsx
 │   └── output/     产物
@@ -897,9 +899,14 @@ LAser.exe
 包内规则：
 
 1. **`.env` 不进包** —— 包里只带 `.env.example` 模板，不夹带发布者的 Key。
-2. **目标目录已存在就整体跳过** —— 不会覆盖用户改过的技能；需要强制刷新时，先把
-   `skills/` 改名或删掉。
+2. **目标目录已存在就整体跳过** —— 不会覆盖用户改过的技能或 `ext/route` 代码；
+   需要强制刷新时，先把对应目录改名或删掉。
 3. **`.trash`、`__pycache__`、`.pyc` 不进包** —— 避免把卸载残留和编译缓存带出去。
+4. **第三方程序不进包** —— 音视频技能需要用户自行安装 mpv（foobar2000 可选），
+   格式转换技能需要 FlyingMouse Format；它们各自受原许可约束，不能随 exe 分发。
+
+路线引擎不包含 `cache/api`、`cache/web/station_name.js`、`data/schedule` 等第三方
+抓取/派生数据；第一次路线查询需要联网，程序会在 `ext/route/` 下生成自己的缓存。
 
 ### 二、zip 分发包（推荐）
 
@@ -2026,8 +2033,8 @@ ext/route/
 - 单次查询要连多次接口：**冷启动约 30~60 秒**，命中缓存 1~5 秒。界面会实时打出「路线查询中（n）」。
 - 换目录 / 换机器改 `.env` 的 `ROUTE_HOME` 即可，不用动代码。目录缺失只会让这一个工具报
   `ROUTE_MISSING`，其它工具照常可用。
-- 只下载单文件 exe、且 exe 旁边没有 `ext/route/` 时，路线/旅行技能会显示不可用；
-  需要路线能力时使用源码或带 `ext/route` 的分发包。
+- 单文件 exe 首次启动会把 `ext/route` 代码释放到 exe 旁边；如果 exe 所在目录不可写，
+  释放失败，路线/旅行技能会显示不可用。把 exe 放到可写目录即可。
 - 第三方数据条款见 [`ext/route/NOTICE.md`](ext/route/NOTICE.md)；不要把 `cache/` 或
   `data/` 下的抓取结果提交到 Git 或再分发。
 

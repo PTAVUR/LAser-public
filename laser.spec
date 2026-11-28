@@ -112,6 +112,15 @@ if os.path.isdir(_skills_dir):
     if os.path.isfile(_readme):
         datas.append((_readme, "skills"))
 
+# 路线引擎：技能代码依赖 ext/route/planner.py。只带代码和说明，
+# 不带 cache/data（第三方抓取数据，按数据源条款不随包分发）。
+_route_dir = os.path.join(SPECPATH, "ext", "route")
+if os.path.isdir(_route_dir):
+    for _name in ("planner.py", "app.py", "scrape.py", "README.md", "NOTICE.md"):
+        _p = os.path.join(_route_dir, _name)
+        if os.path.isfile(_p):
+            datas.append((_p, "ext/route"))
+
 # 插件目录：同样带上（首启不自动释放 —— 插件是给**程序**加行为的，
 # 静默启用别人写的代码不合适；用户把 exe 发给别人时，plugins/ 可以不带）。
 # 这里带它的意义是"exe 自带一份可以照抄的示例"：plugins/example-hello 与 dsh-example。
