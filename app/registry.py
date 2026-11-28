@@ -1,0 +1,418 @@
+"""工具注册层：统一 schema、统一错误语义、统一调用入口。
+
+设计上的两个关键取舍：
+1. 工具是**参数化**的，不让模型直接写 Python 代码执行 —— 安全、可控、可调试。
+2. 每个工具都返回 ToolResult(ok, data, warnings)，warnings 非空就是“结果不可信”，
+   这是 Replanner 判断要不要重规划的输入，而不是靠再问一次大模型。
+"""
+from __future__ import annotations
+
+import json
+import os
+import traceback
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+import pandas as pd
+from pydantic import BaseModel, ValidationError
+
+from .sandbox import Sandbox, SandboxError
+from .schemas import ToolResult
+
+
+def where_from(e: BaseException, root: Path | None = None) -> str:
+    """把异常发生的**文件名:行号**摘成一行，给用户和修错助手用。
+
+    为什么必须留：工具内部的意外异常（`zip(strict=True)` 长度不一致、
+    取列取空、索引越界）都是**程序自己的 bug**，用户改不了数据也绕不过去 ——
+    他唯一能做的是点「需要帮助」把报错交给修错助手，而修错助手要定位，
+    报错里就必须有位置。以前这里只留 `ValueError: …`，traceback 被就地丢掉，
+    助手只能凭关键词猜文件（2026-11-01 代码体检时补上）。
+
+    只留最后 3 帧：真正出错的那一帧在最后，上面的调用栈对修错没有帮助，
+    太长还会把界面上的错误条撑爆。
+    """
+    tb = traceback.extract_tb(e.__traceback__)
+    if not tb:
+        return ""
+    # 去掉"调度器自己那一层"：`registry.call` 只是 `try/except` 把异常接住的地方，
+    # 它不是出错点。不去掉的话，工具里抛的错会被记成"registry.py:372 in call"，
+    # 修错助手会去改调度器 —— 那是南辕北辙。
+    frames = [
+        f for f in tb
+        if not (Path(f.filename).name == "registry.py" and f.name in ("call", "where_from"))
+    ] or tb
+    frames = frames[-3:]
+    return " ← ".join(
+        f'File "{_short_path(f.filename, root)}", line {f.lineno}, in {f.name}'
+        for f in frames
+    )
+
+
+def _short_path(filename: str, root: Path | None) -> str:
+    """尽量给相对路径：`app/tools/chart.py` 比 `F:\\LAser\\app\\tools\\chart.py` 好读，
+    换台机器装到别的目录也还认得出来。"""
+    if not filename:
+        return "?"
+    p = Path(filename)
+    for base in ((root,) if root else ()) + (Path.cwd(),):
+        try:
+            return p.relative_to(base).as_posix()
+        except (ValueError, OSError):
+            continue
+    return p.as_posix()
+
+
+def internal_error_text(e: BaseException) -> str:
+    """工具内部异常的**对外说法**：一句话讲清"这是程序的 bug、不是你的数据有问题"，
+    后面紧跟位置，最后给用户一条明确的出路。"""
+    where = where_from(e)
+    head = f"{type(e).__name__}: {e}"
+    # zip 的原始报错是英文且很抽象（"argument 2 is longer than argument 1"），
+    # 补一句人话，否则用户完全不知道发生了什么。
+    if isinstance(e, ValueError) and "zip()" in str(e):
+        head += "（程序内部的两个列表长度不一致）"
+    text = f"{head}\n位置：{where}" if where else head
+    return text + "\n这是程序自身的问题，不是你的数据或操作有问题；改不了就点「需要帮助」交给修错助手。"
+
+
+def read_csv_smart(path: Path) -> pd.DataFrame:
+    """Windows 上 CSV 编码是必踩的坑：UTF-8 带 BOM / GBK / UTF-16 各占一半。
+
+    `latin-1` **不参与猜测**：它把任意字节都当合法字符、永不抛
+    `UnicodeDecodeError`，放在轮询里会把一份 Big5/UTF-16 文件静默读成乱码 ——
+    分析结果全错，界面上却看不出来。宁可明确报一句"认不出编码"。
+
+    分隔符按后缀定：`.tsv` 用 Tab，其余用逗号（原来循环里不传 `sep`，
+    tsv 会被整份读成一列，还不报错）。
+    """
+    sep = "\t" if path.suffix.lower() == ".tsv" else ","
+    encodings = ["utf-8-sig", "gbk", "utf-8"]
+    try:
+        with path.open("rb") as f:
+            head = f.read(2)
+        if head in (b"\xff\xfe", b"\xfe\xff"):      # UTF-16 的 BOM
+            encodings.insert(0, "utf-16")
+    except OSError:
+        pass
+
+    last: Exception | None = None
+    for enc in encodings:
+        try:
+            return pd.read_csv(path, sep=sep, encoding=enc)
+        except UnicodeDecodeError as e:
+            last = e
+    raise ValueError(
+        f"认不出这个文件的编码（试过 {'、'.join(encodings)}）。"
+        f"用 Excel 另存为 UTF-8 或 GBK 再试：{path.name}"
+    ) from last
+
+
+@dataclass
+class ToolContext:
+    """一次运行内的共享状态。工具只能通过它访问文件和数据。"""
+
+    sandbox: Sandbox
+    artifacts_dir: Path
+    run_id: str = ""
+    # 这一段属于哪次对话。插件工具调过去时要带上它 —— 插件常拿会话 id 做
+    # 压缩/缓存的键，传 run_id 或者一个固定值会让两段对话共用同一份状态。
+    conv_id: str = ""
+    task: str = ""
+    data_store: dict[str, pd.DataFrame] = field(default_factory=dict)
+    # 每个步骤产出了哪些文件（2026-10-31）。必须有这张表：模型很爱用**步骤 id**
+    # 去引用前面画好的图（`render_report(charts=["s3"])`），而 charts 原本只认文件名，
+    # 于是图被静默跳过、报告里没图。有了它，`s3` 也能解析到那一步产出的 svg。
+    step_artifacts: dict[str, list[str]] = field(default_factory=dict)
+    # 每个步骤的完整结果（ToolResult）。`write_file` 需要它：模型在规划时**还不知道**
+    # 聚合出来是什么数，没法把正文写死；有了这张表就能说"用 s2 的结果生成正文"。
+    step_results: dict[str, Any] = field(default_factory=dict)
+    emit: Callable[[dict], None] = lambda ev: None
+    confirm: Callable[[dict], bool] = lambda req: False
+
+    # 联网开关：只有用户在同一次运行里点过"允许"，执行器才会把它置 True。
+    # 工具自己会再查一次，避免绕开确认直接调用 —— 这是权限模型的最后一道门。
+    network_allowed: bool = False
+    # 子智能体入口（2026-10-31）：`spawn_task` 工具通过它把"一整件事"交出去，
+    # 由执行器注入。工具层不该知道提示词怎么拼、模型怎么调 —— 那些属于 executor；
+    # 这里只留一个 `(goal, hint) -> ToolResult` 的洞，测试时也能塞假实现。
+    spawn: Any = None
+    # 用户是否点了"停止"。长耗时的工具（比如要联网查几十次接口的路线规划）
+    # 靠它把取消信号桥给自己 —— 否则停止只能等它自然跑完。
+    cancelled: Callable[[], bool] = lambda: False
+    # 本轮检索到的网页文字，供最后汇总答案时使用
+    web_notes: list[str] = field(default_factory=list)
+    # 搜索结果里的候选网址：首轮摘要不够时，自动打开原文补一次
+    web_urls: list[str] = field(default_factory=list)
+    # 配置（搜索后端需要读 provider / key），由执行器注入
+    cfg: Any = None
+
+    def out_path(self, name: str) -> Path:
+        """成品路径：把"文件名"落到写区（output/）里，返回绝对路径。
+
+        为什么需要这个小方法：工具箱里生成的工具要写 xlsx 时得靠 openpyxl / pandas 自己的
+        保存，它们内部用的是**自己模块里**的 open，绕不过我们给生成代码装的闸门 ——
+        于是相对路径会落到进程工作目录（程序根目录），成品既不在 output 里、也不会被
+        当成产物。给一条明确的"写区路径"API，比让模型去拼 sandbox 内部结构靠谱。
+        """
+        raw = Path(str(name).strip() or "result.txt")
+        base = self.sandbox.write_root
+        target = raw if raw.is_absolute() else base / raw
+        try:
+            target = target.resolve()
+        except OSError:
+            pass
+        root = base.resolve()
+        if not (str(target) == str(root) or str(target).startswith(str(root) + os.sep)):
+            raise ValueError(f"成品只能写在 {root} 里，不能写 {target}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        return target
+
+    def load_frame(self, source: str) -> pd.DataFrame:
+        """source 可以是上一步的 id（如 s1），也可以是 workspace 内的文件路径。"""
+        src = (source or "").strip()
+        if src.startswith("step:"):
+            src = src[5:]
+        if src.startswith("file:"):
+            src = src[5:]
+        if src in self.data_store:
+            return self.data_store[src]
+
+        path = self.sandbox.resolve(src, must_exist=True)
+        try:
+            size = path.stat().st_size
+        except OSError as e:
+            raise ValueError(f"读不到文件：{src}") from e
+        if size > 256 * 1024 * 1024:
+            raise ValueError(f"文件 {path.name} 有 {size / 1048576:.0f}MB，"
+                             "超过 256MB 上限；先抽样或拆分再分析")
+        suffix = path.suffix.lower()
+        if suffix in (".csv", ".txt"):
+            return read_csv_smart(path)
+        if suffix == ".tsv":
+            return pd.read_csv(path, sep="\t", encoding="utf-8-sig")
+        if suffix in (".xlsx", ".xls"):
+            return pd.read_excel(path)
+        raise ValueError(f"不支持的数据格式：{suffix}（支持 csv/tsv/xlsx）")
+
+
+@dataclass
+class Tool:
+    name: str
+    description: str
+    category: str  # read | compute | render | net
+    args_model: type[BaseModel]
+    fn: Callable[..., ToolResult]
+    # 需要联网的工具：执行前必须先拿到用户的明确同意
+    network: bool = False
+    # 会**停下来等用户点确认**的工具（覆盖写文件、造工具落盘）。
+    # 这类工具绝不能并行：`RunSession.confirm` 只有一个确认槽位（一个 Event +
+    # 一个 pending），两个线程同时等确认会互相覆盖，后到的那个会拿到前一个的答复。
+    # 2026-10-31 多智能体接入时发现，见 `pick_parallel_batch` 的排除规则。
+    interactive: bool = False
+
+
+class ToolRegistry:
+    def __init__(self) -> None:
+        self._tools: dict[str, Tool] = {}
+        # 已启用的技能（app.skills.Skill）。注册表顺手当"本轮能力清单"用：
+        # 规划器靠它拼提示词，界面靠它显示有哪些技能、各自贡献了哪些工具。
+        self.skills: list = []
+
+    def skill_prompt_text(self) -> str:
+        """把技能规则拼成一段系统提示词。
+
+        两类都要写进去，只是写法不同：
+        - 启用且可用的技能 → 完整规则；
+        - 停用 / 不可用的技能 → 只报个名字，并让模型直说"这个能力没启用"。
+
+        为什么停用的也要露面：不露面时，用户问"北京到上海怎么走"，模型不知道
+        有路线能力，就会去 web_search 抓一堆二手车次，或者干脆编。名字摆在那里，
+        它就能答"路线规划 / 旅行计划这个技能没开，去设置里勾一下"。
+        """
+        blocks: list[str] = []
+        off: list[str] = []
+        for s in self.skills:
+            enabled = getattr(s, "enabled", False)
+            available = getattr(s, "available", False)
+            if enabled and available:
+                if not getattr(s, "prompt", ""):
+                    continue
+                tools = "、".join(f"`{n}`" for n in (s.tools or []))
+                head = f"### 技能：{s.name}" + (f"（工具：{tools}）" if tools else "")
+                blocks.append(f"{head}\n\n{s.prompt}".strip())
+            else:
+                why = "已停用" if not enabled else f"不可用：{getattr(s, 'reason', '未知原因')}"
+                off.append(f"- {s.name}（{getattr(s, 'id', '')}）：{why}")
+
+        head = "\n\n【已启用技能】下面的规则只对已启用的技能有效，未列出的能力你没有。"
+        text = head + "\n\n" + "\n\n---\n\n".join(blocks) if blocks else \
+            head + "\n\n（当前没有启用任何技能。）"
+
+        if off:
+            text += (
+                "\n\n【用不了的技能】下面这些能力现在调不到。用户的需求落在这里时，"
+                "**先一句话说明「这个能力没启用，可以在设置 → 技能里打开」**，"
+                "再用你手上的工具给力所能及的替代（比如联网查公开信息）。"
+                "不要假装自己能查；也不要编造车次、票价、班次这类只有对应工具才能给出的数据。\n"
+                + "\n".join(off)
+            )
+        return text
+
+    def register(self, tool: Tool) -> None:
+        self._tools[tool.name] = tool
+
+    def names(self) -> list[str]:
+        return list(self._tools)
+
+    def get(self, name: str) -> Tool | None:
+        return self._tools.get(name)
+
+    def is_network(self, name: str) -> bool:
+        tool = self._tools.get(name)
+        return bool(tool and tool.network)
+
+    def is_interactive(self, name: str) -> bool:
+        """这一步会不会停下来等用户点确认（并行调度器据此把它排除）。"""
+        tool = self._tools.get(name)
+        return bool(tool and tool.interactive)
+
+    def categories(self) -> dict[str, list[str]]:
+        out: dict[str, list[str]] = {}
+        for t in self._tools.values():
+            out.setdefault(t.category, []).append(t.name)
+        return out
+
+    def spec_text(self, only: set[str] | None = None, style: str = "compact") -> str:
+        """交给模型的工具清单。
+
+        `style="compact"`（默认）用**函数签名**风格，一工具一行：
+            read_table(path:string, nrows:int?, sheet:string?) — 读取表格文件…
+        以前是 `json.dumps(indent=1)`，19 个工具占 6367 字符（212 行）、system prompt 的 75%，
+        而每次规划都要重发一遍。压成签名后 2000 字符出头，**省 68%**（2026-10-31 实测）。
+        参数描述一律不进清单 —— 目录约定、`source` 语义这些在提示词的通用规则里已经讲过一遍，
+        每个工具再抄一次纯属重复。
+
+        `style="json"` 保留完整 schema，排查"模型选错工具 / 参数填错"时用。
+
+        `only` 给了就只描述那几个工具：子智能体不该看到 `spawn_task`（会递归派活）、
+        也不该看到联网/要确认的工具（会卡在主流程的确认槽位上）。
+        """
+        if style == "json":
+            return self._spec_json(only)
+        lines: list[str] = []
+        for name, t in self._tools.items():
+            if only is not None and name not in only:
+                continue
+            schema = t.args_model.model_json_schema()
+            props = schema.get("properties", {})
+            required = set(schema.get("required", []))
+            sig: list[str] = []
+            for k, v in props.items():
+                typ = v.get("type") or ("enum" if "enum" in v else "any")
+                if "enum" in v:
+                    typ = "|".join(map(str, list(v["enum"])[:4]))
+                elif typ == "array":
+                    item = (v.get("items") or {}).get("type", "any")
+                    typ = f"array<{item}>"
+                sig.append(f"{k}:{typ}" + ("" if k in required else "?"))
+            desc = " ".join((t.description or "").split())
+            if len(desc) > 70:
+                # 只留第一句：模型选工具靠的是"这是干什么的"，后面那些补充说明是给人看的
+                cut = max(desc.find("，"), desc.find("。"), desc.find("；"))
+                desc = desc[:cut] if 20 < cut <= 70 else desc[:70]
+            lines.append(f"{t.name}({', '.join(sig)}) — {desc}")
+        return "\n".join(lines)
+
+    def _spec_json(self, only: set[str] | None = None) -> str:
+        """完整 schema（缩进 JSON）。只在排查问题时用，别放进常规提示词。"""
+        docs = []
+        for name, t in self._tools.items():
+            if only is not None and name not in only:
+                continue
+            schema = t.args_model.model_json_schema()
+            props = schema.get("properties", {})
+            required = set(schema.get("required", []))
+            params = {}
+            for k, v in props.items():
+                desc = v.get("description", "")
+                typ = v.get("type") or ("enum" if "enum" in v else "any")
+                if "enum" in v:
+                    typ = "enum(" + "|".join(map(str, v["enum"])) + ")"
+                params[k] = f"{typ}{'' if k in required else '?'} {desc}".strip()
+            docs.append({"name": t.name, "category": t.category,
+                         "desc": t.description, "params": params})
+        return json.dumps(docs, ensure_ascii=False, indent=1)
+
+    def openai_tools(self, only: set[str] | None = None) -> list[dict]:
+        """导出成 OpenAI `tools=[...]` 的格式（function calling）。
+
+        为什么要有这条路：让模型"手写一段 JSON 计划"要它先想清楚结构和内容，
+        推理模型会因此长推理、延迟从 8 秒飙到 60 秒还会被截断；
+        而 function calling 只需"选函数 + 填参数"，实测 **7.6~8.7 秒且几乎不抖**
+        （2026-10-31 实测对比）。
+        """
+        docs: list[dict] = []
+        for name, t in self._tools.items():
+            if only is not None and name not in only:
+                continue
+            schema = t.args_model.model_json_schema()
+            # pydantic 会在顶层塞 title / $defs，有些网关对多余字段挑剔，这里清干净
+            params = {
+                "type": "object",
+                "properties": schema.get("properties", {}),
+                "required": schema.get("required", []),
+            }
+            for prop in params["properties"].values():
+                prop.pop("title", None)
+            docs.append({
+                "type": "function",
+                "function": {
+                    "name": t.name,
+                    "description": t.description,
+                    "parameters": params,
+                },
+            })
+        return docs
+
+    def call(self, name: str, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        tool = self._tools.get(name)
+        if tool is None:
+            return ToolResult(
+                ok=False,
+                error_code="UNKNOWN_TOOL",
+                error=f"没有名为 {name} 的工具。可用工具：{', '.join(self.names())}",
+            )
+        try:
+            parsed = tool.args_model(**args)
+        except ValidationError as e:
+            detail = "; ".join(
+                f"{'.'.join(str(x) for x in err['loc'])}: {err['msg']}" for err in e.errors()
+            )
+            # 「该填的没填」和「填了但不对」要分开：
+            # 前者可能是**用户没说过**（该追问），后者一定是**模型自己写错**（该重规划）。
+            # 现在两者都报 BAD_ARGS，执行器只能一律重规划 —— 用户没说的事，
+            # 重规划一遍也只能编一个值出来。
+            missing = [str(err["loc"][0]) for err in e.errors()
+                       if err.get("type") == "missing" and err.get("loc")]
+            return ToolResult(
+                ok=False,
+                error_code="MISSING_ARGS" if missing else "BAD_ARGS",
+                error=(f"工具 {name} 缺少必填参数：{'、'.join(missing)}" if missing
+                       else f"工具 {name} 参数不合法 -> {detail}"),
+                notes=missing,
+            )
+        except TypeError as e:
+            return ToolResult(ok=False, error_code="BAD_ARGS", error=str(e))
+
+        try:
+            return tool.fn(ctx, **parsed.model_dump())
+        except SandboxError as e:
+            return ToolResult(ok=False, error_code=e.code, error=str(e))
+        except FileNotFoundError as e:
+            return ToolResult(ok=False, error_code="NOT_FOUND", error=str(e))
+        except Exception as e:  # 工具内部任何异常都不能把主循环带崩
+            return ToolResult(
+                ok=False, error_code="TOOL_ERROR", error=internal_error_text(e)
+            )

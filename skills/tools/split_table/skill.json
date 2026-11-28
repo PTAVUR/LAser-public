@@ -1,0 +1,29 @@
+{
+ "id": "split_table",
+ "name": "split_table",
+ "summary": "把一张表拆成多个 CSV：按某一列的取值分组，或按每 N 行切一段（二选一）",
+ "params": {
+  "path": {
+   "type": "str",
+   "desc": "要拆的表（csv/xlsx）",
+   "required": true
+  },
+  "column": {
+   "type": "str",
+   "desc": "按这一列的取值拆（填列名）",
+   "required": false
+  },
+  "rows": {
+   "type": "int",
+   "desc": "或者按每 N 行切一段",
+   "required": false
+  },
+  "prefix": {
+   "type": "str",
+   "desc": "输出文件名前缀，留空用原文件名",
+   "required": false
+  }
+ },
+ "created_at": "2026-10-30 18:20",
+ "generated": true
+}

@@ -1,0 +1,19 @@
+{
+ "id": "xlsx_sheets_to_csv",
+ "name": "xlsx_sheets_to_csv",
+ "summary": "把 Excel 里每个工作表分别导出成 UTF-8-BOM 的 CSV（Excel 双击打开不乱码）",
+ "params": {
+  "path": {
+   "type": "str",
+   "desc": "Excel 文件路径（.xlsx）",
+   "required": true
+  },
+  "prefix": {
+   "type": "str",
+   "desc": "CSV 文件名前缀，留空则用原文件名",
+   "required": false
+  }
+ },
+ "created_at": "2026-10-30 18:20",
+ "generated": true
+}

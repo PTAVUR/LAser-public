@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<!-- 配对码可能出现在 ?t= 里：整页禁止缓存，读完即从地址栏抹掉 -->
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Cache-Control" content="no-store">
+<title>连接 LAser</title>
+<style>
+  /* 独立小页，不引主界面的样式体系；颜色对齐主界面的设计令牌
+     （--ds-brand #4176E6 / 墨色 #0F1115 / 浅底 #F9FAFB）。
+     主界面的调色板守卫只盯 index.html，这里不参与那套断言。 */
+  *{box-sizing:border-box}
+  html,body{margin:0;height:100%}
+  body{
+    display:flex;align-items:center;justify-content:center;padding:20px;
+    background:#F9FAFB;color:#0F1115;
+    font:14px/1.7 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif;
+  }
+  .card{
+    width:min(340px,100%);background:#fff;border:1px solid rgba(0,0,0,.10);
+    border-radius:12px;padding:26px 24px;text-align:center;
+    box-shadow:0 8px 28px rgba(15,17,21,.08);
+  }
+  img.mark{width:44px;height:44px;border-radius:10px;margin-bottom:10px}
+  h1{font-size:16px;margin:0 0 4px}
+  p.sub{font-size:13px;color:#61666B;margin:0 0 18px}
+  input{
+    width:100%;padding:11px 12px;font-size:16px;outline:none;
+    border:1px solid rgba(0,0,0,.10);border-radius:8px;background:#F9FAFB;
+    text-align:center;letter-spacing:2px;
+  }
+  input:focus{border-color:#B7C8FE;background:#fff}
+  button{
+    width:100%;margin-top:12px;padding:11px 0;font-size:14px;color:#fff;
+    background:#4176E6;border:0;border-radius:8px;cursor:pointer;
+  }
+  button:hover{background:#3466D6}
+  button:disabled{opacity:.5;cursor:default}
+  button.ghost{background:#fff;color:#4176E6;border:1px solid #B7C8FE;margin-top:8px}
+  button.ghost:hover{background:#EEF4FB}
+  .hidden{display:none}
+  .msg{min-height:22px;font-size:13px;margin-top:12px}
+  .msg.err{color:#C0392B}
+  .msg.ok{color:#61666B}
+</style>
+</head>
+<body>
+  <div class="card">
+    <img class="mark" src="/logo.png" alt="LAser">
+    <h1>连接 LAser</h1>
+    <p class="sub">输入电脑「设置 → 远程」里的配对码</p>
+    <input id="token" type="password" autocomplete="off" spellcheck="false"
+           placeholder="配对码" enterkeyhint="go">
+    <button id="go" type="button">连接</button>
+    <button id="scan" class="ghost hidden" type="button">扫码配对</button>
+    <div class="msg" id="msg"></div>
+  </div>
+<script>
+(function(){
+  var msg = document.getElementById("msg");
+  function say(text, err){
+    msg.textContent = text || "";
+    msg.className = "msg" + (err ? " err" : " ok");
+  }
+  function go(){
+    var t = document.getElementById("token").value.trim();
+    if(!t){ say("先填配对码。", true); return; }
+    var btn = document.getElementById("go");
+    btn.disabled = true; say("正在连接…");
+    fetch("/auth/login",{
+      method:"POST", headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({token: t})
+    }).then(function(r){
+      return r.json().then(function(d){ return {ok: r.ok, d: d}; });
+    }).then(function(v){
+      if(!v.ok){ throw new Error(v.d.detail || "连接失败"); }
+      say("已连接，正在进入…");
+      try{ sessionStorage.removeItem("laser.authRedirect"); }catch(e){}
+      // replace：别把登录页留在历史里，否则手机返回键会回到登录表单
+      location.replace("/");
+    }).catch(function(e){
+      btn.disabled = false;
+      say(e.message, true);
+    });
+  }
+  document.getElementById("go").onclick = go;
+  document.getElementById("token").addEventListener("keydown", function(e){
+    if(e.isComposing || e.keyCode === 229){ return; }
+    if(e.key === "Enter"){ e.preventDefault(); go(); }
+  });
+
+  // App 内才有 LaserScan 桥；浏览器/PWA 不显示扫码按钮（没有原生相机桥）。
+  var scanBtn = document.getElementById("scan");
+  if(window.LaserScan && typeof window.LaserScan.scan === "function"){
+    scanBtn.classList.remove("hidden");
+    scanBtn.onclick = function(){ window.LaserScan.scan(); };
+  }
+  window.onLaserScan = function(raw){
+    var text = String(raw || "").trim();
+    if(!text){ return; }
+    var m = /[#&?]t=([^&]+)/.exec(text);
+    var token = text;
+    if(m){
+      try{ token = decodeURIComponent(m[1]); }catch(e){ token = m[1]; }
+    }
+    document.getElementById("token").value = token;
+    say("二维码已识别，正在连接…");
+    setTimeout(go, 150);
+  };
+
+  // 配对链接直达：优先 URL fragment（#t=，不会发给服务器/反代日志），
+  // 兼容旧的 ?t=；读完就抹掉地址栏里的 token。
+  var m = /[?&]t=([^&]+)/.exec(location.search) || /[#&]t=([^&]+)/.exec(location.hash);
+  if(m){
+    var t = "";
+    try{ t = decodeURIComponent(m[1]); }catch(e){ t = m[1]; }   // 坏 %xx 不能让整页脚本停住
+    document.getElementById("token").value = t;
+    try{ history.replaceState(null, "", location.pathname); }catch(e){}
+    setTimeout(go, 200);
+  }
+})();
+</script>
+</body>
+</html>

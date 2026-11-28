@@ -1,0 +1,15 @@
+{
+  "id": "dsh-example",
+  "name": "dsh 插件示例（cordis）",
+  "version": "1.0.0",
+  "kind": "dsh",
+  "entry": "index.js",
+  "default": false,
+  "description": "演示 DeepSeek Harness 的 cordis 插件怎么在本程序里跑：export apply(ctx) + ctx.effect/on/laser.registerTool。默认关闭。",
+  "contributes": {
+    "tools": true,
+    "events": [
+      "run_finished"
+    ]
+  }
+}

@@ -1,0 +1,51 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# 第三方依赖清单（这是本项目「引用」的全部开源代码，除此外无第三方源码）
+#
+# 本项目没有套用任何开源项目模板：app/ 下的 agent 循环、工具注册、沙箱、
+# 技能加载、对话存储，web/index.html 的界面与交互，均为自研实现。
+# 逐个来源的说明见各文件头部的「外部来源」注释块。
+#
+# 包名                 许可证        用途
+# fastapi              MIT           HTTP 接口层
+# uvicorn              BSD-3-Clause  ASGI 服务器
+# pydantic (间接)      MIT           参数校验 / 工具 schema
+# starlette (间接)     BSD-3-Clause  FastAPI 底层
+# openai               Apache-2.0    LLM 客户端（兼容 OpenAI 协议，可指向 DeepSeek）
+# pandas               BSD-3-Clause  表格读写与统计
+# openpyxl             MIT           xlsx 读写
+# xlrd                 BSD-3-Clause  旧版 .xls 读取（pandas.read_excel 需要）
+# python-dotenv        BSD-3-Clause  .env 配置
+# pywebview            BSD-3-Clause  桌面窗口外壳（Windows 走 WebView2）
+# pythonnet / clr-loader (间接) MIT / MIT  pywebview 的 .NET 桥
+# python-docx          MIT           docx 生成
+# fpdf2                LGPL-3.0      PDF 生成  ← 见下方注意
+# edge-tts             LGPL-3.0      Microsoft Edge 在线语音（朗读的第二条链路）
+# aiohttp (间接)       Apache-2.0    edge-tts 的 HTTP 客户端
+# Pillow               MIT-CMU       图标脚本 + 生成工具允许 import PIL（见 toolsmith）
+# qrcode (可选)        BSD          远程访问的配对链接 → SVG 二维码（懒加载，没装只影响扫码）
+#
+# 注意（fpdf2 是 LGPL-3.0，其余均为宽松许可）：
+#   以「库依赖」方式调用是允许的；但本项目用 PyInstaller onefile 把它和主程序
+#   打包进同一个 exe，分发时属于「与库一起分发」，需要满足 LGPL 的可替换要求：
+#   随包附上 fpdf2 的许可证文本与源码获取方式，或改成 onedir + 独立 .pyd。
+#   仅自用/演示不分发时无需处理。
+#
+# 另有 Microsoft Edge WebView2 Runtime —— 由 pywebview 调用系统已装运行时，
+# 不随本包分发。
+# ─────────────────────────────────────────────────────────────────────────────
+fastapi==0.147.0
+uvicorn==0.54.0
+openai==3.35.1
+pandas==3.0.6
+openpyxl==3.1.5
+xlrd==2.0.2
+Pillow==13.0.0
+python-dotenv==1.2.4
+pywebview==6.2.1
+python-docx==1.2.0
+fpdf2==2.8.9
+edge-tts==7.3.1
+# .ncm 解密（AES-128-ECB）；只有私有格式那一块用得上
+pycryptodome==4.5.0
+# 扫码配对：配对链接 → SVG 二维码（懒加载；没装只影响二维码，其余功能照常）
+qrcode==8.2

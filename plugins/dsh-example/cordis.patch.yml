@@ -1,0 +1,6 @@
+# 和 dsh 插件用的是同一种挂载声明。
+# 本程序读 plugin.json 的 entry，这个文件只是保持"能原样丢进 dsh"的兼容性；
+# 真要装到 dsh 上时，它读的就是这一段。
+- insert:
+    - id: dsh-example
+      name: dsh-example

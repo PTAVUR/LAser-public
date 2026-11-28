@@ -1,0 +1,29 @@
+{
+  "id": "media",
+  "name": "音视频处理",
+  "hint": "看时长与规格、裁一段、从视频扒音轨、抓画面、交给播放器试听",
+  "route_hint": "音视频处理：看时长与分辨率、裁剪一段、抽音轨、按时间点截帧存图、本机试听",
+  "summary": "音频与视频的日常处理：读时长/分辨率/编码，按时间区间裁剪，从视频里导出音轨，按时间点抓画面存成图片，也能直接在本机播放器里打开让你听或看。处理在本机完成，文件不上传。",
+  "order": 16,
+  "default": true,
+  "need": "media_tools",
+  "requires": [],
+  "modules": [
+    "media"
+  ],
+  "examples": [
+    "这段录音从 1:30 到 2:10 裁出来",
+    "把这个视频里的声音单独导成 mp3",
+    "视频第 3 秒和第 8 秒各截一张图",
+    "这个视频多长、什么分辨率",
+    "放给我听听裁好的这段"
+  ],
+  "credit": {
+    "label": "采用公开软件",
+    "name": "mpv + foobar2000",
+    "author": "mpv 由 mpv 项目组维护；foobar2000 由 Peter Pawlowski 开发",
+    "repo": "https://github.com/mpv-player/mpv",
+    "license": "mpv: GPL-2.0-or-later；foobar2000: 闭源免费（非自由软件）",
+    "note": "音视频的解码、编码、抓帧全部由这两个程序完成，本项目只调用它们的命令行；完整声明见 skills/media/NOTICE.md"
+  }
+}

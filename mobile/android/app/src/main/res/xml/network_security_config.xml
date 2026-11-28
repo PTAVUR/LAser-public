@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 局域网直连是 http（Tailscale Serve 才是 https）：
+     允许明文流量，安全由「远程访问配对码 + 会话 Cookie」那层兜住。
+     不拨号公网、只连自己电脑的私网地址，见 docs/REMOTE.md。 -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

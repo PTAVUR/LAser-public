@@ -1,0 +1,19 @@
+{
+  "id": "example-hello",
+  "name": "示例插件（四种扩展点）",
+  "version": "1.0.0",
+  "kind": "native",
+  "entry": "main.py",
+  "default": false,
+  "description": "演示插件能把东西挂到哪四个地方：工具 / 提示词 / 运行事件 / HTTP 接口 / 斜杠命令。默认关闭，看懂了自己改。",
+  "contributes": {
+    "tools": true,
+    "prompt": true,
+    "events": [
+      "run_finished",
+      "notice_err"
+    ],
+    "http": true,
+    "commands": true
+  }
+}

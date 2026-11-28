@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>LAser 本机对话</title>
+<link rel="stylesheet" href="local_chat.css">
+</head>
+<body>
+<div id="app">
+  <header class="stage-head">
+    <button id="menuBtn" class="icon-btn" type="button" aria-label="对话记录" title="对话记录">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+        <path d="M4 6h16M4 12h16M4 18h16"/></svg>
+    </button>
+    <div class="sh-left">
+      <span id="chatTitle" class="sh-title">本机对话</span>
+      <span id="chatMeta" class="sh-meta">正在读取…</span>
+    </div>
+    <button id="pinBtn" class="icon-btn" type="button" aria-label="置顶对话" title="置顶对话">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M14 3l7 7-4 1-3.5 3.5L11 21l-2-2-5-5 4.5-4.5L12 6l2-3z"/></svg>
+    </button>
+    <button id="newBtn" class="icon-btn" type="button" aria-label="新对话" title="新对话">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+        <path d="M12 5v14M5 12h14"/></svg>
+    </button>
+    <button id="gear" class="link" type="button">设置</button>
+  </header>
+
+  <div id="thinkDock" class="think-dock hidden">
+    <div class="think-bar">
+      <button id="thinkToggle" class="think-toggle" type="button" aria-expanded="false">
+        <span class="think-dot"></span>
+        <span id="thinkLabel">思考过程</span>
+        <span id="thinkTime" class="think-time"></span>
+        <span class="think-chev">
+          <svg viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor"
+               stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M2.5 4.5L6 8l3.5-3.5"/></svg>
+        </span>
+      </button>
+    </div>
+    <div id="thinkPanel" class="think-panel hidden">
+      <div id="thinkBody" class="think-body"></div>
+    </div>
+  </div>
+
+  <main id="stream" class="stream">
+    <div id="empty" class="empty">
+      <img src="logo.png" alt="LAser">
+      <h2>本机对话</h2>
+      <p id="emptyHint">电脑 APP 关闭时，手机直接连网关问答。<br>不能读电脑文件，也不能执行任务。</p>
+    </div>
+    <div id="thread" class="thread"></div>
+  </main>
+
+  <div class="composer-wrap">
+    <div class="composer">
+      <textarea id="input" rows="1" placeholder="给 LAser 发消息…" enterkeyhint="send"
+                autocapitalize="sentences" autocomplete="off" spellcheck="false"></textarea>
+      <div class="composer-bar">
+        <button id="modelChip" class="model-chip" type="button" title="本机 API 设置">
+          <i class="dot"></i><span id="modelName">未配置</span>
+        </button>
+        <span class="hint">Enter 发送 · Shift + Enter 换行</span>
+        <button id="stopBtn" class="send stop hidden" type="button" title="停止生成">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor">
+            <rect x="6" y="6" width="12" height="12" rx="2"/></svg>
+        </button>
+        <button id="sendBtn" class="send" type="button" title="发送">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"
+               stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 19V5M5 12l7-7 7 7"/></svg>
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <div id="drawerMask" class="drawer-mask"></div>
+  <aside id="drawer" class="drawer">
+    <div class="drawer-head">
+      <b>对话记录</b>
+      <button id="drawerNew" class="drawer-new" type="button">新对话</button>
+    </div>
+    <div id="drawerList" class="drawer-list"></div>
+    <div class="drawer-foot">
+      <button id="drawerGear" class="link" type="button">本机 API 设置</button>
+    </div>
+  </aside>
+
+  <div id="actionMask" class="sheet-mask hidden">
+    <div class="sheet">
+      <h3 id="actionTitle">操作</h3>
+      <div id="actionBody"></div>
+      <div class="row"><button id="actionCancel" type="button">取消</button></div>
+    </div>
+  </div>
+
+  <div id="branchMask" class="sheet-mask hidden">
+    <div class="sheet">
+      <h3 id="branchTitle">分支</h3>
+      <p class="sub" id="branchSub"></p>
+      <div id="branchBody"></div>
+      <div class="row"><button id="branchCancel" type="button">取消</button></div>
+    </div>
+  </div>
+
+  <div id="renameMask" class="sheet-mask hidden">
+    <div class="sheet">
+      <h3>重命名对话</h3>
+      <input id="renameInput" type="text" maxlength="80" autocomplete="off">
+      <div class="row">
+        <button id="renameCancel" type="button">取消</button>
+        <button id="renameSave" class="primary" type="button">保存</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="editMask" class="sheet-mask hidden">
+    <div class="sheet">
+      <h3>编辑并重发</h3>
+      <p class="sub">会从这条提问开一条新分支，旧回答保留在分支里。</p>
+      <textarea id="editText" rows="4"></textarea>
+      <div class="row">
+        <button id="editCancel" type="button">取消</button>
+        <button id="editSave" class="primary" type="button">重发</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="settingsMask" class="sheet-mask hidden">
+    <div class="sheet">
+      <h3>本机 API 设置</h3>
+      <p class="sub">电脑关闭时，手机直接连这个网关做纯文本问答。Key 只保存在本机；不执行电脑任务。</p>
+      <div class="field">
+        <label for="base">接口地址</label>
+        <input id="base" type="url" inputmode="url" autocomplete="off" spellcheck="false"
+               placeholder="https://myai.bupt.edu.cn/llm-gw/v1">
+      </div>
+      <div class="field">
+        <label for="model">模型</label>
+        <input id="model" type="text" autocomplete="off" spellcheck="false"
+               placeholder="deepseek-v4-flash">
+      </div>
+      <div class="field">
+        <label for="key">API Key</label>
+        <input id="key" type="password" autocomplete="off" spellcheck="false"
+               placeholder="填写网关的 API Key">
+      </div>
+      <div id="cfgmsg" class="cfgmsg"></div>
+      <div class="row">
+        <button id="cfgCancel" type="button">取消</button>
+        <button id="cfgSave" class="primary" type="button">保存</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast"></div>
+</div>
+
+<script src="marked.umd.js"></script>
+<script src="purify.min.js"></script>
+<script src="local_chat.js"></script>
+</body>
+</html>

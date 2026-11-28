@@ -1,0 +1,63 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# 本地配置（可能含 API Key，绝对不要提交）
+.env
+# 模型库：多套接入配置，同样是明文 Key
+models.json
+
+# 运行时产物
+workspace/runs/
+workspace/output/
+workspace/conversations/
+*.log
+
+# 打包中间产物 / 打包出来的 exe
+build/
+dist/
+dist_tmp/
+/LAser.exe
+
+# 图标候选图 / 临时备份（2026-10-30 清理时补的）
+_backup/
+assets/icon_candidates/
+
+# 编辑器
+.vscode/
+.idea/
+fix_digest.txt
+
+# 插件运行时数据（dsh 内核写在这里，可能含凭据）
+.plugin-data/
+# 分发包与压缩包
+release/
+dist/
+**/*.zip
+**/*.tar.gz
+
+# 插件内置二进制与下载缓存
+plugins/**/vendor/
+plugins/.tmp/
+**/*.part
+
+# 第三方扩展数据（若运行需要则删掉这一行）
+ext/
+
+plugins/dsh-our-free-model/
+data/voice/
+workspace/cache/
+workspace/data/
+workspace/usage.jsonl
+workspace/window.json
+demo-550c-boot/voice/
+
+# 本机学习到的私有格式 spec 与运行指标（用户状态，不该进仓库）
+workspace/formats/
+workspace/fix_history/
+workspace/metrics.jsonl*
+
+# 本地小模型的运行时状态：硬件探测缓存 + 实测速度点（每台机器都不一样）
+workspace/local_ai_hw.json
+workspace/local_ai_speed.jsonl

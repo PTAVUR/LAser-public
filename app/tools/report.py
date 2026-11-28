@@ -1,0 +1,298 @@
+"""成品工具：把图表、表格和模型写的文字拼成一份可交付的 HTML 报告。
+
+排版是确定性的（模板固定），模型只负责写 summary / conclusion 这类自然语言。
+这个分工很重要：模型不擅长排版，一旦让它直接吐 HTML，成品质量会随机的。
+
+外部来源：下方 `TEMPLATE` 与全部样式为本项目原创，未使用任何 CSS 框架或
+开源报告模板；图表由 `chart.py` 手写 SVG 生成，不依赖图表库。
+"""
+from __future__ import annotations
+
+import datetime as _dt
+from pathlib import Path
+
+import pandas as pd
+from pydantic import BaseModel, Field
+
+from ..registry import Tool, ToolContext
+from ..sandbox import SandboxError, claim_path
+from ..schemas import ToolResult
+from .chart import _esc, _fmt
+
+
+class ReportArgs(BaseModel):
+    title: str = Field(description="报告标题")
+    summary: str = Field(default="", description="开头的导语，2-4 句话概括结论")
+    charts: list[str] = Field(default_factory=list,
+                              description="要嵌入的图表：可写图片文件名（chart_1.svg），"
+                                          "也可以直接写画图那一步的 id（如 s3）")
+    tables: list[str] = Field(default_factory=list, description="要附上的明细表所在步骤 id")
+    table_title: str = Field(default="汇总明细", description="明细表的小标题")
+    conclusion: str = Field(default="", description="结论与建议，可分行")
+    filename: str = Field(default="report.html", description="输出文件名")
+
+
+TEMPLATE = """<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{title}</title>
+<style>
+  :root {{
+    --ink:#1F2328; --ink2:#5F5E5A; --ink3:#8A8A85;
+    --line:#E8E8E4; --bg:#FFFFFF; --soft:#F7F7F4; --accent:#185FA5;
+  }}
+  * {{ box-sizing:border-box; }}
+  body {{ margin:0; background:var(--bg); color:var(--ink);
+    font-family:"Microsoft YaHei","PingFang SC","Hiragino Sans GB",-apple-system,sans-serif;
+    line-height:1.7; }}
+  .wrap {{ max-width:900px; margin:0 auto; padding:56px 32px 72px; }}
+  .kicker {{ font-size:12px; letter-spacing:.18em; color:var(--accent); margin-bottom:14px; }}
+  h1 {{ font-size:30px; line-height:1.35; font-weight:500; margin:0 0 12px; letter-spacing:-.01em; }}
+  .meta {{ font-size:12.5px; color:var(--ink3); border-bottom:1px solid var(--line);
+    padding-bottom:22px; margin-bottom:30px; }}
+  .lead {{ font-size:15px; color:var(--ink2); background:var(--soft);
+    border-left:3px solid var(--accent); border-radius:0 8px 8px 0;
+    padding:18px 22px; margin:0 0 34px; white-space:pre-wrap; }}
+  .kpis {{ display:flex; gap:14px; flex-wrap:wrap; margin:0 0 34px; }}
+  .kpi {{ flex:1 1 150px; border:1px solid var(--line); border-radius:10px; padding:16px 18px; }}
+  .kpi .k {{ font-size:12px; color:var(--ink3); margin-bottom:6px; }}
+  .kpi .v {{ font-size:23px; font-weight:500; letter-spacing:-.02em; }}
+  h2 {{ font-size:15px; font-weight:500; margin:38px 0 14px; color:var(--ink); }}
+  .card {{ border:1px solid var(--line); border-radius:12px; padding:20px 20px 14px;
+    margin-bottom:20px; background:#fff; }}
+  .card svg {{ display:block; }}
+  table {{ width:100%; border-collapse:collapse; font-size:13px; }}
+  th {{ text-align:left; font-weight:500; color:var(--ink2); background:var(--soft);
+    padding:9px 12px; border-bottom:1px solid var(--line); white-space:nowrap; }}
+  td {{ padding:9px 12px; border-bottom:1px solid var(--line); }}
+  tr:last-child td {{ border-bottom:none; }}
+  td.num {{ text-align:right; font-variant-numeric:tabular-nums; }}
+  .concl {{ border:1px solid var(--line); border-radius:12px; padding:22px 24px;
+    margin-top:34px; white-space:pre-wrap; font-size:14px; color:var(--ink2); }}
+  .concl h2 {{ margin-top:0; }}
+  footer {{ margin-top:46px; padding-top:18px; border-top:1px solid var(--line);
+    font-size:12px; color:var(--ink3); }}
+</style></head><body><div class="wrap">
+  <div class="kicker">{kicker}</div>
+  <h1>{title}</h1>
+  <div class="meta">{meta}</div>
+  {lead}
+  {kpis}
+  {charts}
+  {table}
+  {conclusion}
+  <footer>本报告由 LAser 自动生成 · 运行编号 {run_id} · 所有数字由工具计算，文字由大模型撰写</footer>
+</div></body></html>"""
+
+
+def _table_html(df: pd.DataFrame, title: str) -> str:
+    labels = dict(df.attrs.get("label_map", {}))
+    df = df.head(30)
+    num_cols = {c for c in df.columns if pd.api.types.is_numeric_dtype(df[c])}
+    head = "".join(f"<th>{_esc(labels.get(str(c), c))}</th>" for c in df.columns)
+    rows = []
+    for _, r in df.iterrows():
+        tds = []
+        for c in df.columns:
+            v = r[c]
+            cls = ' class="num"' if c in num_cols else ""
+            tds.append(f"<td{cls}>{_esc(_fmt(v) if c in num_cols else v)}</td>")
+        rows.append("<tr>" + "".join(tds) + "</tr>")
+    note = "（最多展示前 30 行）" if len(df) >= 30 else ""
+    return (
+        f'<h2>{_esc(title)}{note}</h2><div class="card" style="padding:6px 0;overflow:auto">'
+        f'<table><thead><tr>{head}</tr></thead><tbody>{"".join(rows)}</tbody></table></div>'
+    )
+
+
+def _kpis_html(frames: list[pd.DataFrame]) -> str:
+    if not frames:
+        return ""
+    df = frames[0]
+    cards = [("类目数", f"{len(df)}")]
+    if "value" in df.columns:
+        s = pd.to_numeric(df["value"], errors="coerce")
+        cards.append(("合计", _fmt(s.sum())))
+        cards.append(("最高", _fmt(s.max())))
+        if len(df) > 1:
+            cards.append(("平均", _fmt(s.mean())))
+    if len(cards) < 2:
+        cards.append(("字段数", f"{len(df.columns)}"))
+    inner = "".join(
+        f'<div class="kpi"><div class="k">{_esc(k)}</div><div class="v">{_esc(v)}</div></div>'
+        for k, v in cards
+    )
+    return f'<div class="kpis">{inner}</div>'
+
+
+def _resolve_chart(artifacts_dir: Path, name: str) -> Path | None:
+    """找出模型引用的那张图。
+
+    真实模型经常把上一步产出的相对路径整条抄过来（`output/<run>/chart_1.svg`），
+    也可能漏了 `.svg`、把分隔符写成反斜杠。只按原样找的话，
+    图表会被静默跳过 —— 报告里没图，用户以为是画图那一步坏了。
+    """
+    raw = str(name or "").strip().replace("\\", "/")
+    if not raw:
+        return None
+    # 只认 artifacts_dir 里的图：绝对路径/UNC/.. 会让模型读到区外文件
+    # （甚至先连 SMB 再报错）。保留原相对路径的语义，但最终必须落在 artifacts_dir。
+    if raw.startswith(("/", "//", "/?/")) or Path(raw).is_absolute() or ".." in Path(raw).parts:
+        raw = Path(raw).name
+    base = Path(raw).name
+    root = artifacts_dir.resolve()
+    candidates = [
+        artifacts_dir / raw,
+        artifacts_dir / base,
+        artifacts_dir / f"{raw}.svg",
+        artifacts_dir / f"{base}.svg",
+    ]
+    for p in candidates:
+        try:
+            rp = p.resolve()
+            rp.relative_to(root)
+            if rp.is_file():
+                return rp
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def _charts_from_step(ctx: ToolContext, ref: str) -> list[Path]:
+    """模型把 `charts` 写成**步骤 id**（`s3`）时，从该步骤的产物里挑图。
+
+    为什么不硬把参数改成"只认步骤 id"：`charts` 也接受纯文件名更灵活
+    （用户可能想嵌一张不是本步骤产出的图）。两种写法都认，代价只是多查一张表。
+
+    只挑 svg/png —— 一步可能同时产出 csv，把 csv 当图嵌进 HTML 会变成乱码。
+    """
+    out: list[Path] = []
+    for rel in ctx.step_artifacts.get(ref.strip(), []):
+        p = _resolve_chart(ctx.artifacts_dir, rel)
+        if p is not None and p.suffix.lower() in (".svg", ".png", ".jpg", ".jpeg"):
+            out.append(p)
+    return out
+
+
+def _chart_block(path: Path) -> str:
+    """把一张图变成可嵌进报告的 HTML。
+
+    SVG 直接内联（保留矢量和文字）；PNG/JPEG 这类二进制图走 data URI ——
+    以前这里一律 `read_text(encoding="utf-8")`，遇到 PNG 会抛
+    UnicodeDecodeError，整份报告被判成程序内部错误。
+    """
+    suffix = path.suffix.lower()
+    if suffix == ".svg":
+        return f'<div class="card">{path.read_text(encoding="utf-8-sig")}</div>'
+    import base64
+
+    mime = {
+        ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+        ".gif": "image/gif", ".webp": "image/webp",
+    }.get(suffix)
+    if not mime:
+        raise ValueError(f"不支持的图表格式：{suffix}")
+    b64 = base64.b64encode(path.read_bytes()).decode("ascii")
+    return (f'<div class="card"><img alt="{_esc(path.name)}" '
+            f'src="data:{mime};base64,{b64}" style="max-width:100%;height:auto">'
+            f'</div>')
+
+
+def _render_report(
+    ctx: ToolContext,
+    title: str,
+    summary: str = "",
+    charts: list[str] | None = None,
+    tables: list[str] | None = None,
+    table_title: str = "汇总明细",
+    conclusion: str = "",
+    filename: str = "report.html",
+) -> ToolResult:
+    charts = charts or []
+    tables = tables or []
+
+    chart_html = []
+    missing_charts = []
+    for name in charts:
+        p = _resolve_chart(ctx.artifacts_dir, name)
+        if p is not None:
+            try:
+                chart_html.append(_chart_block(p))
+            except Exception:  # noqa: BLE001 —— 单张图坏了只跳过它，不把报告带下水
+                missing_charts.append(name)
+            continue
+        found = _charts_from_step(ctx, name)
+        if found:
+            for q in found:
+                try:
+                    chart_html.append(_chart_block(q))
+                except Exception:  # noqa: BLE001
+                    missing_charts.append(name)
+            continue
+        missing_charts.append(name)
+
+    frames, table_html = [], ""
+    for sid in tables:
+        df = ctx.data_store.get(sid)
+        if df is None:
+            continue
+        frames.append(df)
+        table_html += _table_html(df, table_title)
+
+    if not chart_html and not table_html and not (summary or conclusion):
+        return ToolResult(
+            ok=False,
+            error_code="EMPTY_REPORT",
+            error="报告没有任何内容：charts、tables、summary、conclusion 全为空",
+        )
+
+    name = filename.strip() or "report.html"
+    if not name.lower().endswith(".html"):
+        name += ".html"
+    name = ctx.sandbox.safe_name(name)
+
+    html = TEMPLATE.format(
+        kicker="数据分析报告",
+        title=_esc(title),
+        meta=f"生成时间 {_dt.datetime.now():%Y-%m-%d %H:%M} · 共 {len(chart_html)} 张图表 · "
+        f"{len(frames)} 张明细表"
+        + (f' · 原始任务「{_esc(ctx.task)}」' if ctx.task else ""),
+        lead=f'<div class="lead">{_esc(summary)}</div>' if summary else "",
+        kpis=_kpis_html(frames),
+        charts="".join(chart_html),
+        table=table_html,
+        conclusion=f'<div class="concl"><h2>结论与建议</h2>{_esc(conclusion)}</div>'
+        if conclusion
+        else "",
+        run_id=ctx.run_id,
+    )
+
+    # 占名再写：同一轮里已经有 report.html 时改存 report_2.html，
+    # 而不是把上一份报告无声覆盖掉（2026-11-23，与 make_chart 同一个问题）。
+    try:
+        out = claim_path(ctx.artifacts_dir, name)
+    except SandboxError as e:
+        return ToolResult(ok=False, error_code=e.code, error=str(e))
+    name = out.name
+    out.write_text(html, encoding="utf-8")
+
+    warnings = [f"找不到图表 {missing_charts}，已在报告中跳过"] if missing_charts else []
+    return ToolResult(
+        ok=True,
+        data={"artifact": name, "charts": len(chart_html), "tables": len(frames),
+              "bytes": len(html.encode("utf-8"))},
+        summary=f"生成报告 {name}（{len(chart_html)} 图 / {len(frames)} 表）",
+        warnings=warnings,
+        artifacts=[ctx.sandbox.rel(out)],
+    )
+
+
+TOOLS = [
+    Tool(
+        name="render_report",
+        description="把图表、明细表和文字组装成一份可下载的 HTML 报告（最终成品）",
+        category="render",
+        args_model=ReportArgs,
+        fn=_render_report,
+    ),
+]

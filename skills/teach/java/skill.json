@@ -1,0 +1,26 @@
+{
+  "id": "java",
+  "name": "Java 零基础入门",
+  "hint": "Java 零基础计划式课程：12 个单元约 72 小时，每天 1 小时约 2.5-3 个月，从 Hello World 到学生管理系统",
+  "summary": "Java 零基础计划式课程：12 个单元约 72 小时，每天 1 小时约 2.5-3 个月，从 Hello World 到学生管理系统",
+  "order": 200,
+  "default": false,
+  "need": "",
+  "requires": [],
+  "mode": "plan",
+  "topic": "Java 零基础入门",
+  "level": "零基础",
+  "daily_minutes": 60,
+  "estimated_hours": 72,
+  "references": [
+    "《Java 核心技术 卷 I》（原书第 12 版）",
+    "Oracle 官方 Java Tutorials",
+    "菜鸟教程 Java 部分",
+    "黑马程序员《Java 基础》视频（B 站）"
+  ],
+  "examples": [
+    "每天 1 小时，约 2.5-3 个月学完核心语法",
+    "每单元结束有可验证的小练习，不是看完就算过",
+    "学完能独立完成控制台版学生管理系统"
+  ]
+}

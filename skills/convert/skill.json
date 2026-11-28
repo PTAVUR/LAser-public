@@ -1,0 +1,59 @@
+{
+  "id": "convert",
+  "name": "格式转换",
+  "hint": "图片/文档/表格/音视频互转；私有二进制与 csv/xlsx/json 互转、私有直转；效果器预设 .prst ↔ JSON；见过的格式会记档案，下次直接复用不重查",
+  "route_hint": "转换文件格式（换成另一种扩展名）：Word/PDF/Excel/图片/PPT/音视频/电子书互转，压缩、合并多个文件、多图合 PDF、PDF 按页拆分",
+  "summary": "把文件从一种格式转成另一种：Word/WPS 转 PDF、PDF 转 Word 或 Excel、HEIC 与相机 RAW 转 JPG、Excel 与 ODS/CSV 互转、PPT 逐页转图、视频转 GIF 或抽音频、EPUB/MOBI 提取文字，也能把多张图片合成一份 PDF、把多份 PDF 合成一份。转换在本机完成，文件不上传。另外支持**私有二进制格式**：从 2 份以上样本里推结构、登记成适配器，之后私有格式↔csv/xlsx/json、私有 A↔私有 B 都能转。遇到没见过的格式，会先认它「是谁的变体」、上网查有没有现成实现，再决定自己逆向；两个私有格式之间按**字段语义**（名称、单位、取值范围）对齐，转完逐值核对。研究过的格式和转换路线会存进本地档案，同类型文件下次直接复用，不再重复搜集资料或重写解析器。",
+  "order": 15,
+  "default": true,
+  "requires": [],
+  "modules": [
+    "convert",
+    "format",
+    "research"
+  ],
+  "examples": [
+    "把这份 Word 转成 PDF",
+    "这几张 HEIC 图片转成 JPG",
+    "把扫描版 PDF 转成可编辑的 Word",
+    "这个文件夹的图片合成一份 PDF",
+    "把视频里的音频提取成 mp3",
+    "这个 .dat 是什么格式，能转成 csv 吗",
+    "把这份私有存档转成另一款软件的格式",
+    "我这里有三种导出文件，帮我看看它们是不是同一种格式",
+    "把这个效果器预设 .prst 转成 JSON，看看各个模块的参数",
+    "改一下这个预设的音量再写回 .prst"
+  ],
+  "credit": {
+    "label": "采用公开软件",
+    "name": "FlyingMouse Format（飞鼠格式）",
+    "author": "牢蜂（LaoFeng）",
+    "repo": "https://github.com/LaoFeng-mouse/flyingmouse-format",
+    "license": "非商用许可（Non-Commercial）",
+    "licenseUrl": "https://github.com/LaoFeng-mouse/flyingmouse-format/blob/main/LICENSE",
+    "note": "转换由该程序完成，本项目只调用它的本地命令行，不打包、不修改、不转售。禁止商用与套壳，详见 skills/convert/NOTICE.md"
+  },
+  "module_needs": {
+    "convert": "flyingmouse"
+  },
+  "subskills": [
+    {
+      "id": "convert",
+      "name": "通用格式互转",
+      "module": "convert",
+      "summary": "docx/pdf/xlsx/图片/音视频/电子书互转（由 FlyingMouse Format 执行）"
+    },
+    {
+      "id": "format",
+      "name": "私有格式",
+      "module": "format",
+      "summary": "认一个软件自己的二进制格式，转成通用表格，再写回另一个私有格式"
+    },
+    {
+      "id": "research",
+      "name": "格式侦察与迁移",
+      "module": "research",
+      "summary": "先判断格式是哪个通用格式的变体、有没有现成方案，再把两个私有格式的字段语义对齐并核对效果"
+    }
+  ]
+}

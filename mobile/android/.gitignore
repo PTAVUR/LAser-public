@@ -1,0 +1,15 @@
+# 本地配置（SDK 路径 / 签名），不进 Git
+local.properties
+
+# 构建产物
+build/
+.gradle/
+app/build/
+build_first.log
+*.iml
+.idea/
+
+# 签名材料
+keystore.properties
+*.jks
+*.keystore
