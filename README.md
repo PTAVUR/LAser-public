@@ -1034,7 +1034,7 @@ python scripts/make_sample_data.py
 | fpdf2 | 导出 PDF（纯 Python，无外部依赖） | **LGPL-3.0** | 仅导出 PDF 时需要 |
 | pyinstaller | 打包成 exe | GPL-2.0 + 例外条款 | 仅打包时需要 |
 | Pillow | 画图标（只给 scripts/ 用） | MIT-CMU | 仅改图标时需要 |
-| ext/route（路线程序副本） | 铁路 / 空铁联程规划 | 本项目自有 | 仅 `route_plan` 需要 |
+| ext/route（路线引擎，代码在仓库） | 铁路 / 空铁联程规划 | 本项目自有；第三方数据见 NOTICE | 仅 `route_plan` 需要 |
 | [ollama](https://ollama.com)（外部程序） | 跑本地小模型的首选运行时 | MIT | 可选；没装就回落到内置服务 |
 
 图表**不依赖任何绘图库**：由 `app/tools/chart.py` 直接生成内联 SVG，
@@ -1139,7 +1139,7 @@ LAser/
 │   │   └── tools/media.py     media_info / trim_media / grab_frames / play_media
 │   └── travel/                路线规划 / 旅行计划（skill.json + prompt.md）
 │       └── tools/             route.py（route_plan）+ travel.py（travel_plan）
-├── ext/route/                 ★ 外部程序「路线程序」的副本（planner.py + data/ + cache/）
+├── ext/route/                 路线引擎代码（planner.py + app.py + scrape.py；数据/缓存在本机生成）
 ├── web/index.html             前端（单文件，原生 JS）
 ├── scripts/
 │   ├── make_sample_data.py    样例数据
@@ -1994,36 +1994,42 @@ skills/tools/<工具名>/
 
 ---
 
-## 路线能力之一：接入路线程序（route_plan）
+## 路线能力之一：路线规划（route_plan）
 
-把「路线程序」（铁路 + 空铁联程规划器）整个复制到 `ext/route/`，agent 就能自己带参数
-去查、自己读结果：问一句「北京南到上海虹桥怎么走最快」，它会拆出一步 `route_plan`，
-传站名和换乘上限，拿到结构化的车次 / 时刻 / 换乘等待 / 票价，再用人话回答你。
+`ext/route/` 里是本项目自己的路线引擎（铁路 + 空铁联程规划器）。agent 会带参数去查、
+读结构化结果：问一句「北京南到上海虹桥怎么走最快」，它会拆出一步 `route_plan`，
+传站名和换乘上限，拿到车次 / 时刻 / 换乘等待 / 票价，再用人话回答。
 
 ```
 ext/route/
-├── planner.py      ← 真正被调用的模块（agent 用 importlib 按路径加载它）
-├── app.py / scrape.py / 抓取初版数据.py   ← 原程序其它部分，保持完整以便独立使用
-├── data/           原始配置、机场表、地图缓存
-└── cache/api/      12306 区间车次 / 车次经停缓存（初版 99 条干线，离线也能查）
+├── planner.py      真正被调用的模块（agent 用 importlib 按路径加载它）
+├── app.py          独立 Tk 界面，可单独运行
+├── scrape.py       车站/机场/线路数据抓取
+├── README.md
+└── NOTICE.md       数据源署名与条款
 ```
 
-三个设计取舍，答辩时可以讲：
+公开仓库只包含**代码**，不包含 `cache/api/`、`cache/web/station_name.js` 和
+`data/schedule/`：这些是第三方页面/接口的抓取或派生数据，按条款不应随仓库分发。
+第一次查询时，程序会按需联网获取车站字典、机场和 OpenFlights 航线数据，并在本机生成缓存。
+
+三个实现取舍：
 
 | 取舍 | 为什么 |
 |---|---|
-| **不解析它的 stdout，而是 import 它的 `planner.py`** | 直接调 `search_routes()` 拿结构化数据，少一层文本解析；换行、编码、进度行都不会让结果碎掉 |
-| **不把它打进 exe** | planner 会把 cache/、data/ 写在**自己所在目录**，而 PyInstaller 的临时目录退出即删 —— 打进去等于每次启动都白抓一遍数据。所以它始终是 exe 旁边的一个文件夹 |
-| **它照样走联网授权门** | 查询会访问 12306 与火车票网，所以 `network=True`，用户点「以后都允许」才不再询问；工具还起一个 0.5 秒轮询的看门狗，把「停止」桥给 planner 的协作式取消，不用等它自己跑完 |
+| **不解析 stdout，而是 import `planner.py`** | 直接调 `search_routes()` 拿结构化数据，少一层文本解析；换行、编码、进度行都不会让结果碎掉 |
+| **不把它打进 exe** | planner 会把 `cache/`、`data/` 写在自己所在目录，而 PyInstaller 的临时目录退出即删；打进去等于每次启动都白抓一遍数据。所以它始终是 exe 旁边的一个文件夹 |
+| **查询走联网授权门** | 查询会访问 12306 与火车票网，所以 `network=True`，用户点「以后都允许」才不再询问；工具还起一个 0.5 秒轮询的看门狗，把「停止」桥给 planner 的协作式取消，不用等它自己跑完 |
 
-用之前留意两点：
+使用前留意：
 
-- 单次查询要连多次接口：**冷启动 30~60 秒**，命中缓存 1~5 秒。界面会实时打出「路线查询中（n）」。
-  想快就让它平时多跑跑，把 cache 养热。
+- 单次查询要连多次接口：**冷启动约 30~60 秒**，命中缓存 1~5 秒。界面会实时打出「路线查询中（n）」。
 - 换目录 / 换机器改 `.env` 的 `ROUTE_HOME` 即可，不用动代码。目录缺失只会让这一个工具报
   `ROUTE_MISSING`，其它工具照常可用。
-- 这份 `ext/route` 是**快照**：原程序还在 `E:\其余程序\程序\路线程序` 独立演进。想刷新缓存，
-  在 `ext/route` 里跑一次 `python 抓取初版数据.py`，或者直接把原目录重新复制过来。
+- 只下载单文件 exe、且 exe 旁边没有 `ext/route/` 时，路线/旅行技能会显示不可用；
+  需要路线能力时使用源码或带 `ext/route` 的分发包。
+- 第三方数据条款见 [`ext/route/NOTICE.md`](ext/route/NOTICE.md)；不要把 `cache/` 或
+  `data/` 下的抓取结果提交到 Git 或再分发。
 
 ---
 

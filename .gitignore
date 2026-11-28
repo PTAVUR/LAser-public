@@ -42,8 +42,16 @@ plugins/**/vendor/
 plugins/.tmp/
 **/*.part
 
-# 第三方扩展数据（若运行需要则删掉这一行）
-ext/
+# 第三方扩展数据；路线引擎只保留代码，不提交缓存和抓取数据
+ext/*
+!ext/route/
+ext/route/*
+!ext/route/*.py
+!ext/route/README.md
+!ext/route/NOTICE.md
+ext/route/cache/
+ext/route/data/
+ext/route/__pycache__/
 
 plugins/dsh-our-free-model/
 data/voice/
