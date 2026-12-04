@@ -38,7 +38,6 @@ CLI 的 `--output` 只允许单结果（多个会直接报错）。所以多文�
 from __future__ import annotations
 
 import json
-import os
 import re
 import subprocess
 import sys
@@ -98,7 +97,8 @@ def _exe(ctx: ToolContext) -> Path:
 
 def _clean_env() -> dict[str, str]:
     """给子进程的环境：摘掉会让 Electron 变 node 的那两个变量。"""
-    return {k: v for k, v in os.environ.items() if k.upper() not in _STRIP_ENV}
+    from app.childenv import clean_env
+    return clean_env()
 
 
 def _run_cli(ctx: ToolContext, argv: list[str], timeout: float = 0.0) -> dict:
@@ -538,6 +538,7 @@ TOOLS = [
         category="compute",
         args_model=ConvertArgs,
         fn=_convert_file,
+        write=True,
     ),
     Tool(
         name="format_targets",
@@ -555,6 +556,7 @@ TOOLS = [
         category="compute",
         args_model=ImagesToPdfArgs,
         fn=_images_to_pdf,
+        write=True,
     ),
     Tool(
         name="merge_pdfs",
@@ -562,5 +564,6 @@ TOOLS = [
         category="compute",
         args_model=MergePdfsArgs,
         fn=_merge_pdfs,
+        write=True,
     ),
 ]

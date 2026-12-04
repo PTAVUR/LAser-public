@@ -9,24 +9,31 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+import shutil
 import stat
 import subprocess
+import tempfile
+import threading
+import time
 import zipfile
 from pathlib import Path
 from urllib.parse import unquote
 
 from fastapi import APIRouter, HTTPException, Request
 
-from .. import state
 from .. import notify as sysnotify
+from .. import state
 from ..config import CONFIG
 from ..sandbox import SandboxError
 
 router = APIRouter()
 
-# 允许拖进来的类型：都是"表格/文本"，`read_table` 认得的那几种，加上 md/txt
-ALLOWED_SUFFIX = {".csv", ".tsv", ".xlsx", ".xls", ".json", ".txt", ".md"}
-MAX_BYTES = 80 * 1024 * 1024          # 80 MB：再大就不该用这个入口
+# 数据面板优先展开的表/文本类型（只影响"列名探测"，不影响上传）。
+# 上传不再按后缀白名单拦截：视频、音频、压缩包、安装包、任意扩展名都收。
+DATA_SUFFIX = {".csv", ".tsv", ".xlsx", ".xls", ".json", ".txt", ".md"}
+# 上传上限 2 GB。视频/音频很容易超过旧的 80 MB；写入走临时文件 + 流式落盘，
+# 不再把整个文件读进内存（2 GB 全塞进 bytearray 会把进程直接顶爆）。
+MAX_BYTES = 2 * 1024 * 1024 * 1024
 # 文件名只留安全字符：中文、字母、数字、点、下划线、连字符、空格
 _SAFE = re.compile(r"[^\w\u4e00-\u9fa5.\- ]+")
 # 超过这个大小就不数行数了：为了列表里一个数字去读 200MB 的文件不值得
@@ -34,6 +41,19 @@ _COUNT_LIMIT = 20 * 1024 * 1024
 # 扫目录时最多记这么多条候选（只 stat，不解析），再多就不再往下走：
 # 读区被指向整个数据盘时，靠这个上限保住"打开侧栏不卡"。
 _SCAN_MAX = 3000
+# 上传并发上限：同时写 4 个 2GB 文件已经够把普通机械盘打满，再多只会互相拖慢。
+_MAX_CONCURRENT_UPLOADS = 4
+# 每次写入前至少留这么多空间给系统/日志，别把盘写到 0 字节。
+_UPLOAD_RESERVE = 32 * 1024 * 1024
+_UPLOAD_CHUNK = 8 * 1024 * 1024
+_PART_MAX_AGE = 24 * 3600
+_PART_SWEEP_EVERY = 3600
+_UPLOAD_LOCK = threading.Lock()
+_UPLOADS_ACTIVE = 0
+_ACTIVE_PARTS: set[str] = set()
+_PART_SWEPT: dict[str, float] = {}
+# xlsx 解析前先看 zip 条目数：几万个条目的压缩包不值得为了侧栏一个数字去打开。
+_MAX_OFFICE_ENTRIES = 20000
 # 行列数缓存：key = (路径, mtime, 大小)。侧栏刷新很频繁，重复数同一个文件没有意义。
 _SHAPE_CACHE: dict[tuple[str, int, int], tuple[int | None, int | None]] = {}
 
@@ -54,28 +74,114 @@ def _is_reparse(path: Path) -> bool:
 
 
 def _clean_name(raw: str) -> str:
-    """只取文件名本身（去掉 `../` 之类的路径），并限制成安全的字符集。"""
+    """只取文件名本身（去掉 `../` 之类的路径），并限制成安全的字符集。
+
+    这里**不按后缀拦截**：上传支持任意文件类型（视频/音频/压缩包等）。
+    后缀只用于数据面板决定要不要展开列名，不用于判断能不能收。
+    """
     name = Path(unquote(raw or "")).name.strip()
-    name = _SAFE.sub("_", name)
+    name = _SAFE.sub("_", name).rstrip(" .")
     if not name or name in (".", ".."):
         raise HTTPException(400, "文件名不合法")
-    if Path(name).suffix.lower() not in ALLOWED_SUFFIX:
-        raise HTTPException(
-            400, f"只支持 {'、'.join(sorted(ALLOWED_SUFFIX))} 这些格式")
     return name
 
 
-def _free_name(folder: Path, name: str) -> Path:
-    """同名就加 `-2`、`-3`，绝不覆盖用户已有的文件（覆盖是不可逆的）。"""
+def _claim_name(folder: Path, name: str) -> Path:
+    """原子占一个不存在的名字，返回已创建的空占位文件。
+
+    以前是「先 exists() 再 os.replace()」：两个上传同时判断"名字空着"，后者
+    就会静默覆盖前者。这里用 O_CREAT|O_EXCL 原子占名，失败才试 `-2`、`-3`；
+    上传完成后把临时文件 replace 到这个占位文件上（仍不会碰别人的文件）。
+    """
+    def _make(path: Path) -> bool:
+        try:
+            fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            return False
+        except PermissionError:
+            # Windows 对“同名目录”返回 PermissionError 而不是 FileExistsError；
+            # 目录也算被占用，继续试 -2。真正没权限时（路径不存在）仍要报错。
+            if os.path.lexists(str(path)):
+                return False
+            raise
+        except OSError:
+            raise
+        os.close(fd)
+        return True
+
     target = folder / name
-    if not _is_reparse(target) and not target.exists():
+    if _make(target):
         return target
-    stem, suffix = Path(name).stem, Path(name).suffix
+    stem, suffix = target.stem, target.suffix
     for i in range(2, 1000):
         cand = folder / f"{stem}-{i}{suffix}"
-        if not _is_reparse(cand) and not cand.exists():
+        if _make(cand):
             return cand
     raise HTTPException(409, "同名文件太多了，先清理一下再传")
+
+
+def _begin_upload() -> None:
+    """占一个上传槽；超了直接 429，不让十几个 2GB 请求一起抢磁盘。"""
+    global _UPLOADS_ACTIVE
+    with _UPLOAD_LOCK:
+        if _UPLOADS_ACTIVE >= _MAX_CONCURRENT_UPLOADS:
+            raise HTTPException(
+                429, f"同时上传的文件太多了（最多 {_MAX_CONCURRENT_UPLOADS} 个），请等一个传完再试")
+        _UPLOADS_ACTIVE += 1
+
+
+def _end_upload(tmp: Path | None = None) -> None:
+    global _UPLOADS_ACTIVE
+    with _UPLOAD_LOCK:
+        if _UPLOADS_ACTIVE > 0:
+            _UPLOADS_ACTIVE -= 1
+        if tmp is not None:
+            _ACTIVE_PARTS.discard(str(tmp))
+
+
+def _disk_free(folder: Path) -> int | None:
+    try:
+        return int(shutil.disk_usage(folder).free)
+    except OSError:
+        return None
+
+
+def _check_space(folder: Path, incoming: int = 0, label: str = "上传") -> None:
+    free = _disk_free(folder)
+    if free is None:
+        return
+    if free < incoming + _UPLOAD_RESERVE:
+        need = (incoming + _UPLOAD_RESERVE) / (1024 ** 3)
+        left = free / (1024 ** 3)
+        raise HTTPException(
+            507, f"磁盘剩余空间不足：{label}需要至少 {need:.1f} GB，当前只剩 {left:.1f} GB")
+
+
+def _cleanup_upload_parts(folder: Path) -> None:
+    """清掉进程异常退出留下的 `.upload-*.part`（只清超过 24 小时且没人用的）。"""
+    now = time.time()
+    key = str(folder)
+    with _UPLOAD_LOCK:
+        if now - _PART_SWEPT.get(key, 0.0) < _PART_SWEEP_EVERY:
+            return
+        _PART_SWEPT[key] = now
+    try:
+        candidates = list(folder.glob(".upload-*.part"))
+    except OSError:
+        return
+    for p in candidates:
+        try:
+            if now - p.stat().st_mtime < _PART_MAX_AGE:
+                continue
+        except OSError:
+            continue
+        with _UPLOAD_LOCK:
+            if str(p) in _ACTIVE_PARTS:
+                continue
+        try:
+            p.unlink()
+        except OSError:
+            pass
 
 
 def _shape(path: Path) -> tuple[int | None, int | None]:
@@ -121,11 +227,22 @@ def _count_shape(path: Path) -> tuple[int | None, int | None]:
         if suffix == ".xlsx":
             from openpyxl import load_workbook
 
-            # xlsx 是压缩包：20MB 的压缩文件也可能解出几 GB，先看总量。
+            from ..preview import zip_entry_count
+
+            # xlsx 是压缩包：20MB 的压缩文件也可能解出几 GB，先看总量/条目数。
+            count = zip_entry_count(path)
+            if count is not None and count > _MAX_OFFICE_ENTRIES:
+                return None, None
             try:
                 with zipfile.ZipFile(path) as z:
-                    if sum(max(0, int(i.file_size)) for i in z.infolist()) > 64 << 20:
+                    infos = z.infolist()
+                    if len(infos) > _MAX_OFFICE_ENTRIES:
                         return None, None
+                    total = 0
+                    for info in infos:
+                        total += max(0, int(info.file_size))
+                        if total > 64 << 20:
+                            return None, None
             except (OSError, zipfile.BadZipFile):
                 return None, None
             wb = load_workbook(path, read_only=True, data_only=True)
@@ -141,10 +258,12 @@ def _count_shape(path: Path) -> tuple[int | None, int | None]:
 
 @router.get("/api/data/files")
 def list_data_files():
-    """读区里有哪些数据文件 —— 侧栏"数据"面板的数据源。
+    """读区里有哪些文件 —— 侧栏"数据 / 文件"面板的数据源。
 
     只读名字/大小/行列，不读内容：这个接口会被界面频繁调用，
     一旦开始解析整张表，打开侧栏就卡。
+    上传支持任意类型，所以这里也列任意普通文件；`data_like` 只告诉前端
+    "要不要显示画像按钮"，不代表文件能不能传。
     """
     # 先只 stat（便宜），按 mtime 取最近的 200 个，再给这 200 个算行列（贵）。
     # 反过来"先截断再排序"的话，os.walk 的顺序是文件系统顺序 —— 最新的产物
@@ -159,10 +278,10 @@ def list_data_files():
                            if not d.startswith(".") and d != "__pycache__"
                            and not _is_reparse(Path(dirpath) / d)]
             for name in filenames:
+                if len(found) >= _SCAN_MAX:
+                    break
                 p = Path(dirpath) / name
                 if _is_reparse(p):
-                    continue
-                if p.suffix.lower() not in ALLOWED_SUFFIX:
                     continue
                 rel_parts = p.relative_to(root).parts
                 if any(part.startswith(".") or part == "__pycache__" for part in rel_parts):
@@ -192,6 +311,7 @@ def list_data_files():
             "mtime": mtime,
             "rows": rows,
             "cols": cols,
+            "data_like": p.suffix.lower() in DATA_SUFFIX,
         })
     return {"files": out, "dirs": [str(d) for d in CONFIG.read_dirs]}
 
@@ -202,37 +322,108 @@ async def upload(request: Request, name: str = ""):
 
     用**原始 body** 而不是 multipart：少一个 `python-multipart` 依赖，
     前端 `fetch(url, {body: file})` 直接传，代码两边都短。
+
+    支持任意文件类型（视频 / 音频 / 压缩包 / 无扩展名都行）。写入走
+    「临时文件 + 分块落盘 + 原子占名/改名」：2 GB 的视频也不会整块塞进内存，
+    传一半失败也不会在读区留下半成品，同名并发上传也不会互相覆盖。
     """
-    folder = _read_root()
-    folder.mkdir(parents=True, exist_ok=True)
-    safe = _clean_name(name)
-
-    # 先看 Content-Length，能挡就挡；然后**流式**累积，别让一个超大请求
-    # 先被 request.body() 整块读进内存再判断 80MB。
-    length = request.headers.get("content-length")
-    if length:
-        try:
-            if int(length) > MAX_BYTES:
-                raise HTTPException(413, f"文件太大（上限 {MAX_BYTES // 1024 // 1024} MB）")
-        except ValueError:
-            pass
-    buf = bytearray()
-    async for chunk in request.stream():
-        if len(buf) + len(chunk) > MAX_BYTES:
-            raise HTTPException(413, f"文件太大（上限 {MAX_BYTES // 1024 // 1024} MB）")
-        buf.extend(chunk)
-    body = bytes(buf)
-    if not body:
-        raise HTTPException(400, "文件是空的")
-
-    target = _free_name(folder, safe)
+    _begin_upload()
+    part: Path | None = None
+    part_path: Path | None = None
+    claimed: Path | None = None
     try:
-        # 最多 80MB，直接写在事件循环线程里会把 SSE 心跳和其它请求一起卡住
-        await asyncio.to_thread(target.write_bytes, body)
+        folder = _read_root()
+        folder.mkdir(parents=True, exist_ok=True)
+        safe = _clean_name(name)
+        # 上传只能落数据文件，不能借读区覆盖 .env/models/schedules 等程序状态。
+        low = safe.lower()
+        if (low in {"schedules.json", "schedule_runs.jsonl", "models.json",
+                     "custom_prompt.json", "splash.json", "laser.log"}
+                or low.startswith((".env", "models.json.", "remote-audit",
+                                   "usage.", "metrics."))):
+            raise HTTPException(403, "这个文件名属于程序配置/状态，不能上传")
+        try:
+            state.SANDBOX.resolve(str(folder / safe))
+        except SandboxError as e:
+            raise HTTPException(403, str(e)) from e
+        limit_label = f"{MAX_BYTES / (1024 ** 3):g} GB"
+
+        # 先看 Content-Length，能挡就挡；没有长度就边收边数。
+        length = request.headers.get("content-length")
+        expected = 0
+        if length:
+            try:
+                expected = max(0, int(length))
+                if expected > MAX_BYTES:
+                    raise HTTPException(413, f"文件太大（上限 {limit_label}）")
+            except ValueError:
+                expected = 0
+        _check_space(folder, expected, f"上传（上限 {limit_label}）")
+        _cleanup_upload_parts(folder)
+
+        fd, tmp_name = tempfile.mkstemp(prefix=".upload-", suffix=".part",
+                                        dir=str(folder))
+        part = Path(tmp_name)
+        part_path = part
+        with _UPLOAD_LOCK:
+            _ACTIVE_PARTS.add(str(part))
+        total = 0
+        next_space_check = _UPLOAD_CHUNK * 8
+        with os.fdopen(fd, "wb") as out:
+            buf = bytearray()
+            async for chunk in request.stream():
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > MAX_BYTES:
+                    raise HTTPException(413, f"文件太大（上限 {limit_label}）")
+                buf.extend(chunk)
+                # 每 8 MB 落一次盘：既不让内存跟着文件大小长，也不至于每
+                # 64 KB 就切一次线程。写盘放线程池，避免卡住 SSE 心跳。
+                if len(buf) >= _UPLOAD_CHUNK:
+                    data = bytes(buf)
+                    buf.clear()
+                    await asyncio.to_thread(out.write, data)
+                # 分块传输时没有 Content-Length，只能边写边看盘；至少保住
+                # 32MB 的余量，别把系统盘写到完全没空间。
+                if total >= next_space_check:
+                    free = await asyncio.to_thread(_disk_free, folder)
+                    if free is not None and free < _UPLOAD_RESERVE:
+                        raise HTTPException(
+                            507, "磁盘剩余空间不足 32MB，已停止上传；请清理磁盘后重试")
+                    next_space_check = total + _UPLOAD_CHUNK * 8
+            if buf:
+                await asyncio.to_thread(out.write, bytes(buf))
+            await asyncio.to_thread(out.flush)
+            await asyncio.to_thread(os.fsync, out.fileno())
+        if total == 0:
+            raise HTTPException(400, "文件是空的")
+
+        # 上传已经完成，再原子占名并替换占位文件：
+        # 拖了 2GB 的几分钟里不会在读区留一个空文件；最后一步仍不覆盖任何已有文件。
+        claimed = _claim_name(folder, safe)
+        await asyncio.to_thread(os.replace, part, claimed)
+        target = claimed
+        part = None
+        claimed = None
+    except HTTPException:
+        raise
     except OSError as e:
         raise HTTPException(500, f"写不进去：{e}") from e
+    finally:
+        if part is not None:
+            try:
+                part.unlink()
+            except OSError:
+                pass
+        if claimed is not None:
+            try:
+                claimed.unlink()
+            except OSError:
+                pass
+        _end_upload(part_path)
     return {"ok": True, "name": target.name, "path": str(target),
-            "rel": target.relative_to(folder).as_posix(), "bytes": len(body)}
+            "rel": target.relative_to(folder).as_posix(), "bytes": total}
 
 
 # 后缀 → kind 的唯一正本在 app/schemas.py（2026-11-22 起两份合一，
@@ -247,6 +438,13 @@ def delete_file(path: str):
     只删普通文件：目录、符号链接、junction 一律拒绝，避免误删整个目录或
     顺着链接删到别处。路径仍走 Sandbox，越界会被挡。
     """
+    # 必须在 resolve **之前**看原始路径：resolve 会跟随链接，之后检查的
+    # 是链接目标，反而会把“删除链接”变成“删除原件”。
+    raw = Path(unquote(path))
+    checks = ([raw] if raw.is_absolute()
+              else [root / raw for root in (*CONFIG.read_dirs, *CONFIG.write_dirs)])
+    if any(_is_reparse(p) for p in checks):
+        raise HTTPException(400, "不删除符号链接/目录链接")
     try:
         target = state.SANDBOX.resolve(path, must_exist=True)
     except SandboxError as e:
@@ -308,6 +506,12 @@ def list_output_files(limit: int = 40):
                     break
                 p = Path(dirpath) / name
                 if _is_reparse(p):
+                    continue
+                # 写区可能被手工指到程序/工作区：成品列表也不能绕过沙箱的
+                # 敏感路径保护（.env / models.json / runs / conversations 等）。
+                try:
+                    state.SANDBOX.resolve(str(p))
+                except SandboxError:
                     continue
                 rel_parts = p.relative_to(root).parts
                 if any(part.startswith(".") or part == "__pycache__" for part in rel_parts):
@@ -374,6 +578,10 @@ def _decode_head(raw: bytes, encodings: tuple[str, ...]) -> str:
 
 def _file_text(p: Path) -> str:
     """取一份可搜索的纯文本。按 (路径, mtime, 大小) 缓存，重复搜同一个词不再读盘。"""
+    try:
+        state.SANDBOX.resolve(str(p))
+    except SandboxError:
+        return ""
     try:
         st = p.stat()
     except OSError:

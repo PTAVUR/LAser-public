@@ -12,12 +12,43 @@ from starlette.concurrency import run_in_threadpool
 
 from ..config import CONFIG
 from ..market import MarketError
+from ..market import check_updates as market_check_updates
 from ..market import install as market_install
 from ..market import search as market_search
 from ..market import uninstall as market_uninstall
+from ..market import update as market_update
 from ..plugins import HOST
 
 router = APIRouter()
+
+
+async def _confirm_remote(request: Request, kind: str, title: str,
+                          detail: str) -> None:
+    """远程插件动作必须电脑端确认；本机来源直接放行。
+
+    用异步等待，不占 FastAPI 线程池：否则 8 个待确认动作就能把线程池
+    占满，连电脑端轮询 `/api/remote/actions` 都拿不到线程。
+    """
+    from .. import remote_confirm
+    from ..remote_policy import LEASE, audit
+    from .remote import desktop_ok
+
+    if desktop_ok(request):
+        return
+    if not LEASE.active():
+        audit("remote.plugin", False, peer=request.client.host if request.client else "",
+              path=request.url.path, detail="远程写入租约未开启")
+        raise HTTPException(403, "远程写入未开启。请先在电脑上开启 30 分钟临时写入。")
+    if remote_confirm.too_many_pending():
+        raise HTTPException(429, "待确认的远程动作太多，请先在电脑上处理。")
+    peer = request.client.host if request.client else ""
+    ok = await remote_confirm.request_action_async(kind, title, detail, peer)
+    if ok and not LEASE.active():
+        ok = False   # 等待确认的 60 秒里租约可能刚好过期
+    audit("remote.plugin", ok, peer=peer, path=request.url.path,
+          detail=("电脑已确认：" if ok else "电脑未确认/超时：") + title)
+    if not ok:
+        raise HTTPException(403, "电脑端没有确认（或 60 秒内未响应），插件操作已取消。")
 
 
 @router.get("/api/plugins")
@@ -137,8 +168,50 @@ def search_market(q: str = "", limit: int = 30, category: str = "", refresh: int
     return result
 
 
+@router.get("/api/plugins/updates")
+def plugin_updates(refresh: int = 0):
+    """检测已装 dsh 插件是否有市场新版本；只读，不自动替换。"""
+    if not CONFIG.plugins_market:
+        return {"enabled": False, "items": [], "checked": 0}
+    try:
+        result = market_check_updates(CONFIG, HOST.plugins, refresh=bool(refresh))
+    except MarketError as e:
+        raise HTTPException(502, str(e)) from e
+    result["enabled"] = True
+    return result
+
+
+@router.post("/api/plugins/update")
+async def update_plugin(payload: dict, request: Request):
+    """One-click update with a backup; stops the old plugin before replacing files."""
+    pid = str((payload or {}).get("id") or "").strip()
+    version = str((payload or {}).get("version") or "").strip()
+    if not pid:
+        raise HTTPException(400, "没说是哪个插件")
+    target = next((p for p in HOST.plugins if p.id == pid), None)
+    if target is None:
+        raise HTTPException(404, f"没有叫 {pid} 的插件")
+    await _confirm_remote(request, "plugin.update",
+                          f"更新插件：{target.name or pid}",
+                          f"来源：{getattr(target, 'source', '') or '本地目录'}；版本：{version or '最新'}")
+    try:
+        out = await run_in_threadpool(
+            market_update, CONFIG, target, version=version,
+            before_replace=HOST.stop_all)
+    except MarketError as e:
+        # 失败时把旧插件重新加载回来，别让它一直处于 stop 状态。
+        try:
+            HOST.load(CONFIG, force=True)
+        except Exception:
+            pass
+        raise HTTPException(400, str(e)) from e
+    from .. import state
+    await run_in_threadpool(state.rebuild_registry)
+    return out
+
+
 @router.post("/api/plugins/install")
-def install_plugin(payload: dict):
+async def install_plugin(payload: dict, request: Request):
     """装一个插件。body：`{name}`（目录里的条目名）或 `{spec}`（包名/仓库地址）。
 
     这个接口是**同步**的：下载 + 解包 + 写清单 + 重载插件，一般 3～20 秒。
@@ -152,8 +225,12 @@ def install_plugin(payload: dict):
     version = str(body.get("version") or "").strip()
     if not name and not spec:
         raise HTTPException(400, "没说是哪个插件")
+    await _confirm_remote(request, "plugin.install",
+                          f"安装插件：{name or spec}",
+                          f"来源：{spec or name}；版本：{version or '最新'}")
     try:
-        out = market_install(CONFIG, spec=spec, name=name, version=version)
+        out = await run_in_threadpool(
+            market_install, CONFIG, spec=spec, name=name, version=version)
     except MarketError as e:
         raise HTTPException(400, str(e)) from e
     # 装完必须重建工具注册表。插件是"刚刚才接上"的，不重建的话它的工具
@@ -162,7 +239,7 @@ def install_plugin(payload: dict):
     # 手动点一次「重载」才变成 34 个。
     from .. import state
 
-    state.rebuild_registry()
+    await run_in_threadpool(state.rebuild_registry)
     return out
 
 
@@ -347,8 +424,24 @@ async def plugin_api(pid: str, path: str, request: Request):
     if request.url.query:
         target += "?" + request.url.query
 
+    # 插件 API 是转发到第三方进程的入口：先按 Content-Length 挡大包，
+    # 没有长度（chunked）也拒绝，避免无上限读进内存。
+    cl = (request.headers.get("content-length") or "").strip()
+    if request.method not in ("GET", "HEAD", "OPTIONS") and not cl.isdigit():
+        raise HTTPException(411, "缺少 Content-Length，无法限制插件请求体大小")
+    if cl.isdigit() and int(cl) > 32 * 1024 * 1024:
+        raise HTTPException(413, "插件请求体太大（最多 32MB）")
+    if request.headers.get("transfer-encoding"):
+        # 分块上传无法在读取前知道大小；这里不是文件上传口，直接拒绝。
+        raise HTTPException(411, "插件接口不接受分块请求体")
     body = await request.body()
-    headers = {k: v for k, v in request.headers.items()}
+    # 插件是第三方进程：不能把 LAser 的桌面/会话 Cookie、Authorization
+    # 或代理头转给它，否则插件页面/日志就能拿到整台电脑的钥匙。
+    drop = {"cookie", "authorization", "proxy-authorization",
+            "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto",
+            "x-real-ip", "forwarded"}
+    headers = {k: v for k, v in request.headers.items()
+               if k.lower() not in drop}
     if "accept" not in {k.lower() for k in headers}:
         headers["accept"] = "*/*"
 
@@ -389,13 +482,16 @@ def dsh_ui_status():
 
 
 @router.post("/api/plugins/uninstall")
-def uninstall_plugin(payload: dict):
+async def uninstall_plugin(payload: dict, request: Request):
     """卸一个插件：目录挪进 `plugins/.trash/`，不是真删。"""
     pid = str((payload or {}).get("id") or "").strip()
     if not pid:
         raise HTTPException(400, "没给插件 id")
+    await _confirm_remote(request, "plugin.uninstall",
+                          f"卸载插件：{pid}",
+                          "插件目录会移到 plugins/.trash/，模型与工具会从注册表撤掉。")
     try:
-        out = market_uninstall(CONFIG, pid)
+        out = await run_in_threadpool(market_uninstall, CONFIG, pid)
     except MarketError as e:
         raise HTTPException(400, str(e)) from e
     # 卸掉的插件不会再加载，它注册的模型留在库里就是几条点了必报错的僵尸条目
@@ -409,5 +505,5 @@ def uninstall_plugin(payload: dict):
     # 一调就是"插件没运行"（和停用那条路要的效果一样）
     from .. import state
 
-    state.rebuild_registry()
+    await run_in_threadpool(state.rebuild_registry)
     return out

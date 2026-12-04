@@ -21,14 +21,15 @@
 # fpdf2                LGPL-3.0      PDF 生成  ← 见下方注意
 # edge-tts             LGPL-3.0      Microsoft Edge 在线语音（朗读的第二条链路）
 # aiohttp (间接)       Apache-2.0    edge-tts 的 HTTP 客户端
-# Pillow               MIT-CMU       图标脚本 + 生成工具允许 import PIL（见 toolsmith）
+# Pillow               HPND          图标脚本 + 生成工具允许 import PIL（见 toolsmith）
+# cryptography         Apache-2.0/BSD  自动生成本机 HTTPS CA/leaf（远程 LAN 直连）
 # qrcode (可选)        BSD          远程访问的配对链接 → SVG 二维码（懒加载，没装只影响扫码）
 #
-# 注意（fpdf2 是 LGPL-3.0，其余均为宽松许可）：
-#   以「库依赖」方式调用是允许的；但本项目用 PyInstaller onefile 把它和主程序
+# 注意（fpdf2 与 edge-tts 是 LGPL-3.0，其余均为宽松许可）：
+#   以「库依赖」方式调用是允许的；但本项目用 PyInstaller onefile 把它们和主程序
 #   打包进同一个 exe，分发时属于「与库一起分发」，需要满足 LGPL 的可替换要求：
-#   随包附上 fpdf2 的许可证文本与源码获取方式，或改成 onedir + 独立 .pyd。
-#   仅自用/演示不分发时无需处理。
+#   随包附上许可证文本、来源和源码获取方式（见 THIRD_PARTY_NOTICES.md），
+#   或改成 onedir + 独立依赖文件。仅自用/演示不分发时无需处理。
 #
 # 另有 Microsoft Edge WebView2 Runtime —— 由 pywebview 调用系统已装运行时，
 # 不随本包分发。
@@ -47,5 +48,9 @@ fpdf2==2.8.9
 edge-tts==7.3.1
 # .ncm 解密（AES-128-ECB）；只有私有格式那一块用得上
 pycryptodome==4.5.0
+# PE/EXE 格式识别（format_identify 的 PE 分支；没装时那条分支会提示缺库）
+pefile==2024.8.26
+# 自动生成本机 HTTPS CA/leaf（远程 LAN 直连）；没有它只是 LAN HTTPS 不可用
+cryptography==51.0.0
 # 扫码配对：配对链接 → SVG 二维码（懒加载；没装只影响二维码，其余功能照常）
 qrcode==8.2

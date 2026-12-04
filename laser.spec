@@ -81,6 +81,9 @@ hiddenimports += [
     "pythonnet",
     "app.server",
     "app.desktop",
+    "app.security.tls",
+    "app.remote_confirm",
+    "cryptography",
     "pydantic_core",
     "encodings.idna",
 ]
@@ -88,7 +91,23 @@ hiddenimports += [
 datas = [
     ("web", "web"),
     (".env.example", "."),
+    ("THIRD_PARTY_NOTICES.md", "."),
 ]
+# 多机器人/远程访问/尾随网络的完整说明：设置页会引用，缺了用户点“文档”就是死链。
+for _doc in ("ORCHESTRATOR.md", "REMOTE.md", "TAILSCALE.md"):
+    _doc_path = os.path.join(SPECPATH, "docs", _doc)
+    if os.path.isfile(_doc_path):
+        datas.append((_doc_path, "docs"))
+if os.path.isfile(os.path.join(SPECPATH, "LICENSE")):
+    datas.append(("LICENSE", "."))
+# 公开仓库的 NOTICE.md 包含启动音频的权利说明；随 exe 一起带。
+if os.path.isfile(os.path.join(SPECPATH, "NOTICE.md")):
+    datas.append(("NOTICE.md", "."))
+
+
+def _sensitive(name: str) -> bool:
+    low = name.lower()
+    return low.startswith(".") or low.endswith((".env", ".key", ".pem", ".p12", ".pfx"))
 
 # 技能目录：**带上**，但不整目录直塞 —— 只取技能本体，
 # 跳过回收站（.trash）、草稿（_开头）和 __pycache__。
@@ -102,8 +121,12 @@ if os.path.isdir(_skills_dir):
             continue
         for _root, _dirs, _files in os.walk(_child):
             _dirs[:] = [d for d in _dirs if d != "__pycache__"]
+            # teach/ 下是用户生成的课程，tools/ 下是用户造的工具：技能本体
+            # （skill.json/prompt.md/tools/*.py）要带，用户数据不能塞进 exe。
+            if _name in ("teach", "tools") and os.path.normpath(_root) == os.path.normpath(_child):
+                _dirs[:] = [d for d in _dirs if d == "tools"]
             for _f in _files:
-                if _f.endswith(".pyc"):
+                if _f.endswith(".pyc") or _sensitive(_f):
                     continue
                 _src = os.path.join(_root, _f)
                 _dst = os.path.relpath(_root, SPECPATH)
@@ -114,6 +137,8 @@ if os.path.isdir(_skills_dir):
 
 # 路线引擎：技能代码依赖 ext/route/planner.py。只带代码和说明，
 # 不带 cache/data（第三方抓取数据，按数据源条款不随包分发）。
+# `cache/web/station_name.js` 虽然能让首次查询离线可用，但 NOTICE.md 明确写了
+# 该车站字典不得再分发；缺字典时 planner 会按需联网获取，失败会明确报错。
 _route_dir = os.path.join(SPECPATH, "ext", "route")
 if os.path.isdir(_route_dir):
     for _name in ("planner.py", "app.py", "scrape.py", "README.md", "NOTICE.md"):
@@ -137,7 +162,7 @@ if os.path.isdir(_plugins_dir):
         for _root, _dirs, _files in os.walk(_child):
             _dirs[:] = [d for d in _dirs if d not in ("__pycache__", "node_modules")]
             for _f in _files:
-                if _f.endswith(".pyc"):
+                if _f.endswith(".pyc") or _sensitive(_f):
                     continue
                 datas.append((os.path.join(_root, _f),
                               os.path.relpath(_root, SPECPATH)))

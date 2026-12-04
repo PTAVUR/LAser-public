@@ -16,7 +16,7 @@ from pathlib import Path
 import pandas as pd
 
 from .config import Config
-from .llm import TIMEOUT, LLM, LLMAbort, LLMError, call_with_timeout
+from .llm import TIMEOUT, LLM, LLMAbort, LLMError, _collapse_repeats, call_with_timeout
 from .registry import ToolContext, ToolRegistry, read_csv_smart
 from .schemas import Plan, Step, ToolResult
 
@@ -167,6 +167,8 @@ def plan_direction(content: str, reason: str = "") -> str:
 
 PLAN_SYSTEM = """你是 LAser 的规划器。你把用户的一句话任务拆成可执行的步骤，交给执行器逐步调用工具。
 
+**不要复读**：如果发现自己在重复同一句话或同一段，立刻停止重复，继续下一步或直接输出结果；不要用重复内容凑长度。
+
 **第一步永远是判断这句话要不要"干活"。**
 - 打招呼、闲聊、问你是谁 / 能做什么、说谢谢、随口吐槽 —— 这些都不需要动工具。
   直接返回：{"kind":"chat","reply":"用中文自然回答，1-3 句，可以顺带说明你能拿现有数据做什么"}
@@ -210,8 +212,13 @@ PLAN_SYSTEM = """你是 LAser 的规划器。你把用户的一句话任务拆�
      执行器会在收尾时把结果汇总成回答；没有文件不算失败。拿不准时优先不出。
 3. tool 必须严格取自工具清单里的 name，不能自创工具。
 4. args 必须严格匹配该工具的参数名。列名必须来自【数据环境】里给出的真实列名，严禁编造。
-5. 步骤 id 用 s1、s2、s3……。需要使用上游数据时，把 source 写成上游步骤 id（如 "source":"s2"）。
-6. 只有 read_table / profile_data / aggregate 的产物可以作为 source；make_chart 的 source 应指向 aggregate 的 id。
+5. 步骤 id 用 s1、s2、s3……。需要使用上游结果时，把 source 写成上游步骤 id（如 "source":"s2"）。
+6. source 不只用于表格：read_table / profile_data / aggregate 的产物可以作 source；
+   make_chart 的 source 指向 aggregate 的 id；trim_media / media_info / grab_frames /
+   play_media 也接受 source，直接指向上一步产物 id，**不要为了猜具体路径反复打转**。
+   另外，文件类参数（file/files/path/paths/images/pdfs/samples/target_samples）也可以直接写 "s2"，
+   执行器会换成上一步产物路径；format_convert 的 source 也可以这样写；
+   不要猜解包/转换后的文件名。
 7. title 用中文写一句人话，让用户看得懂这一步在干什么。
 8. 【日期】要传日期时用 `YYYY-MM-DD`，并按【当前时间】换算「今天 / 明天 / 下周三」这类说法；
    算不准就**留空**（留空=今天），不要凭感觉编一个日子 —— 编错的日期会让整条计划对不上。
@@ -270,7 +277,7 @@ PLAN_SYSTEM = """你是 LAser 的规划器。你把用户的一句话任务拆�
     · 它不产出数据表，**不能**当其它步骤的 source。
     · 数据只有一两行、或者用户只是问"一共多少"这种求和，不用调它。
 
-输出格式（严格遵守，只输出一个 JSON 对象）—— **两种形态，都必须带 `kind`**：
+输出格式（严格遵守）—— **两种形态，都必须带 `kind`**：
 
 干活：{"kind":"task","goal":"一句话复述任务","assumptions":[],"steps":[...]}
 闲聊：{"kind":"chat","reply":"用中文自然回答，1-3 句"}
@@ -313,6 +320,7 @@ WEB_SUMMARY_SYSTEM = """你是 LAser。下面给你的是刚刚从互联网检�
 请只依据这些资料回答用户的问题：
 - 资料里没有的事实不要编造；资料不足以回答时，直接说明"检索到的资料不足以确认"。
 - 中文作答，300 字以内，可以分短段落或分点，不要用 markdown 标题。
+- 不要重复已经说过的句子或段落；发现自己在复读就立刻收尾。
 - 关键结论后面用 [1] [2] 标注来源编号，编号对应资料的序号。
 - 不要输出 JSON，不要大段复制原文。"""
 
@@ -328,6 +336,7 @@ RUN_SUMMARY_SYSTEM = """你是 LAser。下面是本次任务的执行记录（�
 - 记录里出现"已截断""还有 N 步没放进来"时，说明**你看到的不全**：
   不要断言"只有这些""其余没有"，要写"记录里能看到的是……"。
 - 中文，200 字以内，不要用 markdown 标题，不要输出 JSON。
+- **不要重复已经说过的句子或段落**；如果发现自己在复读，立刻停住并收尾。
 - 【证据】关键数字/结论后面用 [[ev:s2]] 标出来自哪一步（记录每行开头的方括号就是编号）；
   一个结论来自多步就写 [[ev:s2,s3]]。**只能引用记录里真实出现过的编号**，没有就别标。
   标记要紧跟在对应数字/结论后面，不要单独成行、也不要放进句首。
@@ -355,7 +364,7 @@ PEEK_BYTES = 4 * 1024 * 1024   # 超过这个体积只读前 200 行
 DATA_SUFFIX = {".csv", ".tsv", ".xlsx", ".xls"}
 
 
-_STEP_ID_RE = re.compile(r"^s\d+$")
+_STEP_ID_RE = re.compile(r"^[sr]\d+(?:_\d+)*$")
 
 
 def _arg_refs(args) -> set[str]:
@@ -444,11 +453,15 @@ def fix_deps(plan: Plan) -> None:
             s.parallel = False
 
 
-def _iter_data_files(root: Path, limit: int, max_depth: int = MAX_DEPTH) -> list[Path]:
-    """惰性遍历数据文件。
+def _iter_files(root: Path, limit: int, max_depth: int = MAX_DEPTH,
+                suffixes: set[str] | None = None) -> list[Path]:
+    """惰性遍历文件。
 
     不能用 `sorted(root.rglob("*"))`：那个写法会**先把整棵树走完**再取前几个，
     如果程序放在桌面/下载这种目录里，规划阶段就会先卡上几秒。os.walk 可以边找边退。
+
+    `suffixes=None` 表示不筛后缀（视频/音频也要能被模型看见）；
+    `suffixes=DATA_SUFFIX` 只给“探测列名”用，避免把 mp4 当表格去读。
     """
     found: list[Path] = []
     root = Path(root)
@@ -463,15 +476,26 @@ def _iter_data_files(root: Path, limit: int, max_depth: int = MAX_DEPTH) -> list
         if depth >= max_depth:
             dirnames[:] = []          # 不再往下走
         else:
-            dirnames[:] = [
+            # 目录也要排序：os.walk 给的是文件系统顺序，NTFS 上不保证稳定。
+            # 不排序时同一批数据换台机器/重启一次，提示词里的文件顺序就变了，
+            # 计划缓存与"为什么这次选了另一个文件"都会变得不可复现。
+            dirnames[:] = sorted(
                 d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".")
-            ]
+            )
         for name in sorted(filenames):
-            if Path(name).suffix.lower() in DATA_SUFFIX:
-                found.append(cur / name)
-                if len(found) >= limit:
-                    return found
+            if name.startswith("."):
+                continue
+            if suffixes is not None and Path(name).suffix.lower() not in suffixes:
+                continue
+            found.append(cur / name)
+            if len(found) >= limit:
+                return found
     return found
+
+
+def _iter_data_files(root: Path, limit: int, max_depth: int = MAX_DEPTH) -> list[Path]:
+    """只遍历表格/文本（探测列名用）。"""
+    return _iter_files(root, limit, max_depth, DATA_SUFFIX)
 
 
 def _estimate_rows(path: Path, sample: int = 200) -> int:
@@ -529,29 +553,8 @@ def _load_for_probe(path: Path) -> tuple[pd.DataFrame, int]:
     return df, len(df)
 
 
-def probe_environment(ctx: ToolContext, limit: int = 4) -> list[dict]:
-    """轻量环境探测：只看表头和少量行，不把数据读进提示词。
-
-    扫描范围限定在输入区 workspace/data（浅层），找不到才退回 workspace 根目录一层。
-    不扫 runs/ 与 output/：前者是系统内部记录，后者是历史产物，
-    把它们当"可用数据"会让模型拿上一次的结果当输入。
-    """
-    sb = ctx.sandbox
-    # 只探「读区」。以前还会退回 workspace 根目录找，现在读区就是用户指定的数据目录，
-    # 再往外看只会把程序目录里的杂物当成"可用数据"。
-    # 读区可能有多个（data/、data2/…），逐个探，命中够数就停。
-    candidates: list[Path] = []
-    seen: set[str] = set()
-    for root in sb.read_roots:
-        for path in _iter_data_files(root, limit - len(candidates), max_depth=2):
-            key = str(path).lower()
-            if key in seen:
-                continue
-            seen.add(key)
-            candidates.append(path)
-        if len(candidates) >= limit:
-            break
-
+def _probe_paths(ctx: ToolContext, candidates: list[Path]) -> list[dict]:
+    """对给定文件做列名/类型探测（只读表头和少量行）。"""
     found: list[dict] = []
     for p in candidates:
         try:
@@ -575,6 +578,77 @@ def probe_environment(ctx: ToolContext, limit: int = 4) -> list[dict]:
             }
         )
     return found
+
+
+def probe_environment(ctx: ToolContext, limit: int = 4) -> list[dict]:
+    """轻量环境探测：只看表头和少量行，不把数据读进提示词。
+
+    扫描范围限定在输入区 workspace/data（浅层），找不到才退回 workspace 根目录一层。
+    不扫 runs/ 与 output/：前者是系统内部记录，后者是历史产物，
+    把它们当"可用数据"会让模型拿上一次的结果当输入。
+    """
+    sb = ctx.sandbox
+    # 只探「读区」。以前还会退回 workspace 根目录找，现在读区就是用户指定的数据目录，
+    # 再往外看只会把程序目录里的杂物当成"可用数据"。
+    # 读区可能有多个（data/、data2/…），逐个探，命中够数就停。
+    candidates: list[Path] = []
+    seen: set[str] = set()
+    for root in sb.read_roots:
+        for path in _iter_data_files(root, limit - len(candidates), max_depth=2):
+            key = str(path).lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            candidates.append(path)
+        if len(candidates) >= limit:
+            break
+    return _probe_paths(ctx, candidates)
+
+
+def scan_environment(ctx: ToolContext, limit: int = 4,
+                     cap: int = 60) -> tuple[list[dict], list[str]]:
+    """一次遍历同时拿到「列名详表」和「全量文件名清单」。
+
+    规划器启动时以前要扫两遍读区（probe_environment 找表格 + list_data_files
+    找全部文件），文件多时白读一次目录。这里合并成一次 `_iter_files`：
+    顺路挑出前 `limit` 个表格去展开，其余名字只进清单。
+    顺序与两个旧函数一致：先读区顺序，再目录/文件名排序。
+    """
+    all_paths: list[Path] = []
+    probe_paths: list[Path] = []
+    seen: set[str] = set()
+    for root in ctx.sandbox.read_roots:
+        room = cap - len(all_paths)
+        if room <= 0:
+            break
+        for path in _iter_files(root, room, max_depth=2):
+            key = str(path).lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            all_paths.append(path)
+            if (len(probe_paths) < limit
+                    and path.suffix.lower() in DATA_SUFFIX):
+                probe_paths.append(path)
+        if len(all_paths) >= cap:
+            break
+    # 极端目录（前 60 个全是视频/图片，表格在后面）：全量清单按 cap 截断没问题，
+    # 但列名探测不该因此一个表都看不到。只在这种情况下补扫一次数据文件。
+    if len(probe_paths) < limit:
+        seen_probe = {str(p).lower() for p in probe_paths}
+        for root in ctx.sandbox.read_roots:
+            for path in _iter_data_files(root, limit - len(probe_paths), max_depth=2):
+                key = str(path).lower()
+                if key in seen_probe:
+                    continue
+                seen_probe.add(key)
+                probe_paths.append(path)
+                if len(probe_paths) >= limit:
+                    break
+            if len(probe_paths) >= limit:
+                break
+    names = [ctx.sandbox.rel(p) for p in all_paths]
+    return _probe_paths(ctx, probe_paths), names
 
 
 _CHAT_HINTS = (
@@ -629,7 +703,7 @@ def _context_text(context: list[dict] | None) -> str:
 
 
 def list_data_files(ctx: ToolContext, cap: int = 60) -> list[str]:
-    """列出读区里所有数据文件的**名字**（不读内容，很快）。
+    """列出读区里所有文件的名字（不读内容，很快）。
 
     为什么需要：`probe_environment` 只展开 4 个文件的列名（读表要花时间），
     但"只展开 4 个"不等于"只有 4 个"。实测踩到：目录里有 6 个 bench + 3 个 region，
@@ -637,11 +711,13 @@ def list_data_files(ctx: ToolContext, cap: int = 60) -> list[str]:
     文件明明在，用户会以为程序坏了。
 
     名字清单的成本可以忽略（不读表），却能让模型知道"有哪些文件可选"。
+    2026-12-01 起不再只列表格：视频/音频/压缩包也列出来，媒体技能才找得到路径；
+    真正的列名探测仍由 `probe_environment` 按 DATA_SUFFIX 做。
     """
     out: list[str] = []
     seen: set[str] = set()
     for root in ctx.sandbox.read_roots:
-        for p in _iter_data_files(root, cap - len(out), max_depth=2):
+        for p in _iter_files(root, cap - len(out), max_depth=2):
             name = ctx.sandbox.rel(p)
             key = name.lower()
             if key in seen:
@@ -660,7 +736,7 @@ def env_text(env: list[dict], files: list[str] | None = None) -> str:
     否则文件一多，模型会把没展开的那几个当成不存在（2026-10-31 实测）。
     """
     if not env and not files:
-        return "（workspace 里没有找到可用的 csv/xlsx 数据文件）"
+        return "（workspace 里没有找到可用文件）"
     parts: list[str] = []
     if env:
         parts.append(json.dumps(env, ensure_ascii=False, indent=1))
@@ -668,8 +744,9 @@ def env_text(env: list[dict], files: list[str] | None = None) -> str:
         known = {e.get("path", "") for e in env}
         rest = [f for f in files if f not in known]
         if rest:
-            parts.append("目录里还有这些数据文件（未展开列名，需要时直接 read_table 读，"
-                         "**不要因为这里没写列就说文件不存在**）：\n- " + "\n- ".join(rest))
+            parts.append("目录里还有这些文件（表格可直接 read_table；"
+                         "音频/视频等用对应技能工具，**不要因为这里没写列就说文件不存在**）：\n- "
+                         + "\n- ".join(rest))
     return "\n\n".join(parts)
 
 
@@ -682,30 +759,53 @@ class Planner:
         self.last_source = "llm"
         # 降级原因。为空表示这一轮大模型是通的；非空时执行器会把这句话带到最终回复里，
         # 否则"规则规划器凑出来的结果"会被当成模型产出（演示时最容易翻车的地方）。
-        self.env = probe_environment(ctx)
-        # 只展开前 4 个文件的列名；文件名清单单独留一份，避免模型误判"文件不存在"
-        self.data_files = list_data_files(ctx)
+        # 一次遍历同时得到"前 4 个文件的列名"和"全量文件名清单"，别再扫两遍读区。
+        self.env, self.data_files = scan_environment(ctx)
 
-    def tool_spec(self) -> str:
-        """交给模型的工具清单。
+    def visible_tool_names(self) -> set[str]:
+        """这一轮模型**真正看得到**的工具名。
 
         `spawn_task` 只在开着子智能体并行（`PARALLEL_DELEGATE=1`）时才露面 ——
         否则模型会拆出一堆子任务，却又排不到并行（`pick_parallel_batch` 会挡），
         等于平白多花几次模型调用。看不到它，模型就老老实实自己按步骤做。
+
+        计划的清洗/重规划必须用这份集合，不能直接用 `registry.names()`：
+        否则关掉 spawn_task 后，缓存里或模型手写的 `spawn_task` 步骤仍会被放行，
+        执行时每一步都返回 `NO_SPAWN`。
         """
         names = set(self.registry.names())
         if not getattr(self.cfg, "parallel_delegate", False):
             names.discard("spawn_task")
-        return self.registry.spec_text(only=names)
+        return names
+
+    def tool_spec(self) -> str:
+        """交给模型的工具清单（与 `visible_tool_names()` 完全同源）。"""
+        return self.registry.spec_text(only=self.visible_tool_names())
+
+    def _with_custom_prompt(self, base: str) -> str:
+        """把用户长期偏好附在系统提示词末尾；没有就原样返回。
+
+        只追加，不替换：工具协议、JSON 格式、数据安全这些硬规则必须优先。
+        """
+        extra = str(getattr(self.cfg, "custom_prompt", "") or "").strip()
+        if not extra:
+            return base
+        return (
+            base
+            + "\n\n# 用户的个性化要求\n"
+            + "下面这些是用户长期偏好。在不违反上面的硬性规则、工具协议和数据安全的前提下优先遵守：\n"
+            + extra
+        )
 
     @property
     def system_prompt(self) -> str:
-        """基础规则 + 已启用技能的规则。
+        """基础规则 + 已启用技能的规则 + 用户个性化提示词。
 
         技能规则不在 PLAN_SYSTEM 里写死 —— 技能是用户能关的，
         关掉之后提示词里还留着"用 travel_plan"，模型就会去调一个不存在的工具。
         """
-        return PLAN_SYSTEM + self.registry.skill_prompt_text()
+        return self._with_custom_prompt(
+            PLAN_SYSTEM + self.registry.skill_prompt_text())
 
     # ---------- 对外 ----------
     def _guard_cancel(self, on_delta, abort: PlanAbort | None = None):
@@ -744,8 +844,10 @@ class Planner:
         import hashlib
 
         files = []
+        # 缓存键覆盖所有可见文件（含音视频/图片），不只表格：媒体任务换文件
+        # 后复用旧计划会拿旧路径去执行。上限 200，只 stat 不读内容。
         for root in self.ctx.sandbox.read_roots:
-            for f in _iter_data_files(root, 200, max_depth=2):
+            for f in _iter_files(root, 200, max_depth=2):
                 try:
                     st = f.stat()
                     files.append([self.ctx.sandbox.rel(f), st.st_size, int(st.st_mtime)])
@@ -754,7 +856,10 @@ class Planner:
         # v4 起把**提示词指纹**也算进来：装了/卸了插件会改规则，
         # 只按任务+数据做键的话，会拿旧计划去套新规则（计划本身没错，但规则变了）
         prompt_fp = hashlib.sha1(self.system_prompt.encode("utf-8")).hexdigest()[:16]
-        ctx = {"v": 4, "spec": self.tool_spec(), "files": files, "prompt": prompt_fp}
+        # 日期敏感任务（“明天去上海”“今天的汇率”）不能跨天复用旧计划。
+        from datetime import date as _date
+        ctx = {"v": 5, "spec": self.tool_spec(), "files": files,
+               "prompt": prompt_fp, "date": _date.today().isoformat()}
         raw = json.dumps(ctx, ensure_ascii=False, sort_keys=True)
         return hashlib.sha1(raw.encode("utf-8")).hexdigest(), ctx
 
@@ -892,7 +997,7 @@ class Planner:
         # 计划缓存：同一任务 + 同一批数据 + 同一套工具，直接复用上次的计划。
         # 只在**首轮**用：带了会话上下文/记忆时，这句话可能依赖上一轮的结论，
         # 套用旧计划会答非所问。
-        if not context and not memory:
+        if not context and not memory and not guide.strip():
             cached = self._cache_load(task)
             if cached is not None:
                 self.last_source = "cache"
@@ -952,6 +1057,7 @@ class Planner:
                 # 闲聊就到此为止，不要降级成"随便做个报表"
                 self.last_source = "llm"
                 plan.steps = []
+                plan.reply = _collapse_repeats(plan.reply)
                 return plan
             if not plan.steps:
                 # 模型没给步骤 —— **不要整轮失败**（2026-10-31 实测：用户只说"你好"，
@@ -967,9 +1073,12 @@ class Planner:
                         if plan.goal.strip() else
                         "我没能得到可执行的步骤。能再说清一点吗 —— 比如要看哪个文件、要算什么？"
                     )
+                plan.reply = _collapse_repeats(plan.reply)
                 return plan
             plan = self._sanitize(plan)
-            self._cache_store(task, plan)
+            # 带 guide 的计划是一次性改道，不能污染基础任务的缓存。
+            if not guide.strip():
+                self._cache_store(task, plan)
             return plan
         except PlanRedirected:
             # 用户中途改道：原样抛给执行器，它会带着新说明重来。
@@ -1002,7 +1111,7 @@ class Planner:
         重规划里编一个工具名，执行时才会 UNKNOWN_TOOL；编一个不存在的依赖，
         并行调度又会拿不到上游数据。这里补齐，规则与初始计划一致。
         """
-        valid = set(self.registry.names())
+        valid = self.visible_tool_names()
         reserved = {s.id for s in done} | {failed.id}
         out: list[Step] = []
         mapping: dict[str, str] = {}
@@ -1125,7 +1234,8 @@ class Planner:
             # 正是长回答的主场，给到 2400（约 1500 字）比较合理。
             # 60 秒硬上限：用户点停止时不能在这个同步调用上无限等。
             raw = call_with_timeout(
-                lambda: self.llm.chat(WEB_SUMMARY_SYSTEM, user, max_tokens=2400),
+                lambda: self.llm.chat(self._with_custom_prompt(WEB_SUMMARY_SYSTEM), user,
+                                      max_tokens=2400),
                 60.0)
             return "" if raw is TIMEOUT else (raw or "").strip()
         except Exception:
@@ -1179,8 +1289,8 @@ class Planner:
         try:
             caller = llm or self.llm
             raw = call_with_timeout(
-                lambda: caller.chat(RUN_SUMMARY_SYSTEM, user, max_tokens=900,
-                                    thinking=False),
+                lambda: caller.chat(self._with_custom_prompt(RUN_SUMMARY_SYSTEM), user,
+                                    max_tokens=900, thinking=False),
                 60.0)
             return "" if raw is TIMEOUT else (raw or "").strip()
         except Exception:
@@ -1189,7 +1299,7 @@ class Planner:
     # ---------- 内部 ----------
     def _sanitize(self, plan: Plan) -> Plan:
         """模型偶尔会给出越界的 step id 或不存在的工具，这里统一兜住。"""
-        valid_tools = set(self.registry.names())
+        valid_tools = self.visible_tool_names()
         seen: set[str] = set()
         cleaned: list[Step] = []
         for i, s in enumerate(plan.steps, 1):

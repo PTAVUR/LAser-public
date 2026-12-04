@@ -109,7 +109,9 @@ async def asr_transcribe(request: Request):
             "ok": False,
             "error": "本地小模型没就绪" if not st.get("ready") else "本地模型没有音频能力"})
     cl = (request.headers.get("content-length") or "").strip()
-    if cl.isdigit() and int(cl) > 8 * 1024 * 1024:
+    if not cl.isdigit():
+        raise HTTPException(411, "缺少 Content-Length，无法限制音频大小")
+    if int(cl) > 8 * 1024 * 1024:
         raise HTTPException(413, "音频太大（最多 8MB）")
     data = await request.body()
     if not data:

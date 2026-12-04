@@ -35,7 +35,8 @@ def _encodings() -> tuple[str, ...]:
 
 def _read_text_file(path: Path) -> tuple[str, str]:
     """返回（文本, 实际编码）。按常见编码依次试，最后用 latin-1 兜底不抛异常。"""
-    raw = path.read_bytes()[:MAX_TEXT_BYTES]
+    with path.open("rb") as f:
+        raw = f.read(MAX_TEXT_BYTES)
     for enc in _encodings():
         try:
             return raw.decode(enc), enc
@@ -298,8 +299,12 @@ def _search_files(ctx: ToolContext, pattern: str = "*", keyword: str = "",
     needle = (keyword or "").strip().lower()
     hits: list[dict] = []
     scanned = 0
+    read_bytes = 0
+    read_budget = 64 * 1024 * 1024
 
     for dirpath, dirnames, filenames in os.walk(root):
+        if ctx.cancelled():
+            break
         # 系统目录与隐藏目录不进去；深度也没必要太深；junction 也不跟。
         is_junction = getattr(os.path, "isjunction", lambda _p: False)
         dirnames[:] = [
@@ -311,6 +316,8 @@ def _search_files(ctx: ToolContext, pattern: str = "*", keyword: str = "",
         if len(Path(dirpath).relative_to(root).parts) >= 4:
             dirnames[:] = []
         for name in filenames:
+            if ctx.cancelled():
+                break
             if not fnmatch.fnmatch(name.lower(), pattern.lower()):
                 continue
             p = Path(dirpath) / name
@@ -327,6 +334,9 @@ def _search_files(ctx: ToolContext, pattern: str = "*", keyword: str = "",
                 break
             item = {"path": sb.rel(p), "size": p.stat().st_size}
             if needle and p.suffix.lower() in TEXT_SUFFIX and p.stat().st_size <= MAX_TEXT_BYTES:
+                if read_bytes + item["size"] > read_budget:
+                    break
+                read_bytes += item["size"]
                 text, _ = _read_text_file(p)
                 rows = [
                     {"line": i + 1, "text": ln.strip()[:200]}
@@ -398,7 +408,7 @@ def _body_from_step(ctx: ToolContext, step_id: str) -> tuple[str, str]:
     ev_offset = 0
     note_md: list[str] = []
 
-    for res in got:
+    for idx, res in enumerate(got):
         # 内部列名（value）必须换成人话再落盘：表头写 value 等于没告诉用户是什么
         labels = (getattr(res.frame, "attrs", {}) or {}).get("label_map") or {}
 
@@ -408,20 +418,23 @@ def _body_from_step(ctx: ToolContext, step_id: str) -> tuple[str, str]:
         table = res.data.get("table") if isinstance(res.data, dict) else None
         if isinstance(table, list) and table and isinstance(table[0], dict):
             keys = list(table[0].keys())
-            if not rows_md:      # 表头只写一次；多步的表结构不同就各写一份
-                rows_md.append("| " + " | ".join(str(labels.get(k, k)) for k in keys) + " |")
-                rows_md.append("| " + " | ".join("---" for _ in keys) + " |")
+            if len(got) > 1:
+                rows_md.append(f"### {sids[idx]}")
+            rows_md.append("| " + " | ".join(str(labels.get(k, k)) for k in keys) + " |")
+            rows_md.append("| " + " | ".join("---" for _ in keys) + " |")
             for row in table[:50]:
                 rows_md.append("| " + " | ".join(str(row.get(k, "")) for k in keys) + " |")
         elif res.frame is not None:
             try:
                 frame = res.frame.head(50)
                 heads = [str(labels.get(c, c)) for c in frame.columns]
+                if len(got) > 1:
+                    rows_md.append(f"### {sids[idx]}")
                 rows_md.append("| " + " | ".join(heads) + " |")
                 rows_md.append("| " + " | ".join("---" for _ in heads) + " |")
                 for _, row in frame.iterrows():
                     rows_md.append("| " + " | ".join(str(v) for v in row.tolist()) + " |")
-            except Exception:  # noqa: BLE001 —— 拼不出来就只给结论，别整个失败
+            except Exception:  # noqa: BLE001
                 pass
 
         # 检索类结果（kb_search）：依据全在 data.evidence 里，没有 table / frame。
@@ -459,6 +472,11 @@ def _write_file(
     ctx: ToolContext, path: str, content: str = "", from_step: str = "",
     overwrite: bool = False
 ) -> ToolResult:
+    if not getattr(ctx, "allow_write", True):
+        return ToolResult(
+            ok=False, error_code="REMOTE_WRITE_DENIED",
+            error="远程任务没有写入租约，不能写文件。请到电脑「设置 → 远程」开启 30 分钟临时写入。",
+        )
     # 用某一步的结果生成正文：模型不必、也不该自己编数字
     if (from_step or "").strip():
         body, err = _body_from_step(ctx, from_step)
@@ -481,7 +499,8 @@ def _write_file(
     # **必须放在确认之前**：放后面等于白写，确认早把那一步拦掉了。
     if target.exists() and not overwrite:
         try:
-            if target.read_text(encoding="utf-8") == content:
+            if target.stat().st_size <= MAX_TEXT_BYTES and \
+                    target.read_text(encoding="utf-8") == content:
                 return ToolResult(
                     ok=True,
                     data={"path": rel, "bytes": len(content.encode("utf-8")), "unchanged": True},
@@ -491,8 +510,9 @@ def _write_file(
         except (OSError, UnicodeDecodeError):
             pass          # 读不出来（编码不同/被占用）就照常走确认流程
 
-    if target.exists() and not overwrite:
-        # 危险操作二次确认：覆盖会丢数据，必须让人点头
+    if target.exists():
+        # 覆盖会丢数据，必须让人点头。`overwrite=true` 只是模型声明“我知道
+        # 要覆盖”，不能替代用户授权（模型可以自己填这个参数）。
         approved = ctx.confirm(
             {
                 "kind": "overwrite",
@@ -508,7 +528,14 @@ def _write_file(
             )
 
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(content, encoding="utf-8")
+    try:
+        from ..atomic import atomic_write_text
+        atomic_write_text(target, content, encoding="utf-8")
+    except OSError as e:
+        return ToolResult(
+            ok=False,
+            error_code="FILE_LOCKED" if isinstance(e, PermissionError) else "WRITE_FAILED",
+            error=f"写不进 {rel}：{e}（如果文件正被占用，先关闭再试）")
     return ToolResult(
         ok=True,
         data={"path": rel, "bytes": len(content.encode("utf-8"))},
@@ -554,5 +581,6 @@ TOOLS = [
         fn=_write_file,
         # 覆盖已有文件要弹确认，所以不能和其它步骤并行（确认只有一个槽位）
         interactive=True,
+        write=True,
     ),
 ]

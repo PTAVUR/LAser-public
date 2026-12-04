@@ -541,6 +541,9 @@ def internal_hint(error_text: str, root: Path | None = None) -> str:
         allowed = [ (base / sub).resolve() for sub in ("app", "web", "skills", "scripts") ]
         if not any(path == a or a in path.parents for a in allowed):
             return ""
+        # 封存 Key 的实现文件：报错文本可由用户/模型构造，不能把 _BLOB 读出来。
+        if path.name == "sealed.py":
+            return ""
         if not path.is_file() or path.stat().st_size > 2 * 1024 * 1024:
             return ""
     except (OSError, ValueError):
@@ -611,15 +614,16 @@ class FixError(RuntimeError):
     """修错通道自己的错误（没配 / 连不上 / 限额），界面要照原样显示。"""
 
 
+class FixConfigError(FixError):
+    """配置没配好（缺 Key/地址/模型）。接口层要把它转成 400，而不是 502。"""
+
+
 def _client(cfg):
+    problem = cfg.fix_error()
+    if problem:
+        raise FixConfigError(problem)
     key = cfg.fix_key()
     base = cfg.fix_base()
-    if not key:
-        raise FixError(
-            "还没有可用的 API Key。\n"
-            "修错默认用免费的智谱 GLM-4.7-Flash（内置 Key），或跟随主对话"
-            "填到「设置 → 修错」；不想注册就把模式切到「跟随主对话」。"
-        )
     try:
         from openai import OpenAI
     except ImportError as e:  # pragma: no cover
@@ -627,6 +631,48 @@ def _client(cfg):
     # 显式带 User-Agent：智谱的 1305（服务过载）有一部分是客户端没带 UA 触发的
     return OpenAI(api_key=key, base_url=base,
                   default_headers={"User-Agent": "LAser-fixer/1.0"})
+
+
+def ping(cfg, timeout: float = 20.0) -> dict:
+    """真的发一次最小请求，验证当前修错配置能不能用。
+
+    不能用 `ask()` 代替：`ask()` 对首轮做跑题拦截，测试语"回一个字：好"
+    会被判成闲聊直接返回固定话术，接口就显示"连接成功"，实际根本没发请求。
+    这里绕过业务边界，只测 Key / 地址 / 模型 / 网络。
+    """
+    problem = cfg.fix_error()
+    if problem:
+        raise FixConfigError(problem)
+    client = _client(cfg)
+    model = cfg.fix_model_name()
+    if not _ASK_LOCK.acquire(blocking=False):
+        raise FixError("上一个修错请求还在进行，免费模型只允许 1 个并发；稍等一下再测。")
+    try:
+        try:
+            resp = client.chat.completions.create(
+                model=model,
+                messages=[{"role": "user", "content": "只回复两个字：可以"}],
+                max_tokens=32,
+                temperature=0,
+                timeout=timeout,
+            )
+        except Exception as e:  # noqa: BLE001 —— 第三方异常统一翻译成人话
+            raise FixError(_explain(e, cfg)) from e
+        if not resp.choices:
+            raise FixError("连上了，但模型没有返回任何结果（没有 choices）。")
+        msg = resp.choices[0].message
+        reply = (msg.content or "").strip()
+        if not reply:
+            # 有的推理型网关把内容放在 reasoning_content、正文留空；
+            # 连通性测试只要证明"能拿到字"即可。
+            reply = (getattr(msg, "reasoning_content", "") or "").strip()
+        if not reply:
+            raise FixError(
+                "连上了，但模型没有返回内容：多半是推理模型把 token 预算全用在思考上。"
+                "换一个非推理模型，或调大 max_tokens。")
+        return {"reply": reply[:80], "model": model, "usage": {}}
+    finally:
+        _ASK_LOCK.release()
 
 
 def ask(cfg, messages: list[dict], error_text: str = "") -> dict:
@@ -638,7 +684,7 @@ def ask(cfg, messages: list[dict], error_text: str = "") -> dict:
     msgs = [{"role": m.get("role", "user"), "content": str(m.get("content") or "")}
             for m in (messages or []) if str(m.get("content") or "").strip()]
     if not msgs:
-        raise FixError("没有可发送的内容")
+        raise FixConfigError("没有可发送的内容")
 
     # 首轮跑题就不打扰模型：省一次调用，也保证边界是硬的
     if len(msgs) == 1 and not looks_like_bug(msgs[0]["content"]):
@@ -651,7 +697,6 @@ def ask(cfg, messages: list[dict], error_text: str = "") -> dict:
     payload = [{"role": "system", "content": sys_prompt}] + msgs
 
     model = cfg.fix_model_name()
-    client = _client(cfg)
 
     # 推理型模型会把预算先花在"想"上：
     #   - 给少了正文是空的（1200 时实测空回复）；
@@ -665,6 +710,9 @@ def ask(cfg, messages: list[dict], error_text: str = "") -> dict:
     # 位置信息已经在报错里了，先由程序自己算出来贴在回答最前面 ——
     # 模型可能答得很啰嗦，也可能把推理过程当正文吐出来，但"改哪一行"不会丢。
     try:
+        # 客户端构造放在锁内：配置错误（缺 Key/地址/模型）也在 finally 里释放锁，
+        # 不会因为一次"没配好"把后续请求永久挡在"上一个还在读"。
+        client = _client(cfg)
         out = _ask_locked(cfg, client, model, payload)
         # 整段都是内心独白就补问一次（仍然在锁内，不用重复抢）
         if _looks_like_thinking(str(out.get("reply") or "")):
@@ -821,6 +869,7 @@ def public(cfg) -> dict:
     from .config import mask_key
 
     own_key = (getattr(cfg, "fix_api_key", "") or "").strip()
+    problem = cfg.fix_error()
     return {
         "mode": cfg.fix_mode_name(),            # free / main / custom
         "source": cfg.fix_source(),             # 实际生效：free / custom / main / main-fallback
@@ -837,12 +886,44 @@ def public(cfg) -> dict:
         # 免费模式：地址/Key/模型都是内置只读的（界面上不给改）
         "locked": cfg.fix_locked(),
         "sealed": bool(cfg.fix_sealed_key()),
-        "ready": bool(cfg.fix_key()),
+        "ready": not problem,
+        "error": problem,
     }
 
 
-def _cfg_for_test(cfg, api_key: str, base_url: str, model: str) -> Any:
-    """做一份临时配置去测试连接，不动全局。"""
+def _cfg_for_test(cfg, api_key: str, base_url: str, model: str,
+                  mode: str = "") -> Any:
+    """做一份临时配置去测试连接，不动全局。
+
+    按**填表时的模式**解析默认值：用户从 free 切到 custom 时，不能拿 free
+    的内置地址去测他填的自定义 Key；反过来也一样。
+    """
     from dataclasses import replace
 
-    return replace(cfg, fix_api_key=api_key, fix_base_url=base_url, fix_model=model)
+    from .config import FREE_FIX_BASE as _FREE_BASE
+    from .config import FREE_FIX_MODEL as _FREE_MODEL
+
+    mode = (mode or cfg.fix_mode_name()).strip().lower()
+    if mode not in ("free", "main", "custom"):
+        mode = cfg.fix_mode_name()
+    key = (api_key or "").strip()
+    base = (base_url or "").strip()
+    name = (model or "").strip()
+
+    if mode == "custom":
+        key = key or (getattr(cfg, "fix_api_key", "") or "").strip()
+        base = base or (getattr(cfg, "fix_base_url", "") or "").strip()
+        name = name or (getattr(cfg, "fix_model", "") or "").strip()
+    elif mode == "free":
+        free_key = (cfg.fix_sealed_key()
+                    or (getattr(cfg, "fix_api_key", "") or "").strip())
+        if key or free_key:
+            key, base, name = (key or free_key), _FREE_BASE, _FREE_MODEL
+        else:
+            # 免费模式且没有自己的免费 Key：和正式逻辑一样退回主对话
+            key, base, name = cfg.key(), cfg.base_url, cfg.model
+    else:
+        key, base, name = (key or cfg.key()), cfg.base_url, cfg.model
+
+    return replace(cfg, fix_mode=mode, fix_api_key=key,
+                   fix_base_url=base, fix_model=name)

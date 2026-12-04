@@ -100,4 +100,15 @@ KIND_MAP = {
     # 图片单独归一类，前端据此显示"图片"标签，预览时走 <img>
     ".png": "image", ".jpg": "image", ".jpeg": "image", ".gif": "image",
     ".webp": "image", ".bmp": "image", ".ico": "image",
+    # 音频/视频：前端用原生 <audio>/<video> 或 ffmpeg 转码预览。
+    ".mp3": "audio", ".wav": "audio", ".m4a": "audio", ".aac": "audio",
+    ".flac": "audio", ".ogg": "audio", ".oga": "audio", ".opus": "audio",
+    ".wma": "audio", ".ape": "audio", ".amr": "audio", ".aiff": "audio",
+    ".aif": "audio", ".mka": "audio", ".ac3": "audio", ".dts": "audio",
+    ".mid": "audio", ".midi": "audio", ".weba": "audio", ".ncm": "audio",
+    ".mp4": "video", ".m4v": "video", ".webm": "video", ".ogv": "video",
+    ".mov": "video", ".mkv": "video", ".avi": "video", ".flv": "video",
+    ".wmv": "video", ".ts": "video", ".mts": "video", ".m2ts": "video",
+    ".3gp": "video", ".rmvb": "video", ".rm": "video", ".mpg": "video",
+    ".mpeg": "video", ".vob": "video", ".asf": "video", ".f4v": "video",
 }

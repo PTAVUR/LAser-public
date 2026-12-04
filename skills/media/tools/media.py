@@ -36,7 +36,6 @@ mpv 的媒体信息（`● Video --vid=1 (h264 640x360 25 fps 169 kbps)`）和
 """
 from __future__ import annotations
 
-import os
 import re
 import subprocess
 import sys
@@ -105,8 +104,8 @@ def _clean_env() -> dict[str, str]:
     mpv 不是 Electron 应用，这里本可以不处理；但同一个运行环境里可能还有别的
     被调用的程序（比如前面接的飞鼠），统一清掉更省心，且对 mpv 无副作用。
     """
-    drop = {"ELECTRON_RUN_AS_NODE", "NODE_OPTIONS"}
-    return {k: v for k, v in os.environ.items() if k.upper() not in drop}
+    from app.childenv import clean_env
+    return clean_env()
 
 
 def _run(ctx: ToolContext, argv: list[str], timeout: float = 0.0) -> tuple[int, str]:
@@ -190,6 +189,48 @@ def _src(ctx: ToolContext, raw: str) -> Path:
     if not path.is_file():
         raise _MediaError("NOT_A_FILE", f"文件不存在：{raw}")
     return path
+
+
+def _step_artifact(ctx: ToolContext, step_id: str) -> str:
+    """把上一步 id（如 s2）换成它产出的文件路径。
+
+    为什么需要：解包/转换这类步骤在规划时还不知道输出文件名，模型只能猜；
+    猜不出来就会在"用哪个路径"上反复打转。规划器支持在 args 里写
+    `{"source":"s2"}`，执行时由这里取那一步登记的第一个产物。
+    """
+    sid = str(step_id or "").strip()
+    for prefix in ("step:", "file:"):
+        if sid.startswith(prefix):
+            sid = sid[len(prefix):].strip()
+    results = getattr(ctx, "step_results", {}) or {}
+    res = results.get(sid)
+    if res is None:
+        raise _MediaError("SOURCE_NOT_FOUND", f"找不到上一步 {sid} 的结果")
+    arts = [str(a) for a in (getattr(res, "artifacts", []) or []) if str(a).strip()]
+    if arts:
+        return arts[0]
+    data = getattr(res, "data", None) or {}
+    if isinstance(data, dict):
+        output = data.get("output")
+        if isinstance(output, dict):
+            for key in ("path", "file"):
+                if output.get(key):
+                    return str(output[key])
+        for key in ("path", "file"):
+            if isinstance(data.get(key), str) and data[key].strip():
+                return data[key]
+    raise _MediaError("SOURCE_NO_FILE",
+                      f"上一步 {sid} 没有产出文件；先让它生成文件再引用")
+
+
+def _media_path(ctx: ToolContext, file: str, source: str = "") -> Path:
+    """file 可以是具体路径，也可以直接写步骤 id；source 优先。"""
+    raw = str(source or "").strip() or str(file or "").strip()
+    if not raw:
+        raise _MediaError("BAD_ARGS", "缺少文件：填 file 路径，或用 source 指向上一步产物")
+    if raw in (getattr(ctx, "step_results", {}) or {}):
+        raw = _step_artifact(ctx, raw)
+    return _src(ctx, raw)
 
 
 def _unique(path: Path) -> Path:
@@ -360,12 +401,17 @@ def _describe(info: dict) -> str:
 # ── 工具 ────────────────────────────────────────────────────────
 
 class InfoArgs(BaseModel):
-    file: str = Field(description="音视频文件路径（读区里的相对路径，如 data/会议录音.mp3）")
+    file: str = Field(default="", description=(
+        "音视频文件路径（读区里的相对路径，如 data/会议录音.mp3）。"
+        "如果文件是上一步刚产出的，可留空，改用 source 指向上一步 id。"))
+    source: str = Field(default="", description=(
+        "上一步的 id（如 s2）。填了它就不用猜 file 路径；"
+        "工具会自动取那一步产出的第一个文件。"))
 
 
-def _media_info(ctx: ToolContext, file: str) -> ToolResult:
+def _media_info(ctx: ToolContext, file: str, source: str = "") -> ToolResult:
     try:
-        path = _src(ctx, file)
+        path = _media_path(ctx, file, source)
         info = _probe(ctx, path)
     except _MediaError as e:
         return ToolResult(ok=False, error_code=e.code, error=e.message)
@@ -380,7 +426,10 @@ def _media_info(ctx: ToolContext, file: str) -> ToolResult:
 
 
 class TrimArgs(BaseModel):
-    file: str = Field(description="要裁剪的音视频文件")
+    file: str = Field(default="", description=(
+        "要裁剪的音视频文件路径。如果来自上一步产物，可留空，改用 source。"))
+    source: str = Field(default="", description=(
+        "上一步的 id（如 s2）；填了就不用猜 file 路径，自动取该步产出的文件。"))
     start: str = Field(description="起点，`90`（秒）或 `1:30` / `00:01:30` 都行；不填从头开始",
                        default="")
     end: str = Field(description="终点，写法同 start；不填就到结尾", default="")
@@ -390,10 +439,10 @@ class TrimArgs(BaseModel):
                              default=False)
 
 
-def _trim(ctx: ToolContext, file: str, start: str, end: str, output: str,
+def _trim(ctx: ToolContext, file: str, source: str, start: str, end: str, output: str,
           format: str, audio_only: bool) -> ToolResult:
     try:
-        path = _src(ctx, file)
+        path = _media_path(ctx, file, source)
         info = _probe(ctx, path)
     except _MediaError as e:
         return ToolResult(ok=False, error_code=e.code, error=e.message)
@@ -476,7 +525,8 @@ def _trim(ctx: ToolContext, file: str, start: str, end: str, output: str,
 
 
 class FramesArgs(BaseModel):
-    file: str = Field(description="视频文件")
+    file: str = Field(default="", description="视频文件路径；上一步产物可留空，改用 source")
+    source: str = Field(default="", description="上一步的 id（如 s2）；自动取该步产出的视频")
     times: list[str] = Field(default_factory=list,
                              description="抓哪些时间点，如 [\"3\", \"1:20\"]；按顺序出图")
     every: float = Field(default=0.0, description="每隔多少秒抓一张（没给 times 时用）")
@@ -484,10 +534,10 @@ class FramesArgs(BaseModel):
     output_dir: str = Field(default="", description="成品子目录，默认「截图」")
 
 
-def _grab_frames(ctx: ToolContext, file: str, times: list[str], every: float,
+def _grab_frames(ctx: ToolContext, file: str, source: str, times: list[str], every: float,
                  count: int, output_dir: str) -> ToolResult:
     try:
-        path = _src(ctx, file)
+        path = _media_path(ctx, file, source)
         info = _probe(ctx, path)
     except _MediaError as e:
         return ToolResult(ok=False, error_code=e.code, error=e.message)
@@ -573,14 +623,15 @@ def _grab_frames(ctx: ToolContext, file: str, times: list[str], every: float,
 
 
 class PlayArgs(BaseModel):
-    file: str = Field(description="要播放的音视频文件")
+    file: str = Field(default="", description="要播放的音视频路径；上一步产物可留空，改用 source")
+    source: str = Field(default="", description="上一步的 id（如 s2）；自动取该步产出的音视频")
     player: str = Field(default="auto",
                         description="auto / mpv / foobar：音频默认交给 foobar2000，视频用 mpv")
 
 
-def _play(ctx: ToolContext, file: str, player: str) -> ToolResult:
+def _play(ctx: ToolContext, file: str, source: str, player: str) -> ToolResult:
     try:
-        path = _src(ctx, file)
+        path = _media_path(ctx, file, source)
         info = _probe(ctx, path, timeout=120)
     except _MediaError as e:
         return ToolResult(ok=False, error_code=e.code, error=e.message)
@@ -626,6 +677,7 @@ TOOLS = [
         description=(
             "读音频/视频的基本信息：时长、分辨率、帧率、编码、声道、体积。"
             "裁剪或抓帧之前先调它，才知道能裁到哪儿、该抓哪些时间点。"
+            "文件来自上一步产物时用 source:\"s2\"，不要猜路径。"
         ),
         category="read",
         args_model=InfoArgs,
@@ -636,20 +688,24 @@ TOOLS = [
         description=(
             "按时间区间裁剪音频或视频，也可只留声音（从视频扒音轨）。"
             "时长写法：90 / 1:30 / 00:01:30。注意是重编码，长片段会慢。"
+            "源文件来自上一步产物时用 source:\"s2\"，不要猜 file 路径。"
         ),
         category="compute",
         args_model=TrimArgs,
         fn=_trim,
+        write=True,
     ),
     Tool(
         name="grab_frames",
         description=(
             "从视频里抓画面存成 PNG（指定几个时间点，或每隔 N 秒一张）。"
             "抓出来的图可以嵌进报告，也可以直接问模型画面里是什么。"
+            "视频来自上一步产物时用 source:\"s2\"，不要猜路径。"
         ),
         category="render",
         args_model=FramesArgs,
         fn=_grab_frames,
+        write=True,
     ),
     Tool(
         name="play_media",

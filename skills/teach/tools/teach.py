@@ -261,5 +261,6 @@ TOOLS = [
         category="render",
         args_model=CreateLessonArgs,
         fn=_create_lesson,
+        write=True,
     ),
 ]

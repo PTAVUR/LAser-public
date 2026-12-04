@@ -49,7 +49,6 @@ from __future__ import annotations
 
 import functools
 import json
-import os
 import re
 import secrets
 import threading
@@ -545,11 +544,9 @@ class Conversation:
         }
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            # **先写临时文件再原子替换**：直接 write_text 是先截断再写，进程被杀/断电/
-            # 磁盘满停在中间，文件就成了半截 JSON —— 下次加载解析失败，整段会话凭空消失。
-            tmp = self.path.with_name(self.path.name + ".tmp")
-            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
-            os.replace(tmp, self.path)
+            # 统一走带 pid/thread 后缀的原子写，避免两个进程/线程共用 `.tmp`。
+            from .atomic import atomic_write_json
+            atomic_write_json(self.path, data, indent=1)
         except OSError as e:
             # 会话记忆写不进去不该打断对话，但**必须留一行日志**：
             # 磁盘满/目录只读时所有轮次都在静默丢，事后完全查不到原因。
@@ -597,6 +594,7 @@ class Conversation:
         return {
             "id": self.id,
             "title": self.title,
+            "custom_title": self.custom_title,
             "turns": len(path),                 # 当前这条分支的轮数
             "branches": off_path if off_path > 0 else 0,
             "updated_at": last.ts if last else self.created_at,

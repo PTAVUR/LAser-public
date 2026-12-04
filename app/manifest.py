@@ -98,6 +98,24 @@ def build(executor) -> dict:
         item["name"] = p.name
         artifacts.append(item)
 
+    cfg = getattr(executor, "cfg", None)
+    planner_cfg = getattr(executor, "planner_cfg", None) or cfg
+    worker_cfg = getattr(executor, "exec_cfg", None)
+    if worker_cfg is not None:
+        worker_model = str(getattr(worker_cfg, "model", "") or "")
+    elif cfg is not None and (getattr(cfg, "parallel", False)
+                              or getattr(cfg, "parallel_delegate", False)):
+        # classic 路径没有 planner_cfg/exec_cfg：并行时执行侧走 SUB_* 凭据，
+        # 底账应记真实执行模型，而不是主模型。
+        try:
+            worker_model = str(cfg.sub_credentials()[2] or "")
+        except Exception:  # noqa: BLE001
+            worker_model = str(getattr(cfg, "model", "") or "")
+    else:
+        worker_model = str(getattr(cfg, "model", "") or "")
+    planner_model = str(getattr(planner_cfg, "model", "") or
+                        (getattr(cfg, "model", "") if cfg is not None else ""))
+
     return {
         "schema": SCHEMA,
         "run_id": executor.run_id,
@@ -105,6 +123,12 @@ def build(executor) -> dict:
         "kind": getattr(executor.plan, "kind", "task") if executor.plan else "task",
         "status": executor.status,
         "model": executor.cfg.model,
+        # 双模型架构的底账：只记实际解析后的模型名 + 设置里选的库 id，
+        # 事后看"这一轮到底是谁在规划、谁在执行"不用去翻 .env。
+        "planner_model": planner_model,
+        "worker_model": worker_model,
+        "planner_model_id": str(getattr(cfg, "orch_planner_model", "") or ""),
+        "worker_model_id": str(getattr(cfg, "orch_worker_model", "") or ""),
         "mock": bool(executor.cfg.mock),
         "started_at": executor.started_at,
         "finished_at": time_now(),

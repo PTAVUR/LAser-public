@@ -44,9 +44,31 @@ class SandboxError(Exception):
 
 
 def _inside(child: Path, parent: Path) -> bool:
-    c = os.path.normcase(str(child))
-    p = os.path.normcase(str(parent))
-    return c == p or c.startswith(p + os.sep)
+    """child 是否在 parent 内（含相等）。
+
+    不能用字符串前缀：`D:\\` 拼上分隔符会变成 `D:\\\\`，盘符根下的任何
+    文件都判不进去；`D:\\data` 也会误判 `D:\\data2`。统一 realpath +
+    commonpath，跨盘符/坏路径失败关闭。
+    """
+    try:
+        c = os.path.normcase(os.path.realpath(os.fspath(child)))
+        p = os.path.normcase(os.path.realpath(os.fspath(parent)))
+        return os.path.commonpath([c, p]) == p
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def _resolve_no_reparse_loop(raw: str) -> Path:
+    """resolve() 会跟随 junction/符号链接；循环或损坏的联接要按沙箱错误拒绝。
+
+    直接抛 OSError 会变成 500，模型/远程接口还能从错误文本里看到真实路径；
+    这里统一失败关闭。
+    """
+    try:
+        return Path(raw).resolve()
+    except (OSError, RuntimeError) as e:
+        raise SandboxError(f"路径无法解析（可能是损坏的符号链接/目录联接）：{raw}",
+                           code="SANDBOX_VIOLATION") from e
 
 
 def _as_paths(value) -> list[Path]:
@@ -165,8 +187,94 @@ class Sandbox:
         return ""
 
     # ---------- 对外 ----------
+    @staticmethod
+    def _sensitive_reason(candidate: Path) -> str:
+        """命中系统/用户敏感文件时返回原因，否则空串。
+
+        读区/写区是用户手填的，可能一不小心把整个程序目录加进来。`.env`
+        里有 Key、`models.json` 有各提供商地址和 Key、`laser.log` 有请求
+        细节、`workspace/conversations` 和 `fix_history` 是用户隐私。它们
+        一律不对模型和远程 `/api/file` 开放，无论落在哪个挂载点。
+        """
+        try:
+            from .config import (BASE_DIR, CONFIG, ENV_PATH, LOG_PATH,
+                                 _protected_workspace_roots)
+
+            name = Path(candidate).name.lower()
+            parts = {p.lower() for p in Path(candidate).parts}
+            # 文件名本身就是凭据/配置：读区指到程序目录、用户自己拷一份
+            # 到 data/、或换成 `.env.bak` 都不能放行。
+            if (name == ".env" or name.startswith(".env.")
+                    or name == "models.json" or name.startswith("models.json.")
+                    or name == "laser.log" or name.startswith("laser.log.")):
+                return "系统配置/日志文件不对模型或远程文件接口开放。"
+            # 代码仓库里可能有历史密钥；SSH/证书目录同理。即使用户把
+            # 整个项目目录加进读区，也不让模型/远程接口顺手读走。
+            if parts & {".git", ".hg", ".svn", ".ssh"}:
+                return "代码仓库/SSH 配置不对模型或远程文件接口开放。"
+            if (name.endswith((".pem", ".key", ".p12", ".pfx", ".jks", ".keystore"))
+                    or name == "keystore.properties" or "certs" in parts):
+                return "证书/密钥文件不对模型或远程文件接口开放。"
+            files = {
+                Path(ENV_PATH),
+                Path(LOG_PATH),
+                Path(getattr(CONFIG, "env_path", ENV_PATH)),
+            }
+            for base in (Path(ENV_PATH).parent,
+                         Path(getattr(CONFIG, "env_path", ENV_PATH)).parent,
+                         Path(BASE_DIR),
+                         Path(CONFIG.workspace)):
+                files.add(base / "models.json")
+                files.add(base / "laser.log")
+            workspace = Path(CONFIG.workspace)
+            # workspace 顶层是程序自己的状态文件，不属于用户数据目录。
+            files.update(workspace / n for n in (
+                "schedules.json", "schedule_runs.jsonl", "custom_prompt.json",
+                "remote-audit.jsonl", "usage.jsonl", "metrics.jsonl",
+            ))
+            if any(_inside(candidate, p) for p in files):
+                return "系统配置/日志文件不对模型或远程文件接口开放。"
+            if any(_inside(candidate, p) for p in _protected_workspace_roots()):
+                return "工作区内部记录/程序代码不对模型或远程文件接口开放。"
+        except Exception:  # noqa: BLE001 —— 校验不了就失败关闭，不能放行
+            return "系统敏感路径校验失败，拒绝访问。"
+        return ""
+
     def resolve(self, path: str, must_exist: bool = False, mode: str = READ) -> Path:
         candidate = self._to_absolute(path, mode)
+        denied = self._sensitive_reason(candidate)
+        if denied:
+            raise SandboxError(
+                denied, code="READ_DENIED" if mode == READ else "WRITE_DENIED")
+        # 证书私钥在用户应用数据目录；即使用户把该目录加进读区/写区，
+        # 模型和远程文件接口也不能碰。
+        try:
+            from .security.tls import default_home
+
+            if _inside(candidate, default_home()):
+                raise SandboxError(
+                    "系统证书目录不对模型/远程文件接口开放。",
+                    code="READ_DENIED" if mode == READ else "WRITE_DENIED",
+                )
+        except SandboxError:
+            raise
+        except Exception:  # noqa: BLE001
+            pass
+        # 手动证书/私钥可能在用户自定义目录；同样不能经 /api/file 或模型读走。
+        try:
+            from .config import CONFIG
+
+            for raw in (getattr(CONFIG, "remote_tls_cert", ""),
+                        getattr(CONFIG, "remote_tls_key", "")):
+                if raw and _inside(candidate, Path(raw)):
+                    raise SandboxError(
+                        "TLS 证书/私钥不对模型/远程文件接口开放。",
+                        code="READ_DENIED" if mode == READ else "WRITE_DENIED",
+                    )
+        except SandboxError:
+            raise
+        except Exception:  # noqa: BLE001
+            pass
 
         if not self._allowed(candidate, mode):
             if mode == WRITE and any(_inside(candidate, r) for r in self.read_roots):
@@ -374,7 +482,7 @@ class Sandbox:
         if raw in (".", "./"):
             return self.write_roots[0] if mode == WRITE else self.read_roots[0]
         if Path(raw).is_absolute() or (len(raw) > 1 and raw[1] == ":"):
-            return Path(raw).resolve()
+            return _resolve_no_reparse_loop(raw)
         # 明确拒绝向上穿越，先于 resolve 拦住，避免软链接绕过
         if ".." in Path(raw).parts:
             raise SandboxError(f"路径包含 '..'，拒绝越界访问：{path}")
@@ -383,7 +491,7 @@ class Sandbox:
         mount = self._by_name.get(head)
         if mount is not None:
             base = mount["root"]
-            return (base / rest).resolve() if rest else base
+            return _resolve_no_reparse_loop(str(base / rest)) if rest else base
         # 没写挂载点的裸路径：读按第一个读区、写按第一个写区，比直接拒绝好用得多
         base = self.write_roots[0] if mode == WRITE else self.read_roots[0]
-        return (base / raw).resolve()
+        return _resolve_no_reparse_loop(str(base / raw))

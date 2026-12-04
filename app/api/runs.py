@@ -8,21 +8,49 @@ import re
 import threading
 import time
 import uuid
-from dataclasses import replace
 from pathlib import Path
 from urllib.parse import quote
 
-from fastapi import APIRouter, HTTPException
-from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
+from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 
-from .. import log, restore as restore_mod, state
-from ..config import (CONFIG)
+from .. import log, media_preview, restore as restore_mod, state
+from ..config import CONFIG, snapshot_config
 from ..executor import _remember_turn, run_agent
+from ..model_check import OrchestratorConfigError
 from ..preview import preview_html
+from ..remote_policy import LEASE
 from ..runtime import RunSession
 from ..sandbox import Sandbox, SandboxError
+from .remote import desktop_ok
 
 router = APIRouter()
+
+
+_LAUNCH_LOCK = threading.Lock()
+
+
+def _register_session(session: RunSession, conv, enforce_cap: bool = True) -> None:
+    """原子地检查并发上限/同会话冲突并登记 session。
+
+    `MAX_SESSIONS` 是**同时未结束**的硬上限：已结束但还在等页面重连的
+    session 不占名额（它们由 sweep 按时间回收）。超限用 429 明确告诉调用方
+    “稍后再发”，而不是让运行线程无限堆积。插件 `/命令` 是一问一答的短路径
+    （不占模型/工具名额），传 `enforce_cap=False` 跳过并发上限，只查会话冲突。
+    """
+    with _LAUNCH_LOCK:
+        state._sweep_runs()
+        # 复制一份再遍历：scheduler/其它请求可能同时在回收 RUNS。
+        active = sum(1 for other in list(state.RUNS.values()) if not other.finished)
+        if enforce_cap and active >= state.MAX_SESSIONS:
+            raise HTTPException(
+                429, f"同时运行的会话已达上限（{state.MAX_SESSIONS}）。"
+                     "等一轮结束或先停止一个再发。")
+        for other in list(state.RUNS.values()):
+            if other.conv_id == conv.id and not other.finished:
+                raise HTTPException(409, "这段对话还有一轮在跑（可能是另一个窗口）。"
+                                         "等它结束，或先点停止再发。")
+        state.RUNS[session.run_id] = session
 
 
 _RUN_ID_RE = re.compile(r"^\d{8}-\d{6}-[0-9a-f]{4,32}$")
@@ -35,11 +63,14 @@ def _run_thread(session: RunSession, task: str, context: list[dict],
     不加这一层的话，run_agent 抛异常 → 线程静默死掉 → session 永远不 finish，
     前端会一直停在"运行中"，而内存里那个会话也永远不满足淘汰条件。
     """
-    # 这一轮用**开始那一刻的配置快照**：CONFIG 是全局单例，用户在第 3 步时保存设置
-    # （换模型 / 换 Key / 换地址）会让这一轮后半段突然换模型 —— 前半段 deepseek、后半段
-    # 另一个模型，甚至新地址配旧 Key 直接 401。运行线程只该看自己开始时的这一份。
-    cfg = replace(CONFIG)
+    # 异常收尾要用到真实耗时；放在 try 之前，任何一行崩掉都能算出 duration。
+    started = time.time()
     try:
+        # 这一轮用**开始那一刻的配置快照**：CONFIG 是全局单例，用户在第 3 步时保存设置
+        # （换模型 / 换 Key / 换地址）会让这一轮后半段突然换模型 —— 前半段 deepseek、后半段
+        # 另一个模型，甚至新地址配旧 Key 直接 401。运行线程只该看自己开始时的这一份。
+        # 快照也放进 try：快照失败同样要给 session 收尾，不能留下永远 running 的会话。
+        cfg = snapshot_config()
         # 每个运行用**自己的** Sandbox 实例（2026-11-23）：原件保护的 guard 挂在实例上，
         # 两个任务并发时不会再互相接管（后开的那个把前一个的保护顶掉）。
         # 路径解析与全局 `state.SANDBOX` 完全同源，只是运行期状态隔离；
@@ -60,10 +91,14 @@ def _run_thread(session: RunSession, task: str, context: list[dict],
             run_agent(session, task, cfg, state.REGISTRY, sandbox, context,
                       conversation, home_node)
     except BaseException as e:  # noqa: BLE001
-        # 后端线程里逃出来的异常：界面上只会看到"运行异常终止"一句话，
-        # 真正是哪一行炸的必须进日志，否则这条线索当场就丢了。
-        log.exc(f"run_agent/{session.run_id}", e, note="运行线程异常终止")
-        msg = f"运行异常终止：{type(e).__name__}: {e}"
+        # 配置类错误不甩栈：它本来就是用户能修的选择问题，栈只会吓人。
+        # 其它逃逸异常照旧进日志，否则"到底是哪一行炸的"当场就丢了。
+        if isinstance(e, OrchestratorConfigError):
+            log.warn(f"run_agent/{session.run_id}", "多机器人配置错误：" + str(e))
+            msg = "多机器人配置错误：" + str(e)
+        else:
+            log.exc(f"run_agent/{session.run_id}", e, note="运行线程异常终止")
+            msg = f"运行异常终止：{type(e).__name__}: {e}"
         node = ""
         try:
             # 没走到 _finish 就崩了：给会话补一条失败节点，别让用户那句话
@@ -74,22 +109,41 @@ def _run_thread(session: RunSession, task: str, context: list[dict],
                                       msg, [], [], parent=home_node)
         except Exception:  # noqa: BLE001
             pass
+        duration_ms = int((time.time() - started) * 1000)
         try:
-            session.emit({"type": "run_finished", "status": "error",
+            session.emit({"type": "run_finished", "run_id": session.run_id,
+                          "parent": home_node,
+                          "status": "error",
                           "kind": "task", "message": msg, "node_id": node,
-                          "duration_ms": 0,
-                          "artifacts": [], "replans": 0, "steps": 0})
+                          "duration_ms": duration_ms,
+                          "artifacts": [], "replans": 0, "steps": 0,
+                          "modified_originals": []})
         except Exception:
             pass
         finally:
             session.finish()
-        # meta 也改掉，否则磁盘上会留下一条永远 running 的记录
+        # meta 也改掉，否则磁盘上会留下一条永远 running 的记录。
+        # 预检失败发生在 Orchestrator 建 run_dir 之前，这里必须先建目录；
+        # 新目录没有旧 meta 时也要写全字段，历史栏才看得出“跑了什么、为什么失败”。
         meta = CONFIG.runs_dir / session.run_id / "meta.json"
         try:
+            meta.parent.mkdir(parents=True, exist_ok=True)
             data = json.loads(meta.read_text(encoding="utf-8")) if meta.exists() else {}
-            data.update({"status": "error", "message": msg})
+            data.update({
+                "run_id": session.run_id,
+                "task": session.task,
+                "status": "error",
+                "kind": data.get("kind") or "task",
+                "message": msg,
+                "duration_ms": duration_ms,
+                "conversation_id": data.get("conversation_id") or session.conv_id,
+                "artifacts": data.get("artifacts") or [],
+                "replans": 0,
+                "steps": 0,
+                "finished_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            })
             meta.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
-        except OSError:
+        except (OSError, ValueError):
             pass
     finally:
         # **正常返回也要收尾**：run_agent 里"规划失败"那条 early return 不会调 finish，
@@ -97,7 +151,16 @@ def _run_thread(session: RunSession, task: str, context: list[dict],
         # 会话永远不满足淘汰条件、这条记录永远显示 running、删也删不掉。finish() 是幂等的。
         session.finish()
         if session.conv_id:
-            state.CONVS.protected.discard(session.conv_id)     # 跑完了，可以正常淘汰了
+            # 同一会话可能已经开了下一轮：只有确认没有其它未结束 session 才
+            # 摘保护，否则旧线程会把新一轮的保护删掉。
+            with _LAUNCH_LOCK:
+                busy = any(
+                    other is not session and other.conv_id == session.conv_id
+                    and not other.finished
+                    for other in list(state.RUNS.values())
+                )
+                if not busy:
+                    state.CONVS.protected.discard(session.conv_id)
 
 
 def _plugin_command(task: str) -> tuple[str, str] | None:
@@ -123,13 +186,18 @@ def _plugin_command(task: str) -> tuple[str, str] | None:
 
 
 @router.post("/api/run")
-async def create_run(payload: dict):
+async def create_run(payload: dict, request: Request):
     task = (payload.get("task") or "").strip()
     if not task:
         raise HTTPException(400, "任务不能为空")
     if len(task) > 2000:
         raise HTTPException(400, "任务过长（最多 2000 字）")
     is_command = task.startswith("/")
+    # 远程判定只认桌面 Cookie：本机反代不带 X-Forwarded-* 时 peer_local()
+    # 也是 True，不能拿它给远程请求发桌面权限。
+    remote = not desktop_ok(request)
+    if is_command and remote and not LEASE.active():
+        raise HTTPException(403, "远程执行插件命令需要先在电脑开启 30 分钟临时写入。")
     # 普通任务要先能调模型；`/命令` 不走模型，等插件命令判定之后再查 Key。
     if not is_command:
         ok, msg = CONFIG.ready()
@@ -167,8 +235,11 @@ async def create_run(payload: dict):
         name, text_out = hit
         started = time.time()
         session = RunSession(run_id, loop, task, CONFIG.mock, CONFIG.model, conv_id=conv.id)
+        # 插件命令也属于这一轮；远程发起时后续的确认/策略不能按桌面算。
+        session.remote_run = remote
+        session.remote_write_allowed = (not remote) or LEASE.active()
         session.home_node = conv.head
-        state.RUNS[run_id] = session
+        _register_session(session, conv, enforce_cap=False)
         session.emit({"type": "run_started", "task": task, "mock": CONFIG.mock,
                       "model": f"插件命令 /{name}", "tools": [], "parallel": False,
                       "sub_model": "", "kind": "command"})
@@ -176,10 +247,13 @@ async def create_run(payload: dict):
         # 钉住出发节点：运行中用户可能切走，命令回复不能跟到别人的支线上
         node = _remember_turn(conv, run_id, task, "chat", "done", text_out, [], [],
                               parent=conv.head)
-        session.emit({"type": "run_finished", "status": "done", "kind": "chat",
+        session.emit({"type": "run_finished", "run_id": run_id,
+                      "parent": session.home_node,
+                      "status": "done", "kind": "chat",
                       "message": text_out, "node_id": node,
                       "duration_ms": int((time.time() - started) * 1000),
-                      "artifacts": [], "replans": 0, "steps": 0})
+                      "artifacts": [], "replans": 0, "steps": 0,
+                      "modified_originals": []})
         session.finish()
         return {"run_id": run_id, "conversation_id": conv.id,
                 "turn": len(conv.active()) + 1, "node_id": node}
@@ -191,18 +265,26 @@ async def create_run(payload: dict):
         if not ok:
             raise HTTPException(400, msg)
 
-    return _launch(conv, task, context, loop, run_id)
+    return _launch(conv, task, context, loop, run_id, remote=remote)
 
 
-def _launch(conv, task: str, context: list[dict], loop, run_id: str = "") -> dict:
+def _launch(conv, task: str, context: list[dict], loop, run_id: str = "",
+            remote: bool = False) -> dict:
     """起一个运行线程。HTTP 请求和定时任务共用这一条路 —— 两处各写一遍，
     迟早有一边忘了设 home_node 或忘了保护会话不被淘汰。"""
     run_id = run_id or (time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:12])
+    # 定时任务/后台调用没有 create_run 那次 sweep；统一在这里回收旧会话，
+    # 否则已结束的 session 会堆到上限后把新运行全挡成 429。
+    # 并发硬上限（MAX_SESSIONS）在 _register_session 的锁内检查，插件命令
+    # 那条捷径也走同一个入口，超限统一返回 429。
+    state._sweep_runs()
     session = RunSession(run_id, loop, task, CONFIG.mock, CONFIG.model, conv_id=conv.id)
+    session.remote_run = remote
+    session.remote_write_allowed = (not remote) or LEASE.active()
     # 出发点在**发起请求这一刻**定下来：线程晚几毫秒才起来，而分支树在跑的时候
     # 也能用 —— 用户完全可能在这几毫秒里切走，那时再读 head 就是别人的支线了。
     session.home_node = conv.head
-    state.RUNS[run_id] = session
+    _register_session(session, conv)
     # 保护这段会话不被内存淘汰踢掉：踢掉再读盘会得到**第二个实例**，
     # 两个实例各自 save() 互相覆盖，刚说的那句话就没了。
     state.CONVS.protected.add(conv.id)
@@ -218,21 +300,29 @@ def _launch(conv, task: str, context: list[dict], loop, run_id: str = "") -> dic
             "turn": len(conv.active()) + 1, "node_id": conv.head}
 
 
-def start_task(task: str, source: str = "") -> dict:
+def start_task(task: str, source: str = "", on_start=None,
+               remote: bool | None = None) -> dict:
     """给"不是 HTTP 请求"的调用方用（目前只有定时任务）。
 
     每次**开一段新会话**：每日任务跑一个月就是 30 轮，堆在同一个会话里既难看，
     上下文也会越滚越贵。用户想找的话，历史栏里按时间能找到。
+    `on_start` 在真正启动运行线程前拿到 conversation_id，供调度器登记验收。
+    `remote` 为 None 时看当前请求上下文；定时线程必须显式传持久化的标记，
+    不能让远程创建的定时任务在半夜按桌面权限写盘。
     """
     loop = state.MAIN_LOOP
     if loop is None:
         raise RuntimeError("服务还没就绪（主事件循环还没拿到）")
+    if remote is None:
+        remote = bool(state.REQUEST_REMOTE.get(False))
     conv = state.CONVS.create()
     # 记下"这段是定时开的"：侧栏要给它打标签，否则半夜跑出来的那几段
     # 混在手动对话里，事后根本分不清哪些是机器自己跑的。
     conv.source = source or ""
     conv.save()
-    info = _launch(conv, task, [], loop)
+    if on_start is not None:
+        on_start(conv.id)
+    info = _launch(conv, task, [], loop, remote=bool(remote))
     info["source"] = source
     return info
 
@@ -270,6 +360,8 @@ def edit_run_plan(run_id: str, payload: dict):
     改一步的 args 等于替模型重写计划，前端做不出比模型更好的编辑界面，
     硬做只会让人填一堆 JSON。要换做法就说一句新的 —— 那会重新规划。
     """
+    if state.RUNS.get(run_id) is not None and not state.RUNS[run_id].finished:
+        raise HTTPException(409, "这一轮还在跑，等它停下来再改计划")
     p = _resume_path(run_id)
     data = _read_resume(p)
     drop = {str(x) for x in (payload.get("drop") or []) if str(x)}
@@ -280,11 +372,21 @@ def edit_run_plan(run_id: str, payload: dict):
     if drop & done:
         raise HTTPException(400, "已经跑完的步骤不能删（续跑要靠它的结果）")
     kept = [s for s in steps if str(s.get("id")) not in drop]
+    from ..planner import _arg_refs
+
     for s in kept:
         # 依赖指向被删掉的那几步：一起摘掉，否则并行调度会一直等一个永远不会完成的步骤
         deps = [d for d in (s.get("depends_on") or []) if str(d) not in drop]
         if deps != (s.get("depends_on") or []):
             s["depends_on"] = deps
+        # args 里的 source/from_step 也是依赖。直接摘掉值会让步骤参数残缺、
+        # 续跑时才报“没有 s2 的结果”；这里明确拒绝，让用户先决定怎么改。
+        bad = _arg_refs(s.get("args") or {}) & drop
+        if bad:
+            sid = str(s.get("id") or "")
+            raise HTTPException(
+                400, f"步骤 {sid} 的参数引用了要删除的 {', '.join(sorted(bad))}；"
+                     "请保留这些步骤，或先删掉引用它们的步骤。")
     plan["steps"] = kept
     data["plan"] = plan
     data["total"] = len(kept)
@@ -312,11 +414,10 @@ def _read_resume(p: Path) -> dict:
 
 
 def _write_resume(p: Path, data: dict) -> None:
-    # 和会话文件一个规矩：先写临时文件再原子替换，改到一半崩掉不能留半截 JSON
-    tmp = p.with_name(p.name + ".tmp")
+    # 和会话文件一个规矩：带 pid/thread 后缀的原子写，避免共用固定 `.tmp`
     try:
-        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, p)
+        from ..atomic import atomic_write_json
+        atomic_write_json(p, data, indent=1)
     except OSError as e:
         raise HTTPException(500, f"断点文件写不进去：{e}") from e
 
@@ -381,18 +482,36 @@ def cancel_run(run_id: str):
 
 
 @router.post("/api/run/{run_id}/confirm")
-def confirm(run_id: str, payload: dict):
+def confirm(run_id: str, payload: dict, request: Request):
     session = state.RUNS.get(run_id)
     if session is None:
         raise HTTPException(404, "运行不存在")
     confirm_id = str(payload.get("confirm_id") or "").strip()
     if session._confirm_id and not confirm_id:
         raise HTTPException(400, "缺少 confirm_id，确认已过期")
+    desktop = desktop_ok(request)
+    pending = getattr(session, "pending", None) or {}
+    # 本机发起的那一轮，确认框属于电脑前的人：远程即使有租约也不能替他点，
+    # 否则本地正在等确认的覆盖/联网会被另一台设备抢先批准。
+    if not desktop and not bool(getattr(session, "remote_run", False)):
+        raise HTTPException(403, "这一轮由电脑本机发起，确认只能在电脑上操作")
+    # 覆盖确认本身也是写操作：远程替远程任务点“允许”同样要有租约。
+    # 联网授权(once/always)另有规则；这里只挡 kind=overwrite。
+    if (not desktop
+            and str(pending.get("kind") or "") == "overwrite"
+            and not LEASE.active()):
+        raise HTTPException(403, "远程确认覆盖文件需要先开启 30 分钟临时写入")
     choice = payload.get("choice")
+    if (isinstance(choice, str) and choice.strip().lower() == "always"
+            and not desktop):
+        raise HTTPException(403, "「以后都允许」会把策略永久写入配置，只能在电脑上选择")
     if isinstance(choice, str) and choice.strip():
         accepted = session.answer(choice, confirm_id)          # 联网授权：once / always / deny
     else:
-        accepted = session.answer(bool(payload.get("approved")), confirm_id)
+        approved = payload.get("approved")
+        if not isinstance(approved, bool):
+            raise HTTPException(400, "approved 必须是布尔值")
+        accepted = session.answer(approved, confirm_id)
     if not accepted:
         raise HTTPException(409, "这个确认已经过期，请按当前弹窗重新回答")
     return {"ok": True}
@@ -517,10 +636,11 @@ def delete_run(run_id: str):
     if live is not None and not live.finished:
         raise HTTPException(409, "这次对话还在进行中，等它结束再删")
     runs_dir = CONFIG.runs_dir
-    out_root = CONFIG.write_dir
     removed, failed = [], []
-    for target in (runs_dir / run_id, out_root / run_id):
-        root = runs_dir if target.parent == runs_dir else out_root
+    targets = [(runs_dir, runs_dir / run_id)]
+    targets += [(root, root / run_id) for root in CONFIG.write_dirs
+                if root.resolve() != runs_dir.resolve()]
+    for root, target in targets:
         if not _under(target, root):
             continue
         if target.exists():
@@ -536,7 +656,9 @@ def delete_run(run_id: str):
     return {"ok": True, "run_id": run_id, "removed": removed}
 
 
-def _purge_run_dirs(root: Path, skip: set[str] | None = None) -> int:
+def _purge_run_dirs(root: Path, skip: set[str] | None = None,
+                    require_meta: bool = True,
+                    only: set[str] | None = None) -> int:
     """删掉 root 下**名字像运行 id** 的子目录，返回删了几个。
 
     抽成函数有两个原因：一是有单测，二是这条规则太容易写漏 —— 写区是用户自己配的
@@ -547,17 +669,41 @@ def _purge_run_dirs(root: Path, skip: set[str] | None = None) -> int:
         return 0
     n = 0
     for d in list(root.iterdir()):
-        if d.is_dir() and _RUN_ID_RE.match(d.name) and d.name not in skip:
-            _delete_tree(d)
+        if not d.is_dir() or not _RUN_ID_RE.match(d.name) or d.name in skip:
+            continue
+        if only is not None and d.name not in only:
+            continue
+        # runs/ 以 meta.json 为运行目录的凭据；写区里没有 meta，由调用方
+        # 只传“已确认存在的 run id”进来，避免误删用户自己的同名文件夹。
+        if require_meta and not (d / "meta.json").is_file():
+            continue
+        if _delete_tree(d):
             n += 1
     return n
 
 
 @router.delete("/api/runs")
 def clear_runs():
-    """清空全部对话记录。只删 runs/ 与 output/ 下**名字是运行 id**的目录，不碰别的。"""
-    count = _purge_run_dirs(CONFIG.runs_dir, set(state.RUNS))
-    count += _purge_run_dirs(CONFIG.write_dir, set(state.RUNS))
+    """清空全部对话记录。只删 runs/ 与各写区下**名字是运行 id**的目录。
+
+    已结束但还在 state.RUNS 里等 sweep 的 session 不能当成“正在跑”跳过；
+    输出目录没有 meta.json，必须按 runs/ 里确认过的 id 去删。
+    """
+    active = {rid for rid, s in state.RUNS.items() if not s.finished}
+    runs_root = CONFIG.runs_dir
+    cleared: set[str] = set()
+    if runs_root.exists():
+        for d in list(runs_root.iterdir()):
+            if (not d.is_dir() or not _RUN_ID_RE.match(d.name)
+                    or d.name in active or not (d / "meta.json").is_file()):
+                continue
+            if _delete_tree(d):
+                cleared.add(d.name)
+    count = len(cleared)
+    for root in CONFIG.write_dirs:
+        if root.resolve() == runs_root.resolve():
+            continue
+        count += _purge_run_dirs(root, active, require_meta=False, only=cleared)
     # 正在跑的 session 不能从 state.RUNS 里摘掉，否则它的 SSE 流会 404
     return {"ok": True, "removed": count}
 
@@ -595,7 +741,9 @@ def get_file(path: str, download: bool = True):
         ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     }
-    media = MEDIA.get(target.suffix.lower(), "application/octet-stream")
+    media = (MEDIA.get(target.suffix.lower())
+             or media_preview.mime_of(target)
+             or "application/octet-stream")
     resp = FileResponse(target, media_type=media)
     # 预览 HTML/SVG 时把它关进不透明源（sandbox）：脚本还能跑（图表交互），
     # 但拿不到本应用的 Cookie / 同源 API。产物可能是模型生成或从网上下载的，
@@ -627,8 +775,10 @@ def download_run_zip(run_id: str):
     产物多的时候（一份报告 + 几张图 + 一个表）一个个点太烦，尤其用户只是想
     "把这个任务的东西全拿走"。路径照旧过沙箱，越界的直接跳过。
     """
-    import io
+    import tempfile
     import zipfile
+
+    from starlette.background import BackgroundTask
 
     if not _RUN_ID_RE.match(run_id):
         raise HTTPException(400, "运行编号格式不对")
@@ -640,42 +790,67 @@ def download_run_zip(run_id: str):
     except (OSError, ValueError):
         raise HTTPException(500, "记录读不出来") from None
 
-    buf = io.BytesIO()
+    # 大产物不再整块塞进内存：写临时文件，交给 FileResponse 流式发送。
+    # 同时限制文件数/总字节，防止远程把几十 GB 的产物打进一个 zip。
+    fd, tmp_name = tempfile.mkstemp(prefix="laser-run-", suffix=".zip")
+    os.close(fd)
+    tmp = Path(tmp_name)
     used: set[str] = set()
     added = 0
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-        for item in meta.get("artifacts") or []:
-            raw = str((item or {}).get("path") or "")
-            if not raw:
-                continue
-            try:
-                target = state.SANDBOX.resolve(raw, must_exist=True)
-            except SandboxError:
-                continue
-            if not target.is_file():
-                continue
-            name = str(item.get("name") or target.name) or target.name
-            # 重名（两张都叫 chart.png）时补个序号，别在 zip 里互相覆盖
-            base = name
-            n = 2
-            while name in used:
-                stem, dot, ext = base.rpartition(".")
-                name = f"{stem or base}({n}){'.' + ext if dot else ''}"
-                n += 1
-            used.add(name)
-            try:
-                zf.write(target, arcname=name)
-                added += 1
-            except OSError:
-                continue
+    total = 0
+    max_files, max_bytes = 500, 512 * 1024 * 1024
+    try:
+        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zf:
+            for item in meta.get("artifacts") or []:
+                raw = str((item or {}).get("path") or "")
+                if not raw:
+                    continue
+                try:
+                    target = state.SANDBOX.resolve(raw, must_exist=True)
+                except SandboxError:
+                    continue
+                if not target.is_file():
+                    continue
+                if added >= max_files:
+                    raise HTTPException(413, f"产物太多，单次最多打包 {max_files} 个文件")
+                size = target.stat().st_size
+                if total + size > max_bytes:
+                    raise HTTPException(413, "产物总大小超过 512MB，请单个下载")
+                name = Path(str(item.get("name") or target.name)).name
+                if not name or name in (".", ".."):
+                    name = target.name
+                # 重名（两张都叫 chart.png）时补个序号，别在 zip 里互相覆盖
+                base = name
+                n = 2
+                while name in used:
+                    stem, dot, ext = base.rpartition(".")
+                    name = f"{stem or base}({n}){'.' + ext if dot else ''}"
+                    n += 1
+                used.add(name)
+                try:
+                    zf.write(target, arcname=name)
+                    total += size
+                    added += 1
+                except OSError:
+                    continue
+        if not added:
+            raise HTTPException(404, "这一轮没有可打包的产物")
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
-    if not added:
-        raise HTTPException(404, "这一轮没有可打包的产物")
-    fname = f"LAser-{run_id}.zip"
-    # 产物都是几十 KB 到几 MB 的小文件，整块返回比流式简单，也方便自测直接读 body
-    return Response(
-        content=buf.getvalue(), media_type="application/zip",
-        headers={"Content-Disposition": f'attachment; filename="{fname}"'})
+    def _cleanup():
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    return FileResponse(
+        tmp, media_type="application/zip", filename=f"LAser-{run_id}.zip",
+        background=BackgroundTask(_cleanup))
 
 
 @router.get("/api/preview")
@@ -709,6 +884,7 @@ def preview(path: str):
 
 @router.get("/api/runs")
 def list_runs(limit: int = 15):
+    limit = max(1, min(int(limit or 15), 200))
     if not CONFIG.runs_dir.exists():
         return {"runs": []}
     dirs = [d for d in CONFIG.runs_dir.iterdir() if d.is_dir()]
@@ -815,6 +991,8 @@ def do_restore(run_id: str):
     """
     if not _RUN_ID_RE.match(run_id):
         raise HTTPException(400, "运行编号格式不对")
+    if state.RUNS.get(run_id) is not None and not state.RUNS[run_id].finished:
+        raise HTTPException(409, "这一轮还在跑，等它停下来再还原")
     d = CONFIG.runs_dir / run_id
     if not d.is_dir():
         raise HTTPException(404, "没有该次运行的记录")

@@ -22,8 +22,8 @@ android {
         applicationId = "com.laser.mobile"
         minSdk = 29          // Android 10：WebView 足够新，且参考工程已验证
         targetSdk = 36
-        versionCode = 3
-        versionName = "0.3.0"
+        versionCode = 10
+        versionName = "0.3.7"
     }
 
     signingConfigs {

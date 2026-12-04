@@ -60,7 +60,9 @@ def cached_search(planner, frm: str, to: str, min_x: int, max_x: int, *,
     调用方要把 age 告诉用户 —— 复用的结果可能已经过了几分钟，
     假装是刚查的就不诚实了。
     """
-    key = (str(frm).strip(), str(to).strip(), int(min_x), int(max_x))
+    # budget/deadline 决定结果是否完整：低预算截断的缓存不能喂给高预算查询。
+    key = (str(frm).strip(), str(to).strip(), int(min_x), int(max_x),
+           int(budget), int(deadline_s))
     now = time.time()
     with _CACHE_LOCK:
         hit = _ROUTE_CACHE.get(key)
@@ -497,5 +499,6 @@ TOOLS = [
         args_model=RoutePlanArgs,
         fn=_route_plan,
         network=True,        # 会访问 12306 / 火车票网，必须先经用户授权
+        write=True,          # 会落一份路线对比的 HTML 产物
     ),
 ]

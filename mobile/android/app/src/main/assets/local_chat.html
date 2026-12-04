@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>LAser 本机对话</title>
 <link rel="stylesheet" href="local_chat.css">
 </head>
@@ -27,24 +27,6 @@
     </button>
     <button id="gear" class="link" type="button">设置</button>
   </header>
-
-  <div id="thinkDock" class="think-dock hidden">
-    <div class="think-bar">
-      <button id="thinkToggle" class="think-toggle" type="button" aria-expanded="false">
-        <span class="think-dot"></span>
-        <span id="thinkLabel">思考过程</span>
-        <span id="thinkTime" class="think-time"></span>
-        <span class="think-chev">
-          <svg viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor"
-               stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M2.5 4.5L6 8l3.5-3.5"/></svg>
-        </span>
-      </button>
-    </div>
-    <div id="thinkPanel" class="think-panel hidden">
-      <div id="thinkBody" class="think-body"></div>
-    </div>
-  </div>
 
   <main id="stream" class="stream">
     <div id="empty" class="empty">
@@ -79,15 +61,35 @@
 
   <div id="drawerMask" class="drawer-mask"></div>
   <aside id="drawer" class="drawer">
-    <div class="drawer-head">
-      <b>对话记录</b>
-      <button id="drawerNew" class="drawer-new" type="button">新对话</button>
+    <div class="drawer-top">
+      <div class="drawer-brand">
+        <span class="brand-mark">L</span>
+        <b>LAser</b>
+        <button id="drawerClose" class="drawer-close" type="button" aria-label="关闭对话记录">×</button>
+      </div>
+      <button id="drawerNew" class="drawer-new" type="button">
+        <span class="drawer-plus">＋</span>
+        <span>开启新对话</span>
+      </button>
     </div>
     <div id="drawerList" class="drawer-list"></div>
     <div class="drawer-foot">
       <button id="drawerGear" class="link" type="button">本机 API 设置</button>
     </div>
   </aside>
+
+  <div id="convMenu" class="conv-menu hidden" role="menu" aria-label="对话操作"></div>
+
+  <div id="deleteMask" class="sheet-mask hidden">
+    <div class="sheet">
+      <h3>删除对话</h3>
+      <p class="sub" id="deleteSub"></p>
+      <div class="row">
+        <button id="deleteCancel" type="button">取消</button>
+        <button id="deleteConfirm" class="danger" type="button">删除</button>
+      </div>
+    </div>
+  </div>
 
   <div id="actionMask" class="sheet-mask hidden">
     <div class="sheet">
@@ -148,6 +150,17 @@
         <input id="key" type="password" autocomplete="off" spellcheck="false"
                placeholder="填写网关的 API Key">
       </div>
+      <div class="field">
+        <label for="customPrompt">个性化提示词 <span class="lab-note">可选</span></label>
+        <textarea id="customPrompt" rows="4" maxlength="8000"
+                  placeholder="例如：回答先给结论；代码默认用 Python；不要用表情符号……"></textarea>
+        <p class="sub" style="margin:6px 0 0">会附加在系统提示词后面；电脑关闭时也能生效。</p>
+      </div>
+      <label class="checkline">
+        <input type="checkbox" id="promptSync" checked>
+        <span>与电脑同步</span>
+      </label>
+      <p class="sub" style="margin:4px 0 0">默认开启；关闭后只在本机生效，不再和电脑互相覆盖。</p>
       <div id="cfgmsg" class="cfgmsg"></div>
       <div class="row">
         <button id="cfgCancel" type="button">取消</button>

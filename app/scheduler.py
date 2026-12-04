@@ -40,6 +40,14 @@ _thread: threading.Thread | None = None
 _stop = threading.Event()
 
 
+def register_open(conv_id: str, item_id: str) -> None:
+    """在运行线程启动前登记“这段会话属于哪条定时任务”。"""
+    if not conv_id or not item_id:
+        return
+    with _LOCK:
+        _OPEN[str(conv_id)] = str(item_id)
+
+
 def _path() -> Path:
     from .config import CONFIG
 
@@ -91,6 +99,9 @@ def normalize(raw) -> dict | None:
         "last_run": str(raw.get("last_run") or ""),
         "last_status": str(raw.get("last_status") or ""),
         "conv_id": str(raw.get("conv_id") or ""),
+        # 这条任务是不是从远程请求创建/修改的。持久化下来，调度线程半夜
+        # 触发时就不能再按桌面权限写盘；旧记录没有这个字段，按本机任务处理。
+        "remote": bool(raw.get("remote", False)),
         # 验收标准：这条定的是"跑完算不算数"，不是"有没有跑"。
         # none = 只看跑没跑（老行为）；artifact = 必须有成品；
         # sanity = 自检要过；both = 两个都要。
@@ -107,16 +118,35 @@ def save(items: list[dict]) -> None:
     p = _path()
     p.parent.mkdir(parents=True, exist_ok=True)
     payload = {"items": items}
-    tmp = p.with_name(p.name + ".tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
-    tmp.replace(p)
+    from .atomic import atomic_write_json
+    atomic_write_json(p, payload, indent=1)
+
+
+def _request_remote() -> bool:
+    """当前请求是不是远程来源；由 server 中间件写入 contextvar。
+
+    独立函数是为了容错：调度器也会在自测/脚本里直接调用，没有请求上下文时
+    按本机处理。
+    """
+    try:
+        from . import state
+
+        return bool(state.REQUEST_REMOTE.get(False))
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def upsert(item: dict) -> dict:
-    """新增或按 id 覆盖一条。返回落盘后的那一条。"""
+    """新增或按 id 覆盖一条。返回落盘后的那一条。
+
+    `remote` 标记只能被“升”不能被远程请求清掉：远程用户改一条本机任务
+    时，它也变成远程任务；本机用户改一条远程任务时仍保持远程（安全优先，
+    真要转回本机请删掉重建）。
+    """
     clean = normalize(item)
     if clean is None:
         raise ValueError("任务和时间都不能为空，时间格式是 HH:MM")
+    remote = bool(clean.get("remote")) or _request_remote()
     with _LOCK:
         items = load()
         for i, old in enumerate(items):
@@ -125,10 +155,12 @@ def upsert(item: dict) -> dict:
                 merged = {**old, **clean,
                           "last_run": old.get("last_run", ""),
                           "last_status": old.get("last_status", ""),
-                          "conv_id": old.get("conv_id", "")}
+                          "conv_id": old.get("conv_id", ""),
+                          "remote": remote or bool(old.get("remote", False))}
                 items[i] = merged
                 save(items)
                 return merged
+        clean["remote"] = remote
         items.append(clean)
         save(items)
         return clean
@@ -196,10 +228,24 @@ def due(items: list[dict], now: time.struct_time | None = None) -> list[dict]:
 
 def _fire(item: dict) -> None:
     """真正去跑。失败只写日志，不抛 —— 一条失败不能把巡检线程带走。"""
+    remote = bool(item.get("remote", False))
+    if remote:
+        # 远程创建的任务不能在半夜继承桌面写权限。租约是电脑端给的临时窗口，
+        # 触发这一刻再验一次；没有就本次跳过，并留下失败记录。
+        from .remote_policy import LEASE
+
+        if not LEASE.active():
+            log.warn("scheduler/fire",
+                     f"定时任务「{item['task'][:30]}」由远程创建，"
+                     "写入租约未开启，本次跳过")
+            _mark(item, status="failed", conv_id="")
+            record_run(item, "failed")
+            return
     try:
         from .api.runs import start_task
 
-        info = start_task(item["task"], source="schedule")
+        info = start_task(item["task"], source="schedule", remote=remote,
+                          on_start=lambda cid: register_open(cid, item["id"]))
     except Exception as e:  # noqa: BLE001
         log.exc("scheduler/fire", e, note=f"定时任务「{item['task'][:30]}」没有起来")
         _mark(item, status="failed", conv_id="")
@@ -207,7 +253,7 @@ def _fire(item: dict) -> None:
         return
     conv_id = str(info.get("conversation_id") or "")
     if conv_id:
-        _OPEN[conv_id] = item["id"]     # 跑完要回来验收，靠这条线认人
+        register_open(conv_id, item["id"])     # 兜底：回调没执行也能登记
     _mark(item, status="running", conv_id=conv_id)
     record_run(item, "started", conv_id)
 
@@ -256,7 +302,8 @@ def _mark_verify(item_id: str, ok: bool, why: str = "") -> None:
 def on_run_finished(conv_id: str, status: str = "done", artifacts=None,
                     sanity=None) -> dict:
     """执行器在一轮跑完时叫这里。不是定时起的会话会被 `_OPEN` 直接挡掉。"""
-    item_id = _OPEN.pop(str(conv_id or ""), "")
+    with _LOCK:
+        item_id = _OPEN.pop(str(conv_id or ""), "")
     if not item_id:
         return {}
     item = next((x for x in load() if x["id"] == item_id), None)
@@ -279,6 +326,14 @@ def on_run_finished(conv_id: str, status: str = "done", artifacts=None,
 
 def tick() -> int:
     """跑一轮巡检，返回这次触发了几条（自测直接调它，不用等线程）。"""
+    from . import state
+
+    # 触发前后各回收一次：定时任务不经过 create_run，若只靠用户手动发消息
+    # 才会 sweep，长期挂机时已结束的 session 会一直占着内存和并发名额。
+    try:
+        state._sweep_runs()
+    except Exception as e:  # noqa: BLE001 —— 回收失败不能挡住本次巡检
+        log.exc("scheduler/sweep", e)
     items = load()
     hits = due(items)
     for item in hits:
@@ -286,6 +341,10 @@ def tick() -> int:
         # 否则每 20 秒重试一次，一天能刷出几百条失败。
         _mark(item, status="starting", conv_id="")
         _fire(item)
+    try:
+        state._sweep_runs()
+    except Exception as e:  # noqa: BLE001
+        log.exc("scheduler/sweep", e)
     return len(hits)
 
 

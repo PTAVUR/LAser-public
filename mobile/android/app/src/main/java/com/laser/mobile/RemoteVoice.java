@@ -17,6 +17,7 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 
 /**
  * 远程页的麦克风桥（M4 · 2026-11-28）。
@@ -41,26 +42,50 @@ final class RemoteVoice {
     private volatile AudioRecord recorder;
     private volatile HttpURLConnection uploadConn;
     private Thread worker;
+    private String bridgeToken = "";
+    private volatile String recBase = "";
+    private volatile int voiceGen = 0;
+    private volatile boolean stopBeforeStart = false;
 
     RemoteVoice(MainActivity activity, WebView web) {
         this.activity = activity;
         this.web = web;
     }
 
+    void setBridgeToken(String token) {
+        bridgeToken = token == null ? "" : token;
+    }
+
+    private boolean tokenOk(String token) {
+        if (token == null || bridgeToken.isEmpty()) return false;
+        return MessageDigest.isEqual(
+                token.getBytes(StandardCharsets.UTF_8),
+                bridgeToken.getBytes(StandardCharsets.UTF_8));
+    }
+
     @JavascriptInterface
-    public void start() {
+    public void startWithToken(String token) {
+        if (!tokenOk(token)) return;
         activity.runOnUiThread(activity::requestVoiceStart);
     }
 
     @JavascriptInterface
-    public void stop() {
+    public void stopWithToken(String token) {
+        if (!tokenOk(token)) return;
+        if (!recording) stopBeforeStart = true;
         stopRequested = true;
     }
 
     @JavascriptInterface
-    public void cancel() {
+    public void cancelWithToken(String token) {
+        if (!tokenOk(token)) return;
+        cancelInternal();
+    }
+
+    private void cancelInternal() {
         canceled = true;
         stopRequested = true;
+        if (!recording) stopBeforeStart = true;
         HttpURLConnection c = uploadConn;
         if (c != null) {
             try { c.disconnect(); } catch (Exception ignored) { }
@@ -70,13 +95,23 @@ final class RemoteVoice {
     /** 权限已经由 Activity 确认后调用。 */
     void startNow() {
         if (recording) {
-            postResult("", "正在录音");
+            // 重复点麦克风不要回报错误：页面会把“正在录音”当成 idle 处理。
+            return;
+        }
+        if (stopBeforeStart) {
+            // 权限对话框还没返回时用户已经点了停止/取消：不要再开始。
+            stopBeforeStart = false;
+            stopRequested = false;
+            canceled = false;
             return;
         }
         recording = true;
         stopRequested = false;
         canceled = false;
-        worker = new Thread(this::recordLoop, "laser-voice");
+        // 录音开始就固定 base：录音期间网络切换不能把音频发到另一个地址。
+        recBase = activity.currentBaseUrl();
+        int gen = ++voiceGen;
+        worker = new Thread(() -> recordLoop(gen), "laser-voice");
         worker.start();
     }
 
@@ -85,10 +120,14 @@ final class RemoteVoice {
     }
 
     void shutdown() {
-        cancel();
+        cancelInternal();
     }
 
-    private void recordLoop() {
+    void cancelNow() {
+        cancelInternal();
+    }
+
+    private void recordLoop(int gen) {
         AudioRecord rec = null;
         ByteArrayOutputStream pcm = new ByteArrayOutputStream();
         try {
@@ -117,6 +156,7 @@ final class RemoteVoice {
                     && pcm.size() < MAX_BYTES) {
                 int n = rec.read(buf, 0, buf.length);
                 if (n > 0) pcm.write(buf, 0, n);
+                else if (n < 0) break;   // 麦克风被抢占/设备切换：别空转到 20 秒
             }
         } catch (Exception e) {
             if (!canceled) fail("录音失败：" + e.getClass().getSimpleName());
@@ -133,16 +173,19 @@ final class RemoteVoice {
             recorder = null;
             recording = false;
         }
-        if (canceled) return;
+        if (canceled || gen != voiceGen) return;
         if (pcm.size() == 0) {
             fail("没有录到声音，靠近麦克风再说一次");
             return;
         }
-        upload(wav(pcm.toByteArray()));
+        upload(wav(pcm.toByteArray()), gen);
     }
 
-    private void upload(byte[] wav) {
-        String base = activity.currentBaseUrl();
+    private void upload(byte[] wav, int gen) {
+        String base = recBase;
+        if (base == null || base.isEmpty()) {
+            base = activity.currentBaseUrl();
+        }
         if (base == null || base.isEmpty()) {
             fail("还没有连接电脑");
             return;
@@ -152,7 +195,8 @@ final class RemoteVoice {
             URL url = new URL(base + "/api/asr/transcribe");
             conn = (HttpURLConnection) url.openConnection();
             uploadConn = conn;
-            if (canceled) return;
+            if (canceled || gen != voiceGen) return;
+            conn.setInstanceFollowRedirects(false);
             conn.setRequestMethod("POST");
             conn.setConnectTimeout(10_000);
             conn.setReadTimeout(240_000);
@@ -170,7 +214,7 @@ final class RemoteVoice {
             int code = conn.getResponseCode();
             InputStream is = code >= 400 ? conn.getErrorStream() : conn.getInputStream();
             String body = readAll(is);
-            if (canceled) return;
+            if (canceled || gen != voiceGen) return;
             JSONObject j;
             try {
                 j = new JSONObject(body);
@@ -188,10 +232,12 @@ final class RemoteVoice {
                 fail("电脑没有听清，再说一次");
                 return;
             }
-            if (canceled) return;
+            if (canceled || gen != voiceGen) return;
             postResult(text, "");
         } catch (Exception e) {
-            if (!canceled) fail("转写请求失败：" + e.getClass().getSimpleName());
+            if (!canceled && gen == voiceGen) {
+                fail("转写请求失败：" + e.getClass().getSimpleName());
+            }
         } finally {
             uploadConn = null;
             if (conn != null) conn.disconnect();

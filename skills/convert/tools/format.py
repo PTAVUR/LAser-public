@@ -338,6 +338,7 @@ TOOLS = [
         category="compute",
         args_model=ConvertArgs,
         fn=_convert,
+        write=True,
     ),
     Tool(
         name="format_unpack_ncm",
@@ -346,6 +347,7 @@ TOOLS = [
         category="compute",
         args_model=UnpackNcmArgs,
         fn=_unpack_ncm,
+        write=True,
     ),
     Tool(
         name="format_pocket_master",
@@ -354,6 +356,7 @@ TOOLS = [
         category="compute",
         args_model=PocketMasterArgs,
         fn=_pocket_master,
+        write=True,
     ),
     Tool(
         name="format_learn",
@@ -362,5 +365,6 @@ TOOLS = [
         category="compute",
         args_model=LearnArgs,
         fn=_learn,
+        write=True,
     ),
 ]

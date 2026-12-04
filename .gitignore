@@ -5,8 +5,13 @@ __pycache__/
 
 # 本地配置（可能含 API Key，绝对不要提交）
 .env
+.env.*.tmp
+*.bak
+*.bak.*
 # 模型库：多套接入配置，同样是明文 Key
 models.json
+models.json.bad-*
+models.json.*.tmp
 
 # 运行时产物
 workspace/runs/
@@ -59,7 +64,25 @@ workspace/cache/
 workspace/data/
 workspace/usage.jsonl
 workspace/window.json
+workspace/.tls/
+workspace/schedules.json
+workspace/schedule_runs.jsonl
+workspace/custom_prompt.json
+workspace/splash.json
+workspace/hf_publish/
+workspace/local_ai_service.log
+workspace/remote-audit.jsonl*
 demo-550c-boot/voice/
+
+# 手动 TLS 证书/私钥（.env.example 里建议放这里）
+certs/
+*.pem
+*.key
+*.p12
+*.pfx
+
+# 用户卸载/生成的课程与工具（运行时状态，不该进仓库）
+skills/.trash/
 
 # 本机学习到的私有格式 spec 与运行指标（用户状态，不该进仓库）
 workspace/formats/

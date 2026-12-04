@@ -248,8 +248,8 @@ def _synthesize(cfg, args: TravelPlanArgs, routes_txt: str,
     """一次 LLM 调用把资料整理成结构化建议。返回（结构, 失败原因）。"""
     if getattr(cfg, "mock", False):
         return {}, "离线规则模式，未调用大模型"
-    if not getattr(cfg, "api_key", ""):
-        return {}, "没有配置 API Key"
+    if not (cfg.key() or cfg.is_plugin_model):
+        return {}, "没有配置可用的 API Key（含备用 Key/插件模型）"
 
     blocks = []
     for key, label in (("sights", "景点"), ("plan", "行程"), ("food", "美食"),
@@ -657,5 +657,6 @@ TOOLS = [
         args_model=TravelPlanArgs,
         fn=_travel_plan,
         network=True,        # 要连 12306 与搜索引擎，必须先经用户授权
+        write=True,          # 会生成可预览的行程单 HTML
     ),
 ]

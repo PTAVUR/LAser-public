@@ -32,22 +32,40 @@ final class LocalApi {
     private static final String PREFS = "laser_local";
     private static final String K_BASE = "base_url";
     private static final String K_MODEL = "model";
-    private static final String K_KEY = "api_key";
-    private static final String K_HISTORY = "history";
     private static final String K_MODEL_DIRTY = "model_dirty";
+    private static final String K_PROMPT = "custom_prompt";
+    private static final String K_PROMPT_SYNC = "prompt_sync";
+    private static final String K_PROMPT_DIRTY = "prompt_dirty";
 
-    private static final int MAX_HISTORY = 80;              // 本机最多留这么多条
-    private static final int MAX_HISTORY_CHARS = 240_000;
     private static final int MAX_CONTEXT = 24;               // 每次最多带这么多轮上下文
     private static final int MAX_CONTEXT_CHARS = 60_000;
     private static final int MAX_MSG_CHARS = 12_000;
+
+    /** 超长消息保留头+尾：末尾往往才是真正的问题/指令。 */
+    private static String clipForModel(String content) {
+        if (content == null || content.length() <= MAX_MSG_CHARS) return content;
+        int head = 7_000;
+        int tail = MAX_MSG_CHARS - head;
+        return content.substring(0, head) + "\n…（中间省略）…\n"
+                + content.substring(content.length() - tail);
+    }
+    private static final int MAX_PROMPT_CHARS = 8_000;
+    // 手机本机问答没有 .env 可调，固定给一组温和的复读抑制参数。
+    private static final double FREQUENCY_PENALTY = 0.3;
+    private static final double PRESENCE_PENALTY = 0.2;
     private static final int CONNECT_TIMEOUT_MS = 15_000;
     private static final int READ_TIMEOUT_MS = 120_000;
 
+    // 默认只做普通问答，不主动声明"我是手机/本地模式"。
+    // 只有用户明确要碰电脑文件、电脑程序或电脑端才有的功能时，才说明限制。
     private static final String SYSTEM_PROMPT =
-            "你是 LAser 的手机本机问答模式。电脑端当前没有连接，你不能读取电脑文件、"
-            + "不能执行工具或命令，只能根据对话做纯文本问答。用简体中文回答，直接、准确；"
-            + "不确定就说明不确定，不要假装已经操作了电脑。";
+            "你是 LAser 的问答助手。默认像普通助手一样直接回答，不要主动说明运行环境。"
+            + "只有当用户明确要求读取/修改电脑上的文件、运行电脑程序、或调用只有电脑端 LAser "
+            + "才有的功能时，才说明当前是手机本机模式：读不到电脑文件、不能执行电脑任务，"
+            + "并建议连接电脑端。没有这类要求时，不要在回答里提“手机”“本地模式”“电脑端”。"
+            + "不要重复上一句或上一段；如果发现自己在复读，立刻停止重复，继续新内容或收尾。"
+            + "用简体中文回答，直接、准确；不确定就说明不确定，"
+            + "不要假装已经操作了电脑。";
 
     private LocalApi() { }
 
@@ -64,7 +82,74 @@ final class LocalApi {
     }
 
     static String key(Context c) {
-        return prefs(c).getString(K_KEY, "");
+        return ApiKeyStore.load(c);
+    }
+
+    static String customPrompt(Context c) {
+        String s = prefs(c).getString(K_PROMPT, "");
+        return s == null ? "" : s.trim();
+    }
+
+    static boolean promptSync(Context c) {
+        return prefs(c).getBoolean(K_PROMPT_SYNC, true);
+    }
+
+    static boolean isPromptDirty(Context c) {
+        return prefs(c).getBoolean(K_PROMPT_DIRTY, false);
+    }
+
+    static void clearPromptDirty(Context c) {
+        prefs(c).edit().putBoolean(K_PROMPT_DIRTY, false).apply();
+    }
+
+    /** 手机本机对话实际发送的系统提示词：固定规则 + 用户长期偏好。 */
+    static String systemPrompt(Context c) {
+        String extra = customPrompt(c);
+        if (extra.isEmpty()) return SYSTEM_PROMPT;
+        return SYSTEM_PROMPT
+                + "\n\n# 用户的个性化要求\n"
+                + "下面这些是用户长期偏好；在不违反上面的规则的前提下优先遵守：\n"
+                + extra;
+    }
+
+    /** 手机本机界面保存提示词。sync=true 时标记 dirty，连上电脑后推回去。 */
+    static String savePrompt(Context c, String rawPrompt, boolean sync,
+                             boolean fromLocalUser) {
+        String p = rawPrompt == null ? "" : rawPrompt.trim();
+        if (p.length() > MAX_PROMPT_CHARS) {
+            return "个性化提示词最多 " + MAX_PROMPT_CHARS + " 个字符";
+        }
+        String old = customPrompt(c);
+        boolean oldSync = promptSync(c);
+        SharedPreferences.Editor e = prefs(c).edit()
+                .putString(K_PROMPT, p)
+                .putBoolean(K_PROMPT_SYNC, sync);
+        if (!fromLocalUser) {
+            e.putBoolean(K_PROMPT_DIRTY, false);
+        } else if (sync && (!p.equals(old) || (!oldSync && !p.isEmpty()))) {
+            e.putBoolean(K_PROMPT_DIRTY, true);
+        } else if (!sync) {
+            e.putBoolean(K_PROMPT_DIRTY, false);
+        }
+        e.apply();
+        return "";
+    }
+
+    /** 电脑页面同步下来的提示词；只在手机端开着同步时采用。 */
+    static void setPromptFromPc(Context c, String rawPrompt, boolean sync) {
+        String p = rawPrompt == null ? "" : rawPrompt.trim();
+        if (p.length() > MAX_PROMPT_CHARS) p = p.substring(0, MAX_PROMPT_CHARS);
+        prefs(c).edit()
+                .putString(K_PROMPT, p)
+                .putBoolean(K_PROMPT_SYNC, sync)
+                .putBoolean(K_PROMPT_DIRTY, false)
+                .apply();
+    }
+
+    static void setPromptSyncFromPc(Context c, boolean sync) {
+        SharedPreferences.Editor e = prefs(c).edit().putBoolean(K_PROMPT_SYNC, sync);
+        if (!sync) e.putBoolean(K_PROMPT_DIRTY, false);
+        e.apply();
     }
 
     static String configJson(Context c) {
@@ -73,6 +158,8 @@ final class LocalApi {
             o.put("base_url", base(c));
             o.put("model", model(c));
             o.put("has_key", !key(c).isEmpty());
+            o.put("prompt", customPrompt(c));
+            o.put("prompt_sync", promptSync(c));
             return o.toString();
         } catch (Exception e) {
             return "{}";
@@ -125,10 +212,16 @@ final class LocalApi {
             if (ch == '\r' || ch == '\n') return "API Key 里不能有换行";
         }
         String oldModel = model(c);
+        String oldBase = base(c);
         SharedPreferences.Editor e = prefs(c).edit()
                 .putString(K_BASE, b)
                 .putString(K_MODEL, m);
-        if (!k.isEmpty()) e.putString(K_KEY, k);   // 留空 = 不改原来那把
+        if (!k.isEmpty()) {
+            ApiKeyStore.save(c, k);
+        } else if (!b.equals(oldBase)) {
+            // 地址变了但 Key 留空：本机/电脑都一样，不能让旧 Key 跟着发到新地址。
+            ApiKeyStore.clear(c);
+        }
         if (!fromLocalUser) {
             e.putBoolean(K_MODEL_DIRTY, false);
         } else if (!m.equals(oldModel)) {
@@ -175,187 +268,7 @@ final class LocalApi {
         prefs(c).edit().putString(K_BASE, b).apply();
     }
 
-    static String history(Context c) {
-        String raw = prefs(c).getString(K_HISTORY, "[]");
-        try {
-            JSONArray a = new JSONArray(raw);
-            trimHistory(a);
-            return a.toString();
-        } catch (Exception e) {
-            return "[]";
-        }
-    }
-
-    static void saveHistory(Context c, String raw) {
-        if (raw == null) return;
-        try {
-            JSONArray in = new JSONArray(raw);
-            JSONArray out = new JSONArray();
-            int start = Math.max(0, in.length() - MAX_HISTORY);
-            int total = 0;
-            for (int i = start; i < in.length(); i++) {
-                JSONObject m = in.optJSONObject(i);
-                if (m == null) continue;
-                String role = m.optString("role", "");
-                if (!"user".equals(role) && !"assistant".equals(role)) continue;
-                String content = m.optString("content", "");
-                if (content.isEmpty()) continue;
-                if (content.length() > MAX_MSG_CHARS) {
-                    content = content.substring(content.length() - MAX_MSG_CHARS);
-                }
-                while (out.length() > 0 && total + content.length() > MAX_HISTORY_CHARS) {
-                    JSONObject old = out.optJSONObject(0);
-                    total -= old == null ? 0 : old.optString("content", "").length();
-                    out.remove(0);
-                }
-                if (total + content.length() > MAX_HISTORY_CHARS) continue;
-                out.put(new JSONObject().put("role", role).put("content", content));
-                total += content.length();
-            }
-            prefs(c).edit().putString(K_HISTORY, out.toString()).apply();
-        } catch (Exception ignored) {
-            // 坏历史不阻塞聊天：下一次 saveHistory 会覆盖它
-        }
-    }
-
-    private static void trimHistory(JSONArray a) {
-        try {
-            while (a.length() > MAX_HISTORY) a.remove(0);
-            int total = 0;
-            List<JSONObject> keep = new ArrayList<>();
-            for (int i = a.length() - 1; i >= 0; i--) {
-                JSONObject m = a.optJSONObject(i);
-                if (m == null) continue;
-                String role = m.optString("role", "");
-                if (!"user".equals(role) && !"assistant".equals(role)) continue;
-                String content = m.optString("content", "");
-                if (content.isEmpty()) continue;
-                if (content.length() > MAX_MSG_CHARS) {
-                    content = content.substring(content.length() - MAX_MSG_CHARS);
-                }
-                if (total + content.length() > MAX_HISTORY_CHARS && !keep.isEmpty()) break;
-                m.put("content", content);
-                keep.add(m);
-                total += content.length();
-            }
-            Collections.reverse(keep);
-            for (int i = a.length() - 1; i >= 0; i--) a.remove(i);
-            for (JSONObject m : keep) a.put(m);
-        } catch (Exception ignored) { }
-    }
-
     /** 同步阻塞调用；只从后台线程调用。成功返回助手正文，失败抛 LocalApiException。 */
-    static String chat(Context c, String messagesJson) throws LocalApiException {
-        String b = base(c).trim();
-        String m = model(c).trim();
-        String k = key(c).trim();
-        if (b.isEmpty() || m.isEmpty()) {
-            throw new LocalApiException("还没有配置接口地址或模型，点右上角「设置」填一下。");
-        }
-
-        JSONArray input;
-        try {
-            input = new JSONArray(messagesJson == null ? "[]" : messagesJson);
-        } catch (Exception e) {
-            throw new LocalApiException("对话内容格式不对，重开一次试试。");
-        }
-
-        List<JSONObject> picked = new ArrayList<>();
-        int total = SYSTEM_PROMPT.length();
-        for (int i = input.length() - 1; i >= 0 && picked.size() < MAX_CONTEXT; i--) {
-            JSONObject src = input.optJSONObject(i);
-            if (src == null) continue;
-            String role = src.optString("role", "");
-            if (!"user".equals(role) && !"assistant".equals(role)) continue;
-            String content = src.optString("content", "").trim();
-            if (content.isEmpty()) continue;
-            if (content.length() > MAX_MSG_CHARS) {
-                content = content.substring(0, MAX_MSG_CHARS);
-            }
-            if (total + content.length() > MAX_CONTEXT_CHARS && !picked.isEmpty()) break;
-            JSONObject msg = new JSONObject();
-            put(msg, "role", role);
-            put(msg, "content", content);
-            picked.add(msg);
-            total += content.length();
-        }
-        Collections.reverse(picked);
-        if (picked.isEmpty()) throw new LocalApiException("没有要发送的内容。");
-
-        JSONArray messages = new JSONArray();
-        JSONObject sys = new JSONObject();
-        put(sys, "role", "system");
-        put(sys, "content", SYSTEM_PROMPT);
-        messages.put(sys);
-        for (JSONObject msg : picked) messages.put(msg);
-
-        JSONObject payload = new JSONObject();
-        put(payload, "model", m);
-        put(payload, "messages", messages);
-        put(payload, "temperature", 0.7);
-        put(payload, "max_tokens", 2400);
-        put(payload, "stream", false);
-
-        HttpURLConnection conn = null;
-        try {
-            URL url = new URL(endpoint(b));
-            conn = (HttpURLConnection) url.openConnection();
-            conn.setRequestMethod("POST");
-            conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
-            conn.setReadTimeout(READ_TIMEOUT_MS);
-            conn.setDoOutput(true);
-            conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
-            conn.setRequestProperty("Accept", "application/json");
-            conn.setRequestProperty("User-Agent", "LAser-Mobile/0.2");
-            if (!k.isEmpty()) conn.setRequestProperty("Authorization", "Bearer " + k);
-
-            byte[] body = payload.toString().getBytes(StandardCharsets.UTF_8);
-            conn.setFixedLengthStreamingMode(body.length);
-            try (OutputStream os = conn.getOutputStream()) {
-                os.write(body);
-            }
-
-            int code = conn.getResponseCode();
-            InputStream is = code >= 400 ? conn.getErrorStream() : conn.getInputStream();
-            String text = readAll(is);
-            if (code < 200 || code >= 300) {
-                throw new LocalApiException("接口返回 " + code + "：" + redact(errorDetail(text), k));
-            }
-
-            JSONObject j = new JSONObject(text);
-            JSONArray choices = j.optJSONArray("choices");
-            if (choices == null || choices.length() == 0) {
-                throw new LocalApiException("接口没有返回 choices。");
-            }
-            JSONObject choice = choices.optJSONObject(0);
-            if (choice == null) throw new LocalApiException("接口返回的 choices 是空的。");
-            JSONObject message = choice.optJSONObject("message");
-            Object contentObj = message != null ? message.opt("content") : choice.opt("text");
-            String content = textOf(contentObj).trim();
-            if (content.isEmpty()) throw new LocalApiException("接口返回了空内容。");
-            if ("length".equals(choice.optString("finish_reason", ""))) {
-                content += "\n\n（回答达到长度上限，被截断了。）";
-            }
-            return content;
-        } catch (LocalApiException e) {
-            throw e;
-        } catch (java.net.SocketTimeoutException e) {
-            throw new LocalApiException("接口超时了。网关或电脑可能没响应，稍后再试。");
-        } catch (javax.net.ssl.SSLException e) {
-            throw new LocalApiException("HTTPS 证书校验失败：" + clip(safe(e.getMessage()), 120));
-        } catch (java.net.UnknownHostException e) {
-            throw new LocalApiException("找不到接口主机：" + clip(safe(e.getMessage()), 120));
-        } catch (Exception e) {
-            throw new LocalApiException("连接接口失败：" + clip(safe(e.getMessage()), 160));
-        } finally {
-            if (conn != null) conn.disconnect();
-        }
-    }
-
-    /**
-     * 流式调用。事件在后台线程回调，调用方负责切到 UI 线程。
-     * 用户取消时不再回调 error，半截内容由 bridge/Store 标记为 stopped。
-     */
     static StreamHandle streamChat(Context c, String messagesJson, StreamListener listener) {
         final Context ctx = c.getApplicationContext();
         final StreamHandle handle = new StreamHandle();
@@ -376,7 +289,8 @@ final class LocalApi {
             }
             try {
                 List<JSONObject> picked = new ArrayList<>();
-                int total = SYSTEM_PROMPT.length();
+                String sysText = systemPrompt(c);
+                int total = sysText.length();
                 for (int i = input.length() - 1; i >= 0 && picked.size() < MAX_CONTEXT; i--) {
                     JSONObject src = input.optJSONObject(i);
                     if (src == null) continue;
@@ -385,7 +299,7 @@ final class LocalApi {
                     String content = src.optString("content", "").trim();
                     if (content.isEmpty()) continue;
                     if (content.length() > MAX_MSG_CHARS) {
-                        content = content.substring(0, MAX_MSG_CHARS);
+                        content = clipForModel(content);
                     }
                     if (total + content.length() > MAX_CONTEXT_CHARS && !picked.isEmpty()) break;
                     JSONObject msg = new JSONObject();
@@ -403,7 +317,7 @@ final class LocalApi {
                 JSONArray messages = new JSONArray();
                 JSONObject sys = new JSONObject();
                 put(sys, "role", "system");
-                put(sys, "content", SYSTEM_PROMPT);
+                put(sys, "content", sysText);
                 messages.put(sys);
                 for (JSONObject msg : picked) messages.put(msg);
 
@@ -411,6 +325,8 @@ final class LocalApi {
                 put(payload, "model", m);
                 put(payload, "messages", messages);
                 put(payload, "temperature", 0.7);
+                put(payload, "frequency_penalty", FREQUENCY_PENALTY);
+                put(payload, "presence_penalty", PRESENCE_PENALTY);
                 put(payload, "max_tokens", 2400);
                 put(payload, "stream", true);
 
@@ -422,10 +338,11 @@ final class LocalApi {
                     conn.setRequestMethod("POST");
                     conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
                     conn.setReadTimeout(180_000);
+                    conn.setInstanceFollowRedirects(false);
                     conn.setDoOutput(true);
                     conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
                     conn.setRequestProperty("Accept", "text/event-stream, application/json");
-                    conn.setRequestProperty("User-Agent", "LAser-Mobile/0.2");
+                    conn.setRequestProperty("User-Agent", "LAser-Mobile/0.3.7");
                     if (!k.isEmpty()) conn.setRequestProperty("Authorization", "Bearer " + k);
 
                     byte[] body = payload.toString().getBytes(StandardCharsets.UTF_8);

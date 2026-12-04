@@ -36,6 +36,16 @@ EXE = ROOT / "LAser.exe"
 OUT = ROOT / "release"
 DIST = OUT / "LAser-win64"
 
+# 没有内置 Key 时不能继承打包者自己的接口地址/模型（可能是校园网关或私有模型）。
+# 这两个中性默认值必须与 .env.example / app.config 保持一致。
+DEFAULT_BASE_URL = "https://api.deepseek.com/v1"
+DEFAULT_MODEL = "deepseek-chat"
+DOCS = ("ORCHESTRATOR.md", "REMOTE.md", "TAILSCALE.md")
+# 路线程序只随包带代码/说明：NOTICE.md 明确写了 cache/web/station_name.js 等
+# 抓取数据不得再分发。首次查询时 planner 会按需联网获取。
+ROUTE_FILES = ("planner.py", "app.py", "scrape.py", "README.md", "NOTICE.md")
+SENSITIVE_SUFFIXES = (".env", ".key", ".pem", ".p12", ".pfx")
+
 ENV_TEMPLATE = """\
 # 这份配置是打包时生成好的：**不用改就能用**。
 # 想换成自己的额度（推荐）：点右上角状态胶囊 → 设置 → 接入 API 填 Key → 保存，
@@ -53,8 +63,8 @@ SEARCH_PROVIDER=
 SEARCH_API_KEY=
 PLAN_MAX_TOKENS=16000
 LLM_TIMEOUT=900
-# 规划最多等多久（秒），到点放弃而不是无限等
-PLAN_TIMEOUT=240
+# 规划最多等多久（秒），0 = 不限时（由 PLAN_CHECK_S 看门狗接手）
+PLAN_TIMEOUT=0
 # 规划久了先给一句提示（秒），0=关
 PLAN_HINT_S=60
 # 计划缓存（同任务同数据第二次直接复用，省 12~35 秒）
@@ -97,6 +107,16 @@ FIX_MODE=free
 FIX_API_KEY=
 FIX_BASE_URL=
 FIX_MODEL=
+
+# 远程访问：默认关闭；开启后重启生效。
+REMOTE_ACCESS=0
+REMOTE_TOKEN=
+REMOTE_HTTPS_ONLY=1
+REMOTE_TLS_AUTO=1
+REMOTE_LAN_PORT=8443
+REMOTE_MODE=auto
+REMOTE_TAILSCALE_PORT=0
+REMOTE_TAILSCALE_INTERNAL_PORT=0
 """
 
 README = """\
@@ -125,6 +145,8 @@ LAser —— 桌面版 AI 助手（绿色免安装）
 · 教学：说"我想学 XXX"，它会先问你想要计划式还是交互式，然后写一门课进去
 · 互不依赖的步骤会**同时执行**（多智能体并行）。要不要开、同时几个、想不想给从 AI
   单配一把 Key，都在「设置 → 多智能体」里；那里还有个"检测接口是否支持并发"的按钮
+· 多机器人（Orchestrator）可分别选规划/执行模型；选型、同模型并发限制和错误码
+  见包里的 docs\\ORCHESTRATOR.md
 
 【东西都存在哪】
   和你看到的界面在同一个文件夹里：
@@ -161,19 +183,28 @@ LAser —— 桌面版 AI 助手（绿色免安装）
 """
 
 
-def _copy_tree(src: Path, dst: Path, skip: tuple[str, ...] = ()) -> int:
-    """整树复制，跳过 __pycache__/.pyc 和指定名字。返回文件数。"""
+def _sensitive_file(name: str) -> bool:
+    low = name.lower()
+    return low.startswith(".") or low.endswith(SENSITIVE_SUFFIXES)
+
+
+def _copy_tree(src: Path, dst: Path, skip: tuple[str, ...] = (),
+               skip_top: tuple[str, ...] = ()) -> int:
+    """整树复制，跳过 __pycache__/.pyc、隐藏/密钥文件和指定目录。返回文件数。"""
     n = 0
     for root, dirs, files in os.walk(src):
         rel_root = Path(root).relative_to(src).as_posix()
         dirs[:] = [d for d in dirs
                    if d not in ("__pycache__", ".trash")
                    and not d.startswith(".")
-                   # ext/route/cache/web/station_name.js 是车站字典（必需），
-                   # 只有 cache/api 是可再生的响应缓存。
-                   and not (rel_root == "cache" and d == "api")]
+                   and not (rel_root == "." and d in skip_top)
+                   # ext/route/cache/web/station_name.js 是抓取数据（许可不允许
+                   # 再分发），只有 cache/api 是可再生的响应缓存。
+                   and not (rel_root == "cache" and d == "api")
+                   and not (rel_root == "cache" and d == "web")]
         for f in files:
-            if f.endswith((".pyc", ".log")) or f in skip:
+            if (f.endswith((".pyc", ".log")) or f in skip
+                    or _sensitive_file(f)):
                 continue
             s = Path(root) / f
             rel = s.relative_to(src)
@@ -181,6 +212,49 @@ def _copy_tree(src: Path, dst: Path, skip: tuple[str, ...] = ()) -> int:
             t.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(s, t)
             n += 1
+    return n
+
+
+def _copy_skill_base(name: str) -> int:
+    """只复制技能本体，不复制 teach/ 下的课程、tools/ 下用户造的工具。
+
+    这些子目录是使用过程中生成的，属于发送者的数据；跟着发布包出去既占体积，
+    也可能把用户让助手写过的脚本/资料一起发给别人。技能本体（prompt.md/
+    skill.json 与 tools/*.py）仍然保留，收包人第一次用时功能是可用的。
+    """
+    src = ROOT / "skills" / name
+    dst = DIST / "skills" / name
+    if not src.is_dir():
+        return 0
+    n = 0
+    for fname in ("skill.json", "prompt.md"):
+        s = src / fname
+        if s.is_file() and not _sensitive_file(fname):
+            dst.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(s, dst / fname)
+            n += 1
+    tools = src / "tools"
+    if tools.is_dir():
+        for s in tools.iterdir():
+            if not s.is_file() or s.suffix == ".pyc" or _sensitive_file(s.name):
+                continue
+            (dst / "tools").mkdir(parents=True, exist_ok=True)
+            shutil.copy2(s, dst / "tools" / s.name)
+            n += 1
+    return n
+
+
+def _copy_route(dst: Path) -> int:
+    """路线程序只带代码和说明；数据/缓存按 NOTICE.md 不随包分发。"""
+    src = ROOT / "ext" / "route"
+    n = 0
+    for name in ROUTE_FILES:
+        s = src / name
+        if not s.is_file() or _sensitive_file(name):
+            continue
+        dst.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(s, dst / name)
+        n += 1
     return n
 
 
@@ -196,28 +270,45 @@ def build(with_route: bool, with_scripts: bool, with_key: bool = False) -> int:
     print(f"  复制 LAser.exe（{EXE.stat().st_size / 1048576:.1f} MB）")
 
     if with_scripts and (ROOT / "skills").is_dir():
-        n = _copy_tree(ROOT / "skills", DIST / "skills")
-        print(f"  复制 skills/（{n} 个文件）")
+        n = _copy_tree(ROOT / "skills", DIST / "skills",
+                       skip_top=("teach", "tools"))
+        n += _copy_skill_base("teach")
+        n += _copy_skill_base("tools")
+        print(f"  复制 skills/（{n} 个文件；不包含 teach/tools 下用户生成内容）")
 
     if with_route and (ROOT / "ext" / "route").is_dir():
-        n = _copy_tree(ROOT / "ext" / "route", DIST / "ext" / "route",
-                       skip=("config.json", "state.json", "timing.json",
-                             "schedule_last_run.log"))
-        print(f"  复制 ext/route/（{n} 个文件）")
+        n = _copy_route(DIST / "ext" / "route")
+        print(f"  复制 ext/route/ 代码（{n} 个文件；数据/缓存不随包分发）")
 
     if (ROOT / "LICENSE").is_file():
         shutil.copy2(ROOT / "LICENSE", DIST / "LICENSE")
+    if (ROOT / "THIRD_PARTY_NOTICES.md").is_file():
+        shutil.copy2(ROOT / "THIRD_PARTY_NOTICES.md",
+                     DIST / "THIRD_PARTY_NOTICES.md")
+    # 启动音频不在 MIT 范围内，公开仓库用 NOTICE.md 单独说明；发布包必须带上。
+    if (ROOT / "NOTICE.md").is_file():
+        shutil.copy2(ROOT / "NOTICE.md", DIST / "NOTICE.md")
+    # 多机器人/远程访问/尾随网络的完整说明不在界面里堆，随包各带一份。
+    docs_dir = ROOT / "docs"
+    for doc in DOCS:
+        src = docs_dir / doc
+        if src.is_file():
+            (DIST / "docs").mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, DIST / "docs" / doc)
 
     shutil.copy2(ROOT / ".env.example", DIST / ".env.example")
     # 预生成 .env：对方解压就能跑，不用先填 Key。
-    # 作者的 Key 放在 FALLBACK_API_KEY，对方填了自己的就自动让位。
-    prof = rk.read_own_profile(ROOT)          # Key / 接口地址 / 模型 三样一起带
+    # 没有内置 Key 时**不能**继承打包者的接口地址/模型（可能是校园网关/私有模型），
+    # 否则对方填了自己的 Key 也会打到错误的服务上。只有确实带 Key 时才三样一起带。
+    prof = rk.read_own_profile(ROOT)
     key = prof["key"] if with_key else ""
+    base_url = (prof["base_url"] if key else "") or DEFAULT_BASE_URL
+    model = (prof["model"] if key else "") or DEFAULT_MODEL
     (DIST / ".env").write_text(
-        rk.fill(ENV_TEMPLATE, key, prof["base_url"], prof["model"]), encoding="utf-8")
+        rk.fill(ENV_TEMPLATE, key, base_url, model), encoding="utf-8")
     (DIST / "使用说明.txt").write_text(README, encoding="utf-8-sig")   # 带 BOM：记事本不乱码
-    tip = f"（备用 Key 已内置：…{key[-4:]} @ {prof['base_url'] or '默认地址'}）" if key \
-        else "（未内置 Key：对方要自己填）"
+    tip = f"（备用 Key 已内置：…{key[-4:]} @ {base_url}）" if key \
+        else f"（未内置 Key：对方要自己填；默认地址 {base_url} / {model}）"
     print(f"  写入 .env {tip} / .env.example / 使用说明.txt")
 
     zip_path = OUT / "LAser-win64.zip"
@@ -235,7 +326,9 @@ def verify(with_route: bool) -> list[str]:
     """打完自检：必需文件在不在、有没有把发送者的私货带进去。"""
     bad: list[str] = []
 
-    need = ["LAser.exe", "使用说明.txt", ".env.example", ".env"]
+    need = ["LAser.exe", "使用说明.txt", ".env.example", ".env",
+            "LICENSE", "THIRD_PARTY_NOTICES.md",
+            *[f"docs/{doc}" for doc in DOCS]]
     for name in need:
         if not (DIST / name).is_file():
             bad.append(f"缺少必需文件：{name}")
@@ -251,6 +344,28 @@ def verify(with_route: bool) -> list[str]:
     # 技能目录里不能有回收站
     if (DIST / "skills" / ".trash").exists():
         bad.append("skills/.trash 被打进去了（那是发送者卸载过的东西）")
+
+    # teach/ 下的课程、tools/ 下用户造的工具：只允许技能本体和 tools/*.py，
+    # 不能再把用户生成的数据随包发出去。
+    for name in ("teach", "tools"):
+        base = DIST / "skills" / name
+        if not base.is_dir():
+            continue
+        for child in base.iterdir():
+            if child.is_dir() and child.name not in ("tools", "__pycache__"):
+                bad.append(f"skills/{name}/{child.name} 是用户生成内容，不能打进发布包")
+
+    # 隐藏文件与私钥/环境配置：根目录的 .env/.env.example 是模板，允许；
+    # 其它位置出现 .env/.key/.pem/.p12/.pfx 一律视为夹带。
+    allowed_env = {".env", ".env.example"}
+    for p in DIST.rglob("*"):
+        if not p.is_file():
+            continue
+        rel = p.relative_to(DIST).as_posix()
+        if rel in allowed_env:
+            continue
+        if _sensitive_file(p.name):
+            bad.append(f"可能夹带密钥/隐藏文件：{rel}")
 
     exe_mb = (DIST / "LAser.exe").stat().st_size / 1048576 if (DIST / "LAser.exe").is_file() else 0
     if exe_mb < 20:

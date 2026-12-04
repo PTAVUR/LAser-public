@@ -46,5 +46,8 @@ TOOLS = [
         category="compute",
         args_model=SpawnArgs,
         fn=_spawn_task,
+        # 子任务里可能调 make_chart / render_report 等落盘工具：远程无租约时
+        # 入口就拒绝，别把整件事派出去再让每个子步骤失败。
+        write=True,
     ),
 ]

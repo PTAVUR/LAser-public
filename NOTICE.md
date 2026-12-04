@@ -1,6 +1,6 @@
 # 第三方来源、许可与联系
 
-LAser 的**代码**采用 MIT License，见根目录 [`LICENSE`](LICENSE)。这个文件说明代码之外的内容，尤其是随仓库分发的启动动画音频。
+LAser 的**代码**采用 MIT License，见根目录 [`LICENSE`](LICENSE)。这个文件说明代码之外的内容，尤其是随仓库分发的启动动画音频。Python / Web / Android 依赖的完整许可证清单见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
 
 ## 启动动画
 

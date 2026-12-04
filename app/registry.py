@@ -8,7 +8,6 @@
 from __future__ import annotations
 
 import json
-import os
 import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -147,6 +146,10 @@ class ToolContext:
     web_urls: list[str] = field(default_factory=list)
     # 配置（搜索后端需要读 provider / key），由执行器注入
     cfg: Any = None
+    # 远程运行且没有写入租约时为 False：write_file 这类直接落盘工具必须拒绝。
+    allow_write: bool = True
+    # 这次运行是否来自远程会话：写工具调用前要动态查租约，不能只信布尔快照。
+    remote: bool = False
 
     def out_path(self, name: str) -> Path:
         """成品路径：把"文件名"落到写区（output/）里，返回绝对路径。
@@ -156,18 +159,50 @@ class ToolContext:
         于是相对路径会落到进程工作目录（程序根目录），成品既不在 output 里、也不会被
         当成产物。给一条明确的"写区路径"API，比让模型去拼 sandbox 内部结构靠谱。
         """
-        raw = Path(str(name).strip() or "result.txt")
-        base = self.sandbox.write_root
-        target = raw if raw.is_absolute() else base / raw
-        try:
-            target = target.resolve()
-        except OSError:
-            pass
-        root = base.resolve()
-        if not (str(target) == str(root) or str(target).startswith(str(root) + os.sep)):
-            raise ValueError(f"成品只能写在 {root} 里，不能写 {target}")
+        if not getattr(self, "allow_write", True):
+            raise PermissionError(
+                "远程写入租约已过期；请让电脑端重新开启 30 分钟临时写入后再试。")
+        raw = str(name).strip() or "result.txt"
+        # 统一走沙箱写路径：支持 output/output2 多写区，并且会触发
+        # 读写区重叠时的原件备份/拒绝逻辑。以前这里只认第一个写区，
+        # 也不会走 _protect_original。
+        target = self.sandbox.resolve_write(raw)
         target.parent.mkdir(parents=True, exist_ok=True)
         return target
+
+    def step_artifact(self, step_id: str) -> str | None:
+        """上一步产出的第一个文件路径；没有就返回 None。
+
+        文件类工具的参数（file/files/path/paths/images/pdfs）可以直接写 `s2`，
+        由 `ToolRegistry.call()` 在执行前换成本路径 —— 规划时模型还不知道
+        解包/转换会生成什么文件名，不应该让它在这一点上反复猜。
+        """
+        sid = str(step_id or "").strip()
+        for prefix in ("step:", "file:"):
+            if sid.startswith(prefix):
+                sid = sid[len(prefix):].strip()
+        if not sid:
+            return None
+        arts = [str(a) for a in (self.step_artifacts.get(sid) or []) if str(a).strip()]
+        if arts:
+            return arts[0]
+        res = self.step_results.get(sid)
+        if res is None:
+            return None
+        arts = [str(a) for a in (getattr(res, "artifacts", []) or []) if str(a).strip()]
+        if arts:
+            return arts[0]
+        data = getattr(res, "data", None) or {}
+        if isinstance(data, dict):
+            output = data.get("output")
+            if isinstance(output, dict):
+                for key in ("path", "file"):
+                    if output.get(key):
+                        return str(output[key])
+            for key in ("path", "file"):
+                if isinstance(data.get(key), str) and data[key].strip():
+                    return data[key]
+        return None
 
     def load_frame(self, source: str) -> pd.DataFrame:
         """source 可以是上一步的 id（如 s1），也可以是 workspace 内的文件路径。"""
@@ -211,6 +246,43 @@ class Tool:
     # 一个 pending），两个线程同时等确认会互相覆盖，后到的那个会拿到前一个的答复。
     # 2026-10-31 多智能体接入时发现，见 `pick_parallel_batch` 的排除规则。
     interactive: bool = False
+    # 会往磁盘落文件的工具。远程运行没有写入租约时，`ToolRegistry.call`
+    # 统一在这里拒绝，不依赖每个工具自己记得检查 `ctx.allow_write`。
+    write: bool = False
+
+
+_FILE_REF_KEYS = {
+    "file", "files", "path", "paths", "src",
+    "image", "images", "pdf", "pdfs", "input", "samples", "target_samples",
+    "left", "right", "convert",
+}
+
+
+def _resolve_file_refs(args: dict[str, Any], ctx: ToolContext,
+                       tool_name: str = "") -> dict[str, Any]:
+    """把文件类参数里"整值等于步骤 id"的写法换成本步产物路径。
+
+    只碰文件名明显的键，不碰 `source`：数据工具的 source 本来就是步骤 id，
+    换成路径会让 aggregate 读不到 DataFrame。模型写 `file:"s2"` 或
+    `images:["s3","s4"]` 时，这里负责让工具拿到真实路径。
+
+    `format_convert` 是例外：它的 `source` 明确表示源文件路径，允许写 s2。
+    """
+    out = dict(args)
+    keys = set(_FILE_REF_KEYS)
+    if tool_name == "format_convert":
+        keys.add("source")
+    for key, value in list(out.items()):
+        if key not in keys:
+            continue
+        if isinstance(value, str):
+            got = ctx.step_artifact(value)
+            if got:
+                out[key] = got
+        elif isinstance(value, (list, tuple)):
+            out[key] = [ctx.step_artifact(x) or x if isinstance(x, str) else x
+                        for x in value]
+    return out
 
 
 class ToolRegistry:
@@ -384,6 +456,23 @@ class ToolRegistry:
                 error_code="UNKNOWN_TOOL",
                 error=f"没有名为 {name} 的工具。可用工具：{', '.join(self.names())}",
             )
+        # 写权限的最后一道门：不管工具自己有没有检查，远程无租约时统一拒绝。
+        if tool.write:
+            allowed = bool(getattr(ctx, "allow_write", True))
+            if getattr(ctx, "remote", False):
+                try:
+                    from .remote_policy import LEASE
+                    allowed = LEASE.active()
+                    ctx.allow_write = allowed
+                except Exception:  # noqa: BLE001
+                    allowed = False
+            if not allowed:
+                return ToolResult(
+                    ok=False, error_code="REMOTE_WRITE_DENIED",
+                    error=("远程任务没有写入租约，不能生成文件。"
+                           "请到电脑「设置 → 远程」开启 30 分钟临时写入后再试。"),
+                )
+        args = _resolve_file_refs(args, ctx, tool.name)
         try:
             parsed = tool.args_model(**args)
         except ValidationError as e:

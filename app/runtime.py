@@ -45,6 +45,9 @@ class RunSession:
         self.loop = loop
         # 这一轮属于哪段对话。用来做"同一会话不许并发跑两轮"，也让清理时只动自己那份。
         self.conv_id = conv_id
+        # 远程运行且没有写入租约时，工具层的直接落盘会被拒绝。
+        self.remote_write_allowed = True
+        self.remote_run = False
         # 这一轮从会话树的哪个节点出发（由发起请求那侧填）。分支树在跑的时候也能用，
         # 结果要回到这个节点下面，而不是跟着当时的 head 跑。
         self.home_node = ""

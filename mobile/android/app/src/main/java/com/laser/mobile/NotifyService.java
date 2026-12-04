@@ -49,7 +49,9 @@ public class NotifyService extends Service {
 
     private Handler handler;
     private Runnable loop;
-    private String baseUrl = "";
+    private volatile String baseUrl = "";
+    private final java.util.concurrent.atomic.AtomicBoolean polling =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
     private final Set<String> running = new HashSet<>();
     private final Set<String> pending = new HashSet<>();
     private boolean primed = false;
@@ -90,16 +92,23 @@ public class NotifyService extends Service {
     }
 
     private void pollOnce() {
+        if (!polling.compareAndSet(false, true)) return;
         new Thread(() -> {
             try {
                 String cookie = CookieManager.getInstance().getCookie(baseUrl);
                 if (cookie == null || cookie.isEmpty()) return;   // 还没登录，别发请求
                 HttpURLConnection c = (HttpURLConnection)
                         new URL(baseUrl + "/api/conversations?limit=20").openConnection();
+                c.setInstanceFollowRedirects(false);
                 c.setRequestProperty("Cookie", cookie);
                 c.setConnectTimeout(5000);
                 c.setReadTimeout(8000);
                 int code = c.getResponseCode();
+                if (code == 401 || code == 403) {
+                    // 会话失效：继续轮询只会每 30 秒撞一次 401。
+                    stopSelf();
+                    return;
+                }
                 if (code != 200) return;
                 StringBuilder sb = new StringBuilder();
                 try (BufferedReader br = new BufferedReader(
@@ -121,7 +130,7 @@ public class NotifyService extends Service {
                         if (run.optJSONObject("pending") != null) {
                             nowPending.add(id);
                             if (primed && !pending.contains(id)) {
-                                notifyConfirm(it.optString("title", "一段对话"));
+                                notifyConfirm(it.optString("title", "一段对话"), id);
                             }
                         }
                         if (primed && !running.contains(id)) {
@@ -130,7 +139,7 @@ public class NotifyService extends Service {
                     } else if (primed && running.contains(id)) {
                         // 上一轮还在跑，这一轮不在了 → 任务结束
                         String title = it.optString("title", "一段对话");
-                        notifyTaskDone(title);
+                        notifyTaskDone(title, id);
                     }
                 }
                 running.clear();
@@ -140,14 +149,24 @@ public class NotifyService extends Service {
                 primed = true;
             } catch (Exception ignored) {
                 // 电脑关机 / 断网 / 服务重启：静默，下一轮再试
+            } finally {
+                polling.set(false);
             }
         }).start();
     }
 
-    private void notifyTaskDone(String title) {
-        PendingIntent open = PendingIntent.getActivity(
-                this, 0, new Intent(this, MainActivity.class),
-                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+    private PendingIntent openIntent(String convId, int baseId) {
+        Intent i = new Intent(this, MainActivity.class);
+        if (convId != null && !convId.isEmpty()) {
+            i.putExtra(MainActivity.EXTRA_CONVERSATION, convId);
+        }
+        return PendingIntent.getActivity(
+                this, baseId + Math.abs((convId == null ? "" : convId).hashCode() % 1000),
+                i, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+    }
+
+    private void notifyTaskDone(String title, String convId) {
+        PendingIntent open = openIntent(convId, 2000);
         Notification n = new Notification.Builder(this, CH_TASK)
                 .setSmallIcon(android.R.drawable.stat_notify_sync)
                 .setContentTitle("LAser 任务结束")
@@ -156,13 +175,12 @@ public class NotifyService extends Service {
                 .setAutoCancel(true)
                 .build();
         NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-        nm.notify(NOTIFY_TASK, n);
+        nm.notify(NOTIFY_TASK * 10000
+                + Math.abs((convId == null ? "" : convId).hashCode() % 10000), n);
     }
 
-    private void notifyConfirm(String title) {
-        PendingIntent open = PendingIntent.getActivity(
-                this, 0, new Intent(this, MainActivity.class),
-                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+    private void notifyConfirm(String title, String convId) {
+        PendingIntent open = openIntent(convId, 3000);
         Notification n = new Notification.Builder(this, CH_TASK)
                 .setSmallIcon(android.R.drawable.stat_notify_sync)
                 .setContentTitle("LAser 在等你确认")
@@ -171,7 +189,8 @@ public class NotifyService extends Service {
                 .setAutoCancel(true)
                 .build();
         NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-        nm.notify(NOTIFY_CONFIRM, n);
+        nm.notify(NOTIFY_CONFIRM * 10000
+                + Math.abs((convId == null ? "" : convId).hashCode() % 10000), n);
     }
 
     private Notification buildPersistent() {

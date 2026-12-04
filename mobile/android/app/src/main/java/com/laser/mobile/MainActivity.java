@@ -12,6 +12,8 @@ import android.content.res.Configuration;
 import android.graphics.Insets;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.net.ConnectivityManager;
+import android.net.Network;
 import android.net.Uri;
 import android.net.http.SslError;
 import android.os.Build;
@@ -45,6 +47,14 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.net.HttpURLConnection;
+import java.net.URL;
+
+import javax.net.ssl.HttpsURLConnection;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.UUID;
+
 import com.google.zxing.integration.android.IntentIntegrator;
 import com.google.zxing.integration.android.IntentResult;
 
@@ -70,8 +80,14 @@ public class MainActivity extends Activity {
     private static final int REQ_MIC = 1003;
     private static final String PREFS = "laser";
     private static final String K_SERVER = "server";
-    private static final String K_TOKEN = "token";
+    private static final String K_LAN = "lan_url";
+    private static final String K_TS = "ts_url";
+    private static final String K_MODE = "remote_mode";
+    private static final String K_CA = "lan_ca_fingerprint";
+    private static final String K_LEAF = "lan_leaf_fingerprint";
     private static final long REMOTE_TIMEOUT_MS = 12_000;
+    private static final long SWITCH_COOLDOWN_MS = 15_000;
+    static final String EXTRA_CONVERSATION = "laser_conv";
 
     // 模型同步：电脑页面加载完后拉一次 /api/mobile/api，交给 LaserLocalSave 桥。
     // 本机改过模型（dirty）时把本机的推回电脑，否则采用电脑的。
@@ -81,6 +97,24 @@ public class MainActivity extends Activity {
             + ".then(function(d){if(d&&window.LaserLocalSave){"
             + "if(d.model&&LaserLocalSave.syncModel)LaserLocalSave.syncModel(d.model);"
             + "if(d.base_url&&LaserLocalSave.syncBase)LaserLocalSave.syncBase(d.base_url);"
+            + "}}).catch(function(){});}catch(e){}})();";
+
+    // 个性化提示词同步：电脑端开关开着才采用；手机关掉同步时 syncPrompt 会自己忽略。
+    // 单独一个请求，避免把 /api/mobile/api 的职责（模型/网关/Key）搅在一起。
+    private static final String SYNC_PROMPT_JS =
+            "(function(){try{fetch('/api/mobile/prompt',{credentials:'same-origin'})"
+            + ".then(function(r){return r.json();})"
+            + ".then(function(d){if(d&&window.LaserLocalSave&&LaserLocalSave.syncPrompt){"
+            + "LaserLocalSave.syncPrompt(d.prompt||'', d.sync!==false);"
+            + "}}).catch(function(){});}catch(e){}})();";
+
+    // 页面每次加载完把双地址同步给 Java：LAN/Tailscale 都可能被电脑端
+    // 重新生成（端口/IP/机器名变化），手机不能一直用旧地址。
+    private static final String SYNC_ENDPOINTS_JS =
+            "(function(){try{fetch('/api/remote/status',{credentials:'same-origin'})"
+            + ".then(function(r){return r.json();})"
+            + ".then(function(d){if(d&&window.LaserEndpoints&&LaserEndpoints.save){"
+            + "LaserEndpoints.save(d.lan_url||'', d.tailscale_url||'', d.mode||'auto');"
             + "}}).catch(function(){});}catch(e){}})();";
 
     private FrameLayout root;
@@ -93,6 +127,7 @@ public class MainActivity extends Activity {
 
     private WebView remoteWeb;
     private WebView localWeb;
+    private LocalChatBridge localChatBridge;
     private RemoteVoice remoteVoice;
 
     private FrameLayout connectOverlay;
@@ -101,10 +136,24 @@ public class MainActivity extends Activity {
     private Button connGo, connScan, connCancel;
 
     private ValueCallback<Uri[]> fileCallback;
-    private String baseUrl = "";
+    private volatile String baseUrl = "";
     private String pairToken = "";
+    private volatile String pairCaFp = "";
+    private volatile String pairLeafFp = "";
+    private volatile String lanUrl = "";
+    private volatile String tsUrl = "";
+    private volatile String remoteMode = "auto";
+    private boolean switching = false;
+    private volatile boolean probeScheduled = false;
+    private volatile boolean destroyed = false;
+    private volatile boolean probePinMismatch = false;
+    private String pendingConvId = "";
+    private long lastSwitchAt = 0L;
+    private ConnectivityManager.NetworkCallback networkCallback;
     private String lastRemoteError = "";
     private volatile String remotePageUrl = "";
+    /** 只注入主框架的桥 token；预览 iframe 拿不到，也就无法调用敏感 Java 桥。 */
+    private String bridgeToken = "";
 
     private boolean pcTab = false;
     private boolean remoteReady = false;
@@ -127,14 +176,60 @@ public class MainActivity extends Activity {
         initPalette();
 
         SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
-        baseUrl = sp.getString(K_SERVER, "");
-        pairToken = sp.getString(K_TOKEN, "");
+        lanUrl = sp.getString(K_LAN, "");
+        tsUrl = sp.getString(K_TS, "");
+        if (!lanUrl.startsWith("https://")) lanUrl = "";
+        if (!tsUrl.startsWith("https://")) tsUrl = "";
+        remoteMode = sp.getString(K_MODE, "auto");
+        pairCaFp = sp.getString(K_CA, "");
+        pairLeafFp = sp.getString(K_LEAF, "");
+        String saved = sp.getString(K_SERVER, "");
+        if (!saved.startsWith("https://")) saved = "";   // 旧 http 链接不再使用
+        if ("lan".equals(remoteMode) && !lanUrl.isEmpty()) {
+            baseUrl = lanUrl;
+        } else if ("tailscale".equals(remoteMode) && !tsUrl.isEmpty()) {
+            baseUrl = tsUrl;
+        } else {
+            baseUrl = !saved.isEmpty() ? saved : (!lanUrl.isEmpty() ? lanUrl : tsUrl);
+        }
+        pairToken = TokenStore.load(this);
+        registerNetworkCallback();
 
         root = new FrameLayout(this);
         setContentView(root);
         applyInsets();
         buildShell();
         showLocalTab();
+        handleIntent(getIntent());
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleIntent(intent);
+    }
+
+    /** 点“任务结束/待确认”通知时带着会话编号进来，连上电脑后直接打开那条。 */
+    private void handleIntent(Intent intent) {
+        if (intent == null) return;
+        String cid = intent.getStringExtra(EXTRA_CONVERSATION);
+        if (cid == null || cid.isEmpty()) return;
+        pendingConvId = cid;
+        if (baseUrl.isEmpty() || connecting) return;
+        if (baseUrl.equals(lanUrl) && !pairCaFp.isEmpty()) {
+            httpsReachable(baseUrl, 2500);
+            if (probePinMismatch) {
+                remoteFailed("LAN 证书指纹与配对链接不一致，请重新配对");
+                return;
+            }
+        }
+        String next = "/?c=" + Uri.encode(cid);
+        if (remoteReady) {
+            beginConnectTo(baseUrl, next);
+        } else if (!switching) {
+            beginConnectTo(baseUrl, next);
+        }
     }
 
     // ── 顶部：两个胶囊 ─────────────────────────────────────────
@@ -284,7 +379,8 @@ public class MainActivity extends Activity {
         });
 
         localWeb = w;
-        w.addJavascriptInterface(new LocalChatBridge(this, w), "LaserLocal");
+        localChatBridge = new LocalChatBridge(this, w);
+        w.addJavascriptInterface(localChatBridge, "LaserLocal");
         content.addView(w, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         w.loadUrl("file:///android_asset/local_chat.html");
@@ -293,7 +389,7 @@ public class MainActivity extends Activity {
     private void showLocalTab() {
         pcTab = false;
         hideConnectOverlay();
-        if (remoteVoice != null) remoteVoice.cancel();
+        if (remoteVoice != null) remoteVoice.cancelNow();
         if (remoteWeb != null) {
             remoteWeb.evaluateJavascript(
                     "if(window._laserVoiceReset){window._laserVoiceReset();}", null);
@@ -324,6 +420,9 @@ public class MainActivity extends Activity {
         runOnUiThread(() -> {
             if (remoteReady && remoteWeb != null && LocalApi.isModelDirty(this)) {
                 pushModelToPc(LocalApi.model(this));
+            }
+            if (remoteReady && remoteWeb != null && LocalApi.isPromptDirty(this)) {
+                pushPromptToPc(LocalApi.customPrompt(this));
             }
         });
     }
@@ -362,6 +461,7 @@ public class MainActivity extends Activity {
     private void ensureRemoteWeb() {
         if (remoteWeb != null) return;
         WebView w = new WebView(this);
+        bridgeToken = newBridgeToken();
         WebSettings s = w.getSettings();
         s.setJavaScriptEnabled(true);
         s.setDomStorageEnabled(true);
@@ -396,10 +496,33 @@ public class MainActivity extends Activity {
                 if (view != remoteWeb) return;
                 remotePageUrl = url == null ? "" : url;
                 cancelRemoteTimeout();
+                boolean trusted = sameOrigin(remotePageUrl, baseUrl);
+                if (trusted) injectBridgeWrappers(view);
                 view.evaluateJavascript(
                         "(function(){try{document.body.style.paddingTop='0px';}catch(e){}})();",
                         null);
+                if (!trusted) {
+                    // 非同源页面不注入桥、不标记“已连接”；否则 token wrapper
+                    // 会被装到外部页面上，等于把桥交出去。
+                    remoteReady = false;
+                    stopNotifyService();
+                    if (connecting) remoteFailed("电脑页面跳到了非同源地址");
+                    return;
+                }
+                String pagePath = Uri.parse(url == null ? "" : url).getPath();
+                if ("/login".equals(pagePath)) {
+                    // 登录页只是过程页，不能当成“已连接”；也不能让连接遮罩
+                    // 永远挡住用户输入配对码。
+                    switching = false;
+                    connecting = false;
+                    remoteReady = false;
+                    setConnBusy(false);
+                    hideConnectOverlay();
+                    stopNotifyService();
+                    return;
+                }
 
+                switching = false;
                 if (connecting) {
                     connecting = false;
                     remoteReady = true;
@@ -411,7 +534,12 @@ public class MainActivity extends Activity {
                     startNotifyServiceOnce();
                 }
                 // 页面加载完就同步模型；登录页会失败，登录后再来一次。
-                view.evaluateJavascript(SYNC_MODEL_JS, null);
+                // 非本机页面不注入：否则 token wrapper 会被装到外部页面上。
+                if (trusted) {
+                    view.evaluateJavascript(SYNC_MODEL_JS, null);
+                    view.evaluateJavascript(SYNC_PROMPT_JS, null);
+                    view.evaluateJavascript(SYNC_ENDPOINTS_JS, null);
+                }
             }
 
             @Override
@@ -434,10 +562,47 @@ public class MainActivity extends Activity {
 
             @Override
             public void onReceivedSslError(WebView view, SslErrorHandler handler, SslError error) {
-                if (handler != null) handler.cancel();
-                if (view == remoteWeb) {
-                    remoteFailed("HTTPS 证书校验失败，不能安全连接这台电脑");
+                if (view != remoteWeb) {
+                    if (handler != null) handler.cancel();
+                    return;
                 }
+                // 只处理主框架（/ 或 /login）的证书错误；图片等子资源证书错误
+                // 不能把整页切走。
+                String eu = error == null ? "" : String.valueOf(error.getUrl());
+                if (!eu.isEmpty()) {
+                    String ep = Uri.parse(eu).getPath();
+                    if (!"/".equals(ep) && !"/login".equals(ep)) {
+                        if (handler != null) handler.cancel();
+                        return;
+                    }
+                    if (!sameOrigin(eu, baseUrl)) {
+                        if (handler != null) handler.cancel();
+                        return;
+                    }
+                }
+                if (!sameOrigin(remotePageUrl, baseUrl)) {
+                    if (handler != null) handler.cancel();
+                    return;
+                }
+                // CA 没装进系统时，只对“不受信任”错误放行配对时 pin 的 leaf；
+                // 域名不符/过期/其它错误仍然拒绝。
+                if (handler != null && error != null
+                        && error.getPrimaryError() == SslError.SSL_UNTRUSTED
+                        && leafMatchesPin(error, pairLeafFp)) {
+                    handler.proceed();
+                    return;
+                }
+                if (handler != null) handler.cancel();
+                // LAN 证书还没安装时，如果已经保存了 Tailscale 地址且没有
+                // 固定在 LAN，直接切过去；不要因为 TCP 还通就卡在证书错误页。
+                if (baseUrl.equals(lanUrl) && !tsUrl.isEmpty()
+                        && !"lan".equals(remoteMode) && !switching) {
+                    switching = true;
+                    lastSwitchAt = System.currentTimeMillis();
+                    beginConnectTo(tsUrl, "/");
+                    return;
+                }
+                remoteFailed("HTTPS 证书校验失败，不能安全连接这台电脑");
             }
         });
 
@@ -491,6 +656,12 @@ public class MainActivity extends Activity {
         w.addJavascriptInterface(new Object() {
             @JavascriptInterface
             public void scan() {
+                // 只用于页面加载时的能力探测；真正调用必须走带 token 的包装。
+            }
+
+            @JavascriptInterface
+            public void scanWithToken(String token) {
+                if (!bridgeTokenOk(token)) return;
                 runOnUiThread(() -> startScan(false));
             }
         }, "LaserScan");
@@ -499,8 +670,8 @@ public class MainActivity extends Activity {
         // 这个桥**只写不读**，且只接受同源页面，完整 Key 不会从手机回传网页。
         w.addJavascriptInterface(new Object() {
             @JavascriptInterface
-            public void saveApi(String base, String model, String key) {
-                if (!remoteSameOrigin()) return;
+            public void saveApiWithToken(String base, String model, String key, String token) {
+                if (!bridgeTokenOk(token) || !remoteSameOrigin()) return;
                 if (base == null || base.trim().isEmpty()
                         || model == null || model.trim().isEmpty()) return;
                 String err = LocalApi.saveFromPc(MainActivity.this, base, model,
@@ -509,8 +680,8 @@ public class MainActivity extends Activity {
             }
 
             @JavascriptInterface
-            public void syncModel(String model) {
-                if (!remoteSameOrigin()) return;
+            public void syncModelWithToken(String model, String token) {
+                if (!bridgeTokenOk(token) || !remoteSameOrigin()) return;
                 if (model == null || model.trim().isEmpty()) return;
                 if (LocalApi.isModelDirty(MainActivity.this)) {
                     pushModelToPc(LocalApi.model(MainActivity.this));
@@ -521,22 +692,113 @@ public class MainActivity extends Activity {
             }
 
             @JavascriptInterface
-            public void syncBase(String base) {
-                if (!remoteSameOrigin()) return;
+            public void syncBaseWithToken(String base, String token) {
+                if (!bridgeTokenOk(token) || !remoteSameOrigin()) return;
                 LocalApi.setBaseIfEmpty(MainActivity.this, base);
                 refreshLocalConfigUi();
             }
 
             @JavascriptInterface
-            public void modelPushed(String model) {
+            public void syncPromptWithToken(String prompt, boolean sync, String token) {
+                if (!bridgeTokenOk(token) || !remoteSameOrigin()) return;
+                // 电脑端关同步：手机保留自己的提示词，不覆盖。
+                if (!sync) return;
+                // 手机端自己关同步：尊重本机选择。
+                if (!LocalApi.promptSync(MainActivity.this)) return;
+                if (LocalApi.isPromptDirty(MainActivity.this)) {
+                    pushPromptToPc(LocalApi.customPrompt(MainActivity.this));
+                } else {
+                    LocalApi.setPromptFromPc(MainActivity.this, prompt, true);
+                    refreshLocalConfigUi();
+                }
+            }
+
+            @JavascriptInterface
+            public void savePromptFromPcWithToken(String prompt, String token) {
+                if (!bridgeTokenOk(token) || !remoteSameOrigin()) return;
+                // 电脑端明确保存且同步开关是开的：以电脑这份为准（包括把手机端
+                // 之前因电脑关同步而落下的 prompt_sync=false 重新打开）。
+                LocalApi.setPromptFromPc(MainActivity.this, prompt, true);
+                refreshLocalConfigUi();
+            }
+
+            @JavascriptInterface
+            public void setPromptSyncWithToken(boolean sync, String token) {
+                if (!bridgeTokenOk(token) || !remoteSameOrigin()) return;
+                LocalApi.setPromptSyncFromPc(MainActivity.this, sync);
+                refreshLocalConfigUi();
+            }
+
+            @JavascriptInterface
+            public void promptPushedWithToken(String prompt, String token) {
+                if (!bridgeTokenOk(token) || !remoteSameOrigin()) return;
+                if (prompt != null && prompt.trim().equals(LocalApi.customPrompt(MainActivity.this))) {
+                    LocalApi.clearPromptDirty(MainActivity.this);
+                }
+            }
+
+            @JavascriptInterface
+            public void modelPushedWithToken(String model, String token) {
+                if (!bridgeTokenOk(token) || !remoteSameOrigin()) return;
                 if (model != null && model.equals(LocalApi.model(MainActivity.this))) {
                     LocalApi.clearModelDirty(MainActivity.this);
                 }
             }
+
+            @JavascriptInterface
+            public void clearPairingWithToken(String token) {
+                if (!bridgeTokenOk(token) || !remoteSameOrigin()) return;
+                runOnUiThread(() -> {
+                    stopNotifyService();
+                    cancelRemoteTimeout();
+                    TokenStore.clear(MainActivity.this);
+                    pairToken = "";
+                    pairCaFp = "";
+                    pairLeafFp = "";
+                    baseUrl = "";
+                    lanUrl = "";
+                    tsUrl = "";
+                    remoteMode = "auto";
+                    remotePageUrl = "";
+                    pendingConvId = "";
+                    connecting = false;
+                    switching = false;
+                    remoteReady = false;
+                    pcTab = false;
+                    loadedOnce = false;
+                    if (connUrl != null) connUrl.setText("");
+                    if (connPaste != null) connPaste.setText("");
+                    if (connToken != null) connToken.setText("");
+                    getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                            .remove(K_SERVER)
+                            .remove(K_LAN)
+                            .remove(K_TS)
+                            .remove(K_CA)
+                            .remove(K_LEAF)
+                            .commit();
+                    if (remoteWeb != null) {
+                        try {
+                            remoteWeb.clearHistory();
+                            remoteWeb.loadUrl("about:blank");
+                        } catch (Exception ignored) { }
+                    }
+                    showLocalTab();
+                });
+            }
         }, "LaserLocalSave");
+
+        // 电脑页面把当前 LAN/Tailscale 地址同步给壳；只接受主框架 token。
+        w.addJavascriptInterface(new Object() {
+            @JavascriptInterface
+            public void saveWithToken(String lan, String tailscale, String mode, String token) {
+                if (!bridgeTokenOk(token) || !remoteSameOrigin()) return;
+                runOnUiThread(() -> saveEndpoints(lan, tailscale, mode));
+            }
+        }, "LaserEndpoints");
 
         remoteWeb = w;
         remoteVoice = new RemoteVoice(this, w);
+        remoteVoice.setBridgeToken(bridgeToken);
         w.addJavascriptInterface(remoteVoice, "LaserVoice");
         content.addView(w, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -546,6 +808,279 @@ public class MainActivity extends Activity {
 
     private boolean remoteSameOrigin() {
         return !baseUrl.isEmpty() && sameOrigin(remotePageUrl, baseUrl);
+    }
+
+    private void saveEndpoints(String lan, String tailscale, String mode) {
+        String l = normalizeUrl(lan);
+        String t = normalizeUrl(tailscale);
+        // 状态接口成功返回时，空值代表服务端明确没有启用该路径；
+        // 清掉旧地址，避免自动切换继续尝试已关闭的 Tailscale/LAN。
+        lanUrl = l;
+        tsUrl = t;
+        if (mode != null && (mode.equals("auto") || mode.equals("lan")
+                || mode.equals("tailscale"))) {
+            remoteMode = mode;
+        }
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                .putString(K_LAN, lanUrl)
+                .putString(K_TS, tsUrl)
+                .putString(K_MODE, remoteMode)
+                .apply();
+        // 电脑端刚改了模式/地址：立即受控探测一次，不要等下一次网络事件。
+        if (!baseUrl.isEmpty()) scheduleProbe(600);
+    }
+
+    private static String normalizeUrl(String raw) {
+        String u = raw == null ? "" : raw.trim();
+        while (u.endsWith("/")) u = u.substring(0, u.length() - 1);
+        if (u.isEmpty()) return "";
+        if (!u.startsWith("https://")) return "";
+        return u;
+    }
+
+    private void registerNetworkCallback() {
+        try {
+            ConnectivityManager cm = (ConnectivityManager)
+                    getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return;
+            networkCallback = new ConnectivityManager.NetworkCallback() {
+                @Override public void onAvailable(Network network) {
+                    scheduleProbe(900);
+                }
+                @Override public void onLost(Network network) {
+                    scheduleProbe(900);
+                }
+            };
+            cm.registerDefaultNetworkCallback(networkCallback);
+        } catch (Exception ignored) { }
+    }
+
+    private void unregisterNetworkCallback() {
+        if (networkCallback == null) return;
+        try {
+            ConnectivityManager cm = (ConnectivityManager)
+                    getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm != null) cm.unregisterNetworkCallback(networkCallback);
+        } catch (Exception ignored) { }
+        networkCallback = null;
+    }
+
+    private void scheduleProbe(long delayMs) {
+        if (destroyed || uiHandler == null || probeScheduled) return;
+        probeScheduled = true;
+        uiHandler.postDelayed(() -> {
+            probeScheduled = false;
+            if (!destroyed) probeAndSwitch(false);
+        }, Math.max(100, delayMs));
+    }
+
+    /** 当前地址不通就试另一条；网络变化/页面报错都会调用。 */
+    private void probeAndSwitch(boolean force) {
+        final String current = baseUrl;
+        if (destroyed || current.isEmpty() || connecting || switching) return;
+        if (!force && System.currentTimeMillis() - lastSwitchAt < SWITCH_COOLDOWN_MS) return;
+        new Thread(() -> {
+            if (destroyed) return;
+            boolean currentOk = httpsReachable(current, 1500);
+            if (currentOk) {
+                // auto：当前走 Tailscale、回到家里 Wi-Fi 时优先切回 LAN。
+                // lan/tailscale：按用户固定偏好，当前不是偏好地址就切回去。
+                String preferred = "";
+                if ("auto".equals(remoteMode)) {
+                    if (current.equals(tsUrl)) preferred = lanUrl;
+                } else if ("lan".equals(remoteMode)) {
+                    preferred = current.equals(lanUrl) ? "" : lanUrl;
+                } else if ("tailscale".equals(remoteMode)) {
+                    preferred = current.equals(tsUrl) ? "" : tsUrl;
+                }
+                if (!preferred.isEmpty() && !preferred.equals(current)
+                        && httpsReachable(preferred, 1500)) {
+                    final String target = preferred;
+                    runOnUiThread(() -> { if (!destroyed) switchTo(target); });
+                }
+                return;
+            }
+            String other;
+            if ("lan".equals(remoteMode)) {
+                other = current.equals(lanUrl) ? "" : lanUrl;
+            } else if ("tailscale".equals(remoteMode)) {
+                other = current.equals(tsUrl) ? "" : tsUrl;
+            } else if (current.equals(lanUrl)) {
+                other = tsUrl;
+            } else if (current.equals(tsUrl)) {
+                other = lanUrl;
+            } else {
+                other = !lanUrl.isEmpty() ? lanUrl : tsUrl;
+            }
+            if (other.isEmpty() || other.equals(current)) return;
+            if (!httpsReachable(other, 2000)) return;
+            final String target = other;
+            runOnUiThread(() -> { if (!destroyed) switchTo(target); });
+        }, "laser-endpoint-probe").start();
+    }
+
+    private boolean httpsReachable(String url, int timeoutMs) {
+        String want = "";
+        if (!pairCaFp.isEmpty() && url.equals(lanUrl)) want = pairCaFp;
+        return httpsReachable(url, timeoutMs, want);
+    }
+
+    private boolean httpsReachable(String url, int timeoutMs, String wantPin) {
+        probePinMismatch = false;
+        // 不只判断端口开着：必须完成 TLS 握手、证书链匹配（LAN 有 CA 指纹时）
+        // 并拿到 /api/ping.gif 200。这样证书未安装、被错误设备占用、或只是
+        // 别的服务监听时都不会切过去，也不会把长期配对码带过去。
+        HttpURLConnection c = null;
+        try {
+            c = (HttpURLConnection) new URL(url + "/api/ping.gif").openConnection();
+            c.setConnectTimeout(timeoutMs);
+            c.setReadTimeout(timeoutMs);
+            c.setInstanceFollowRedirects(false);
+            c.setRequestMethod("GET");
+            int code = c.getResponseCode();
+            if (code != 200) {
+                android.util.Log.w("LAserCA", "ping " + url + " -> HTTP " + code);
+                return false;
+            }
+            if (!wantPin.isEmpty() && !chainEndsWithCa(c, wantPin)) return false;
+            return true;
+        } catch (Exception e) {
+            android.util.Log.e("LAserCA", "probe " + url + " failed: "
+                    + e.getClass().getSimpleName() + ": " + e.getMessage());
+            return false;
+        } finally {
+            if (c != null) c.disconnect();
+        }
+    }
+
+    /** 服务端证书链最后一张应是配对时固定的本机 CA。 */
+    private boolean leafMatchesPin(SslError error, String wantHex) {
+        if (wantHex == null || wantHex.isEmpty() || error == null) return false;
+        try {
+            android.net.http.SslCertificate ssl = error.getCertificate();
+            if (ssl == null) return false;
+            java.security.cert.X509Certificate cert = ssl.getX509Certificate();
+            if (cert == null) return false;
+            byte[] digest = MessageDigest.getInstance("SHA-256")
+                    .digest(cert.getEncoded());
+            StringBuilder sb = new StringBuilder(digest.length * 2);
+            for (byte b : digest) sb.append(String.format("%02x", b & 0xff));
+            return MessageDigest.isEqual(
+                    sb.toString().getBytes(StandardCharsets.UTF_8),
+                    wantHex.getBytes(StandardCharsets.UTF_8));
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private boolean chainEndsWithCa(HttpURLConnection c, String wantHex) {
+        try {
+            java.security.cert.Certificate[] chain =
+                    ((HttpsURLConnection) c).getServerCertificates();
+            if (chain == null || chain.length == 0) return false;
+            for (java.security.cert.Certificate cert : chain) {
+                byte[] digest = MessageDigest.getInstance("SHA-256")
+                        .digest(cert.getEncoded());
+                StringBuilder sb = new StringBuilder(digest.length * 2);
+                for (byte b : digest) sb.append(String.format("%02x", b & 0xff));
+                if (MessageDigest.isEqual(
+                        sb.toString().getBytes(StandardCharsets.UTF_8),
+                        wantHex.getBytes(StandardCharsets.UTF_8))) {
+                    return true;
+                }
+            }
+            // 部分 Android/代理只回 leaf，不回自签根 CA；此时无法用 CA 指纹判断。
+            // TLS 本身已经由系统/用户 CA 校验过，允许连接但留日志便于排查。
+            StringBuilder got = new StringBuilder();
+            for (java.security.cert.Certificate cert : chain) {
+                byte[] d = MessageDigest.getInstance("SHA-256")
+                        .digest(cert.getEncoded());
+                for (byte b : d) got.append(String.format("%02x", b & 0xff));
+                got.append(",");
+            }
+            android.util.Log.w("LAserCA", "证书链未包含配对 CA，want=" + wantHex
+                    + " got=" + got + " length=" + chain.length);
+            if (chain.length > 1) probePinMismatch = true;
+            return chain.length <= 1;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private void switchTo(String url) {
+        if (url == null || url.isEmpty() || url.equals(baseUrl) || switching) return;
+        switching = true;
+        lastSwitchAt = System.currentTimeMillis();
+        setConnMsg("当前网络不可达，正在切换…", false);
+        String js = "(window.LaserGetConversationId?LaserGetConversationId():'')";
+        if (remoteWeb == null) {
+            beginConnectTo(url, "/");
+            return;
+        }
+        remoteWeb.evaluateJavascript(js, value -> {
+            if (destroyed) return;
+            String cid = value == null ? "" : value.replace("\"", "").trim();
+            String next = cid.isEmpty() ? "/" : "/?c=" + Uri.encode(cid);
+            beginConnectTo(url, next);
+        });
+    }
+
+    private void beginConnectTo(String url, String nextPath) {
+        String nextUrl = normalizeUrl(url);
+        if (nextUrl.isEmpty()) {
+            switching = false;
+            setConnMsg("地址不是有效的 HTTPS 地址，请重新配对。", true);
+            return;
+        }
+        baseUrl = nextUrl;
+        // 切 origin/重新加载时换桥 token：旧页面（含 bfcache）持有的包装立即失效。
+        bridgeToken = newBridgeToken();
+        if (remoteVoice != null) remoteVoice.setBridgeToken(bridgeToken);
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                .putString(K_SERVER, baseUrl)
+                .apply();
+        beginConnect(nextPath);
+    }
+
+    private static String newBridgeToken() {
+        return UUID.randomUUID().toString().replace("-", "");
+    }
+
+    private boolean bridgeTokenOk(String token) {
+        if (token == null || bridgeToken.isEmpty()) return false;
+        return MessageDigest.isEqual(
+                token.getBytes(StandardCharsets.UTF_8),
+                bridgeToken.getBytes(StandardCharsets.UTF_8));
+    }
+
+    /** 只在主框架安装“公开名 -> 带 token 的私有方法”包装；iframe 拿不到 token。 */
+    private void injectBridgeWrappers(WebView view) {
+        if (bridgeToken.isEmpty()) return;
+        String js = "(function(){var t=" + JSONObject.quote(bridgeToken) + ";"
+                + "function wrap(o,p,k){try{if(!o||typeof o[k]!=='function')return;"
+                + "if(o[p]&&o[p].__laserWrapped)return;var f=o[k];"
+                + "var w=function(){var a=Array.prototype.slice.call(arguments);"
+                + "a.push(t);return f.apply(o,a);};w.__laserWrapped=true;o[p]=w;}"
+                + "catch(e){}}"
+                + "var s=window.LaserLocalSave;if(s){"
+                + "wrap(s,'saveApi','saveApiWithToken');"
+                + "wrap(s,'syncModel','syncModelWithToken');"
+                + "wrap(s,'syncBase','syncBaseWithToken');"
+                + "wrap(s,'syncPrompt','syncPromptWithToken');"
+                + "wrap(s,'savePromptFromPc','savePromptFromPcWithToken');"
+                + "wrap(s,'setPromptSync','setPromptSyncWithToken');"
+                + "wrap(s,'promptPushed','promptPushedWithToken');"
+                + "wrap(s,'modelPushed','modelPushedWithToken');"
+                + "wrap(s,'clearPairing','clearPairingWithToken');}"
+                + "var ep=window.LaserEndpoints;if(ep){"
+                + "wrap(ep,'save','saveWithToken');}"
+                + "var sc=window.LaserScan;if(sc)wrap(sc,'scan','scanWithToken');"
+                + "var v=window.LaserVoice;if(v){"
+                + "wrap(v,'start','startWithToken');"
+                + "wrap(v,'stop','stopWithToken');"
+                + "wrap(v,'cancel','cancelWithToken');}"
+                + "})();";
+        view.evaluateJavascript(js, null);
     }
 
     /** 本机模型改过（dirty）时，把它推回电脑；电脑页面必须已登录且同源。 */
@@ -562,7 +1097,30 @@ public class MainActivity extends Activity {
         });
     }
 
+    /** 本机提示词改过（dirty）时推回电脑；电脑端关了同步就不落盘，并回退本机开关。 */
+    void pushPromptToPc(final String prompt) {
+        runOnUiThread(() -> {
+            if (!remoteReady || remoteWeb == null || prompt == null) return;
+            String js = "(function(){try{fetch('/api/mobile/prompt',{method:'POST',"
+                    + "headers:{'Content-Type':'application/json'},credentials:'same-origin',"
+                    + "body:JSON.stringify({prompt:" + JSONObject.quote(prompt) + "})})"
+                    + ".then(function(r){return r.json();})"
+                    + ".then(function(d){if(window.LaserLocalSave){"
+                    + "if(d&&d.ok&&LaserLocalSave.promptPushed){LaserLocalSave.promptPushed("
+                    + JSONObject.quote(prompt) + ");}"
+                    + "else if(d&&d.sync===false&&LaserLocalSave.setPromptSync){"
+                    + "LaserLocalSave.setPromptSync(false);}}})"
+                    + ".catch(function(){});}catch(e){}})();";
+            remoteWeb.evaluateJavascript(js, null);
+        });
+    }
+
     private void beginConnect() {
+        beginConnect("/");
+    }
+
+    private void beginConnect(String nextPath) {
+        if (destroyed) return;
         if (baseUrl.isEmpty()) {
             setConnMsg("先填电脑地址。", true);
             setConnBusy(false);
@@ -582,12 +1140,17 @@ public class MainActivity extends Activity {
         if (connectOverlay != null) connectOverlay.bringToFront();
         updatePills();
 
-        String start = baseUrl + "/";
+        String next = (nextPath == null || nextPath.isEmpty()) ? "/" : nextPath;
+        if (!pendingConvId.isEmpty()
+                && ("/".equals(next) || next.isEmpty())) {
+            next = "/?c=" + Uri.encode(pendingConvId);
+        }
+        if (!pendingConvId.isEmpty()) pendingConvId = "";
+        String start = baseUrl + next;
         if (!pairToken.isEmpty()) {
-            start = baseUrl + "/login?pair=1#t=" + Uri.encode(pairToken);
-            getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-                    .putString(K_TOKEN, "").apply();
-            pairToken = "";
+            // 保留配对码：切到另一个 origin 时要重新登录；TokenStore 加密存储。
+            start = baseUrl + "/login?pair=1&next=" + Uri.encode(next)
+                    + "#t=" + Uri.encode(pairToken);
         }
         remoteWeb.loadUrl(start);
         armRemoteTimeout();
@@ -596,6 +1159,8 @@ public class MainActivity extends Activity {
     private void remoteFailed(String reason) {
         cancelRemoteTimeout();
         boolean wasReady = remoteReady;
+        boolean wasSwitching = switching;
+        switching = false;
         connecting = false;
         remoteReady = false;
         loadedOnce = false;
@@ -603,6 +1168,9 @@ public class MainActivity extends Activity {
         stopNotifyService();
         setConnBusy(false);
         updatePills();
+        // 当前地址断了：先让另一条路径试一下；如果它能连上，beginConnect
+        // 会把界面接回去，不会真的把用户留在本机页。
+        if (!wasSwitching) probeAndSwitch(true);
         if (overlayShown) {
             setConnMsg(lastRemoteError, true);
         } else if (pcTab) {
@@ -674,8 +1242,16 @@ public class MainActivity extends Activity {
         hint.setPadding(0, dp(7), 0, dp(12));
         card.addView(hint);
 
+        Button ca = smallButton("安装 LAN 证书（首次用 LAN 时）", true);
+        LinearLayout.LayoutParams caLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(40));
+        caLp.topMargin = dp(0);
+        caLp.bottomMargin = dp(4);
+        card.addView(ca, caLp);
+        ca.setOnClickListener(v -> openCaInstall());
+
         card.addView(label("电脑地址"));
-        connUrl = input("http://192.168.1.10:8000 或 https://pc.tailxxxx.ts.net",
+        connUrl = input("https://192.168.1.10:8443 或 https://pc.tailxxxx.ts.net",
                 InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         card.addView(connUrl);
 
@@ -792,6 +1368,26 @@ public class MainActivity extends Activity {
         updatePills();
     }
 
+    private void openCaInstall() {
+        String u = baseUrl;
+        if ((u == null || u.isEmpty()) && connUrl != null) {
+            u = normalizeUrl(connUrl.getText().toString().trim());
+        }
+        if (u == null || u.isEmpty()) {
+            setConnMsg("先填电脑地址，或先扫码/粘贴配对链接。", true);
+            return;
+        }
+        try {
+            Toast.makeText(this,
+                    "下载后到系统设置 → 安全 → 加密与凭据 → 安装 CA 证书",
+                    Toast.LENGTH_LONG).show();
+            startActivity(new Intent(Intent.ACTION_VIEW,
+                    Uri.parse(u + "/api/remote/ca.crt")));
+        } catch (Exception e) {
+            setConnMsg("打不开证书下载：" + e.getMessage(), true);
+        }
+    }
+
     private void connectFromOverlay() {
         if (connPaste == null || connUrl == null || connToken == null) return;
         fillFromPairLink(connPaste.getText().toString().trim());
@@ -804,20 +1400,53 @@ public class MainActivity extends Activity {
         Uri parsed = Uri.parse(u);
         String host = parsed.getHost();
         if (host == null || host.isEmpty()) {
-            setConnMsg("地址里没有主机名，例如 http://192.168.1.10:8000", true);
+            setConnMsg("地址里没有主机名，例如 https://192.168.1.10:8443", true);
             return;
         }
-        baseUrl = u;
+        if (!"https".equalsIgnoreCase(parsed.getScheme())) {
+            setConnMsg("请用 https 链接；旧 http 链接请到电脑重新生成。", true);
+            return;
+        }
+        // 只保留 origin：用户粘贴 /login 或 /api/... 时不能把路径拼进 base。
+        String origin = "https://" + host
+                + (parsed.getPort() > 0 ? ":" + parsed.getPort() : "");
+        String typedToken = connToken.getText().toString().trim();
+        if (!typedToken.isEmpty() && typedToken.equals(pairToken)
+                && !origin.equals(baseUrl) && !origin.equals(lanUrl)
+                && !origin.equals(tsUrl)) {
+            // 地址换成另一台电脑/未知 origin 时，不能把旧配对码自动送过去。
+            setConnMsg("地址已经变了，请重新粘贴这台电脑的配对链接/配对码。", true);
+            return;
+        }
+        boolean lanTarget = host.matches("\\d+\\.\\d+\\.\\d+\\.\\d+")
+                || host.endsWith(".local");
+        // 只有“证书链明确不匹配”才阻断；网络抖动/证书尚未装好交给
+        // WebView 的 SSL 错误处理，不要在这里误判成指纹不匹配。
+        if (lanTarget && !pairCaFp.isEmpty()) {
+            httpsReachable(origin, 2500, pairCaFp);
+            if (probePinMismatch) {
+                setConnMsg("LAN 证书指纹与配对链接不一致；请重新生成二维码/链接。", true);
+                return;
+            }
+        }
+        baseUrl = origin;
+        if (lanTarget) lanUrl = origin; else tsUrl = origin;
         pairToken = connToken.getText().toString().trim();
+        TokenStore.save(this, pairToken);
         getSharedPreferences(PREFS, MODE_PRIVATE).edit()
                 .putString(K_SERVER, baseUrl)
-                .putString(K_TOKEN, pairToken)
+                .putString(K_LAN, lanUrl)
+                .putString(K_TS, tsUrl)
+                .putString(K_CA, pairCaFp)
+                .putString(K_LEAF, pairLeafFp)
                 .apply();
+        if (connPaste != null) connPaste.setText("");
         beginConnect();
     }
 
     private void cancelConnect() {
         connecting = false;
+        switching = false;
         cancelRemoteTimeout();
         if (remoteWeb != null && remoteWeb.getUrl() != null
                 && !remoteWeb.getUrl().startsWith("file:")) {
@@ -861,6 +1490,24 @@ public class MainActivity extends Activity {
                 t = Uri.parse("http://x/?" + lu.getFragment()).getQueryParameter("t");
             }
             if (t != null) connToken.setText(t);
+            else {
+                String origin = sch + "://" + host + port;
+                if (!origin.equals(baseUrl) && !origin.equals(lanUrl)
+                        && !origin.equals(tsUrl)) {
+                    connToken.setText("");   // 只给了新 URL，不能复用旧电脑的配对码
+                }
+            }
+            String ca = lu.getQueryParameter("ca");
+            if (ca != null && ca.matches("[0-9a-fA-F]{64}")) {
+                pairCaFp = ca.toLowerCase();
+            } else {
+                // 旧链接/只含 token 的链接没有 CA 指纹：不要拿上一次配对的
+                // 旧指纹去套新地址，否则会误报“证书或指纹不匹配”。
+                pairCaFp = "";
+            }
+            String tls = lu.getQueryParameter("tls");
+            pairLeafFp = (tls != null && tls.matches("[0-9a-fA-F]{64}"))
+                    ? tls.toLowerCase() : "";
         } catch (Exception ignored) { }
     }
 
@@ -1018,12 +1665,17 @@ public class MainActivity extends Activity {
     @Override
     protected void onPause() {
         super.onPause();
+        // 录音中切后台/锁屏不能再继续收麦克风：隐私优先，直接取消。
+        if (remoteVoice != null) remoteVoice.cancelNow();
         CookieManager.getInstance().flush();
     }
 
     @Override
     protected void onDestroy() {
+        destroyed = true;
+        if (uiHandler != null) uiHandler.removeCallbacksAndMessages(null);
         cancelRemoteTimeout();
+        unregisterNetworkCallback();
         destroyRemoteWeb();
         destroyLocalWeb();
         super.onDestroy();
@@ -1046,6 +1698,10 @@ public class MainActivity extends Activity {
     }
 
     private void destroyLocalWeb() {
+        if (localChatBridge != null) {
+            localChatBridge.shutdown();
+            localChatBridge = null;
+        }
         if (localWeb != null) {
             content.removeView(localWeb);
             localWeb.destroy();

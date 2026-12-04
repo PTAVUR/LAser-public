@@ -129,16 +129,20 @@ def _check_public_url(url: str, allow_local: bool = False) -> None:
         if ip_str not in bucket:
             bucket.append(ip_str)
 
-    if verdicts["public"] and not verdicts["private"]:
-        return
-    if verdicts["private"] and allow_local:
-        return
+    if verdicts["hard"]:
+        raise _NetBlocked(
+            f"{host} 解析到本机/保留地址 {verdicts['hard'][0]}，已拒绝"
+        )
     if verdicts["private"]:
+        if allow_local:
+            return
         raise _NetBlocked(
             f"{host} 只解析到内网地址 {verdicts['private'][0]}（校园网/公司内网常见）。"
             "确实要访问的话，在 .env 里加一行 NET_ALLOW_LOCAL=1 再重启。"
         )
-    raise _NetBlocked(f"{host} 解析到本机/保留地址 {verdicts['hard'][0]}，已拒绝")
+    if verdicts["public"]:
+        return
+    raise _NetBlocked(f"{host} 没有可用的公网地址，已拒绝")
 
 
 def _explain_net_error(e: Exception) -> str:
@@ -180,6 +184,8 @@ def _http_get(url: str, timeout: int = TIMEOUT, max_bytes: int = MAX_BYTES,
 
     `allow_local` 只用于放行内网（NET_ALLOW_LOCAL=1 时）；搜索固定走公网。
     """
+    # 连接前再校验一次，缩小 DNS rebinding 的时间窗（调用方通常已校验过）。
+    _check_public_url(url, allow_local=allow_local)
     req = urllib.request.Request(
         url,
         headers={
@@ -395,6 +401,11 @@ def _fetch_url(ctx: ToolContext, url: str, max_chars: int = 4000,
                save: bool = False) -> ToolResult:
     if not ctx.network_allowed:
         return _denied()
+    if save and not getattr(ctx, "allow_write", True):
+        return ToolResult(
+            ok=False, error_code="REMOTE_WRITE_DENIED",
+            error="远程运行没有写入租约，不能把网页保存到 output/。"
+                  "请先在电脑「设置 → 远程」开启 30 分钟临时写入。")
     url = (url or "").strip()
     limit = max(500, min(int(max_chars or 4000), 12000))
     allow_local = bool(getattr(ctx.cfg, "net_allow_local", False))

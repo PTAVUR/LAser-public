@@ -129,8 +129,10 @@ def launch(packages: Path | None, plugins: list, timeout: float = 120.0) -> dict
                 workdir = candidate
                 break
         flags = subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
+        from .childenv import clean_env
         proc = subprocess.Popen(
             argv, cwd=str(workdir) if workdir else None,
+            env=clean_env(),
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             text=True, encoding="utf-8", errors="replace", bufsize=1,
             creationflags=flags,

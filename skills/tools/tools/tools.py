@@ -194,6 +194,7 @@ TOOLS = [
         # 落盘前要让用户看代码、点头才写，属于"会停下来等人"的工具：
         # 并行时两个从 AI 会抢同一个确认槽位，所以调度器会把它排除在批次之外。
         interactive=True,
+        write=True,
     ),
     Tool(
         name="tool_run",
@@ -201,5 +202,7 @@ TOOLS = [
         category="compute",
         args_model=RunArgs,
         fn=_tool_run,
+        # 生成的工具经常写成品文件，远程无租约时入口统一拦下。
+        write=True,
     ),
 ]

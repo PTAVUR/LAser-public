@@ -1,4 +1,4 @@
-"""自测用例集（技术报告「测试用例」一节的直接来源）。
+﻿"""自测用例集（技术报告「测试用例」一节的直接来源）。
 
     python scripts/selftest.py
 
@@ -11,6 +11,7 @@ import base64
 import contextlib
 import io
 import json
+import os
 import pathlib
 import shutil
 import sys
@@ -40,7 +41,11 @@ import _release_key as rk  # noqa: E402  打包脚本共用的 Key 逻辑
 from app.skills import (SkillError, purge_trash, remove_skill,  # noqa: E402
                         restore_skill, trash_items)
 
-RESULTS: list[tuple[str, bool, str]] = []
+RESULTS: list[tuple[str, str, str]] = []
+
+
+class Skip(Exception):
+    """环境缺可选依赖（Node/dsh/splash 资源）时跳过，而不是伪装成 PASS。"""
 
 # Windows 控制台常是 GBK 码页：用例名 / 断言消息里的 ↔ ▸ 这类符号会让 print
 # 直接抛 UnicodeEncodeError，把整轮自测半路炸掉（不是用例失败，是输出层失败）。
@@ -60,13 +65,16 @@ def case(name: str):
             # 用例如果明确返回 False 就是失败；以前只捕获异常，返回 False 会显示 PASS。
             if result is False:
                 raise AssertionError("用例返回 False")
-            RESULTS.append((name, True, ""))
+            RESULTS.append((name, "pass", ""))
             print(f"  PASS  {name}")
+        except Skip as e:
+            RESULTS.append((name, "skip", str(e)))
+            print(f"  SKIP  {name}  -> {e}")
         except AssertionError as e:
-            RESULTS.append((name, False, str(e)))
+            RESULTS.append((name, "fail", str(e)))
             print(f"  FAIL  {name}  -> {e}")
         except Exception as e:  # noqa: BLE001
-            RESULTS.append((name, False, f"{type(e).__name__}: {e}"))
+            RESULTS.append((name, "fail", f"{type(e).__name__}: {e}"))
             print(f"  ERROR {name}  -> {type(e).__name__}: {e}")
         return fn
 
@@ -137,7 +145,53 @@ def _ensure_fixture() -> bool:
     import pandas as pd
 
     pd.DataFrame(rows, columns=FIXTURE_COLS).to_csv(path, index=False, encoding="utf-8-sig")
+
+    # 大样本：以前几条用例直接读用户 workspace/data/_selftest_sales_597.csv（597 行），
+    # 干净环境没有这个文件就会失败。这里自己造一份等长数据，保证自包含。
+    big = []
+    for cat, n, total in (("手机", 199, 4021), ("耳机", 199, 995), ("平板", 199, 199)):
+        base, extra = divmod(total, n)
+        for i in range(n):
+            big.append([
+                f"2026-02-{(i % 28) + 1:02d}", regions[i % 4], cat,
+                "线上" if i % 2 else "线下", base + (1 if i < extra else 0),
+                100, 50,
+            ])
+    pd.DataFrame(big, columns=FIXTURE_COLS).to_csv(
+        CONFIG.data_dir / "_selftest_sales_597.csv", index=False, encoding="utf-8-sig")
     return True
+
+
+def _guard_test_files() -> None:
+    """自测固定文件名的旧内容先备份，退出时原样恢复。
+
+    这些用例历史上直接往用户的读区/写区写 `_selftest_sales.csv`、
+    `_overwrite_test.txt` 等名字。正常情况下 finally 会删掉，但如果用例中途
+    异常/进程被结束，用户的同名文件会被覆盖或删掉。这里做字节级兜底。
+    """
+    roots = (CONFIG.data_dir, CONFIG.write_dir)
+    names = ("_selftest_sales.csv", "_selftest_sales_597.csv", "_tmp_empty.csv", "_tmp_empty_agg.csv",
+             "_tmp_single.csv", "_overwrite_test.txt", "_bare_name_test.txt",
+             "lease-selftest.txt", "_selftest.xlsx", "_selftest.csv",
+             "_selftest_doc.docx", "_selftest_pdf.pdf", "_selftest.xlsx")
+    backup: dict[Path, bytes | None] = {}
+    for root in roots:
+        for name in names:
+            p = root / name
+            backup[p] = p.read_bytes() if p.is_file() else None
+
+    def restore() -> None:
+        for p, data in backup.items():
+            try:
+                if data is None:
+                    p.unlink(missing_ok=True)
+                else:
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_bytes(data)
+            except OSError:
+                print(f"  WARN  自测文件恢复失败：{p}", file=sys.stderr)
+
+    atexit.register(restore)
 
 
 def _guard_real_env() -> None:
@@ -160,15 +214,25 @@ def _guard_real_env() -> None:
                 ENV_PATH.unlink(missing_ok=True)
             elif ENV_PATH.read_bytes() != backup:
                 ENV_PATH.write_bytes(backup)
-        except OSError:
-            pass          # 还原失败也不能把自测的退出码搞乱
+        except OSError as e:
+            # 不能静默：用户 .env 可能停留在测试值。
+            print(f"  WARN  自测结束但 .env 恢复失败：{e}", file=sys.stderr)
 
     atexit.register(restore)
 
 
 def main() -> int:
     tmp = Path(tempfile.mkdtemp(prefix="mwb_test_"))
+    preexisting_dirs = {
+        d.name
+        for root in (CONFIG.runs_dir, CONFIG.write_dir) if root.exists()
+        for d in root.iterdir() if d.is_dir()
+    }
+    # 审计/用量写进临时目录：自测的 mock 运行和远程用例不能记进用户账本。
+    os.environ["LASER_AUDIT_PATH"] = str(tmp / "remote-audit.jsonl")
+    os.environ["LASER_USAGE_PATH"] = str(tmp / "usage.jsonl")
     _guard_real_env()
+    _guard_test_files()
     # 会话也挪进临时目录。这一批给 `drop()` 加了回收站 —— 以前删是真删，
     # 用例留下的测试会话看不出来；现在它们会躺在用户的
     # `workspace/conversations/_trash/` 里，变成几条"（没有标题）"。
@@ -401,6 +465,33 @@ def main() -> int:
     case("js_api 只暴露方法，别把窗口对象带出去")(lambda: _ok(_native_api_clean()))
     case("启动画面的标识与 exe 图标同源")(lambda: _ok(_splash_logo_matches_icon()))
     case("PWA：manifest / 图标 / Service Worker 真的发得出去")(lambda: _ok(_pwa_assets()))
+    def media_preview_contract():
+        from app import media_preview as mp
+        from app.config import CONFIG
+        from app.schemas import KIND_MAP
+
+        assert KIND_MAP[".mp4"] == "video", "MP4 没归到视频"
+        assert KIND_MAP[".mkv"] == "video", "MKV 没归到视频"
+        assert KIND_MAP[".mp3"] == "audio", "MP3 没归到音频"
+        assert KIND_MAP[".flac"] == "audio", "FLAC 没归到音频"
+        assert mp.kind_of("x.m4a") == "audio"
+        assert mp.kind_of("x.mkv") == "video"
+        assert mp.mime_of("x.mp4") == "video/mp4"
+        assert mp.mime_of("x.wav") == "audio/wav"
+        assert mp.is_native("x.mp3") and not mp.is_native("x.wma")
+        assert mp.kind_of("x.ncm") == "audio"
+        assert not mp.is_native("x.ncm")
+        assert not mp.requires_ffmpeg("x.ncm")
+        assert mp.requires_ffmpeg("x.mkv")
+        # 回归：媒体预览必须在独立弹窗里真的显示出来，不能只在隐藏容器里
+        # 填播放器（旧 `.artifact` 内嵌方案已经移除）。
+        html = (CONFIG.web_dir / "index.html").read_text(encoding="utf-8")
+        assert 'id="previewModal"' in html
+        assert "function openArtifactModal" in html
+        assert "function bindMediaPreview" in html
+        return True
+
+    case("媒体预览：音频/视频类型、MIME、原生播放判定")(media_preview_contract)
     case("手机设置精简：只留连接/用量/关于，电脑管理项不上手机")(lambda: _ok(_mobile_settings_simplified()))
     case("Android 壳：配对链接 fragment / 同源跳转 / Cookie 不跨域")(lambda: _ok(_android_shell_guards()))
 
@@ -420,7 +511,7 @@ def main() -> int:
     case("默认用免费的 GLM-4.7-Flash（与主对话不同）")(lambda: _ok(_fixer_defaults()))
     case("错误指纹：跨行号/时间/端口归为同一条")(lambda: _ok(_fixstore_roundtrip(tmp)))
     case("限流会退避重试，并发只放一个")(lambda: _ok(_fixer_rate_limit()))
-    case("数据面板/上传：列得出、传得进、不覆盖、拒非法")(lambda: _ok(_data_files_and_upload()))
+    case("文件面板/上传：列得出、传得进、不覆盖、视频音频也能收")(lambda: _ok(_data_files_and_upload()))
     case("语音入口：检测小模型是否装好，未装时云端照常")(lambda: _ok(_asr_contract()))
     case("加号浮层：三组齐全，每个动作都接上了处理分支")(lambda: _ok(_plus_menu_wiring()))
     case("跳过的失败步骤：问一句再继续，成果不白扔")(lambda: _ok(_step_fail_choice("skip")))
@@ -472,6 +563,7 @@ def main() -> int:
     case("离线逆向：断网也能推结构，说不出来时给出具体的信息清单")(lambda: _ok(_offline_reverse()))
     case("输入框敲 /命令 直接执行，不发给模型")(lambda: _ok(_slash_command_entry()))
     case("模型库：多套配置增删切、Key 不外泄、切完 .env 真的变")(lambda: _ok(_model_library()))
+    case("模型提供商：探测/分组/启停/改名/排序，注册名只读")(lambda: _ok(_model_providers()))
     case("会话并发写：多线程同时 add 不撞号、树不散")(lambda: _ok(_conv_concurrent_add()))
     case("联网守卫：内网地址与 302 重定向都拦得住")(lambda: _ok(_web_guard()))
     case("插件开关：四层判定不乱套、只停一个不冻结别人、落盘往返")(lambda: _ok(_plugin_switch_state()))
@@ -509,9 +601,10 @@ def main() -> int:
                                    {"path": "_overwrite_test.txt", "content": "new"}, ctx(tmp)),
                           "USER_REJECTED"))
         case("用户授权后可覆盖")(
+            # overwrite=True 只是模型声明，仍要经过用户确认；这里模拟用户点允许。
             lambda: _ok(REG.call("write_file",
                                  {"path": "_overwrite_test.txt", "content": "new", "overwrite": True},
-                                 ctx(tmp))))
+                                 ctx(tmp, True))))
         assert target.read_text(encoding="utf-8") == "new", "覆盖后内容不对"
     finally:
         target.unlink(missing_ok=True)
@@ -685,7 +778,8 @@ def main() -> int:
         case("文件接口：预览 inline + HTML/SVG 沙箱，下载 attachment")(lambda: _ok(
             "download" in _inspect.signature(_get_file).parameters
             and "&download=0" in html
-            and 'dl.href = "/api/file?path="' in html
+            and 'const dlHref = "/api/file?path="' in html
+            and "pvDl.href = dlHref" in html
             # 预览 HTML/SVG 必须关进 sandbox：否则产物脚本能拿同源 Cookie 调 API
             and '"sandbox allow-scripts"' in _inspect.getsource(_get_file)))
         case("下载能落地：桌面端开关 + 文件名两种写法")(lambda: _ok(_download_ready(tmp)))
@@ -707,23 +801,29 @@ def main() -> int:
 
     if fixture_created:
         (CONFIG.data_dir / "_selftest_sales.csv").unlink(missing_ok=True)
+        (CONFIG.data_dir / "_selftest_sales_597.csv").unlink(missing_ok=True)
 
-    # 收尾统一清扫：少数用例的产物是后台线程写的，用例里立刻 rmtree 可能撞上
-    # "文件还被占用"（ignore_errors 会静默放过），于是 output/ 里留下 selftest-xxx。
-    # 这里再兜一次，只认 selftest- 前缀，绝不会碰到用户自己的运行目录。
+    # 收尾统一清扫：只删“本进程开跑前不存在”的测试目录。用户自己也可能
+    # 有 bench-/clean- 开头的目录，不能按前缀一律删。
     for root in (CONFIG.runs_dir, CONFIG.write_dir):
         if root.exists():
             for d in root.iterdir():
-                if d.is_dir() and d.name.startswith("selftest-"):
+                if (d.is_dir() and d.name not in preexisting_dirs
+                        and d.name.startswith(
+                            ("selftest-", "bench-", "clean-", "orch-"))):
                     shutil.rmtree(d, ignore_errors=True)
 
-    ok = sum(1 for _, p, _ in RESULTS if p)
+    ok = sum(1 for _, status, _ in RESULTS if status == "pass")
+    skip = sum(1 for _, status, _ in RESULTS if status == "skip")
     total = len(RESULTS)
-    print(f"\n{'=' * 46}\n{ok}/{total} 通过")
-    for name, p, msg in RESULTS:
-        if not p:
+    print(f"\n{'=' * 46}\n{ok}/{total - skip} 通过"
+          + (f"（{skip} 条因环境缺失跳过）" if skip else ""))
+    failed = 0
+    for name, status, msg in RESULTS:
+        if status == "fail":
+            failed += 1
             print(f"  未通过：{name} -> {msg}")
-    return 0 if ok == total else 1
+    return 0 if failed == 0 else 1
 
 
 # ---------- 断言小工具 ----------
@@ -1355,6 +1455,16 @@ def run(args, ctx):
         """def run(args, ctx):
     return eval("1")
 """,
+        """import os
+def run(args, ctx):
+    return os.environ.get("OPENAI_API_KEY")
+""",
+        """def run(args, ctx):
+    return ctx.cfg.api_key
+""",
+        """def run(args, ctx):
+    return getattr(ctx, "cfg")
+""",
     ]
     reject_ok = all(bool(toolsmith.check_code(c)) for c in bad_cases)
 
@@ -1456,6 +1566,7 @@ def _robustness(tmp: Path) -> bool:
     if root.exists():
         shutil.rmtree(root, ignore_errors=True)
     (root / "20261030-120000-ab12").mkdir(parents=True)
+    (root / "20261030-120000-ab12" / "meta.json").write_text("{}", encoding="utf-8")
     (root / "20261030-120000-ab12" / "trace.jsonl").write_text("{}", encoding="utf-8")
     (root / "我自己的项目").mkdir(parents=True)
     (root / "我自己的项目" / "重要.txt").write_text("别删我", encoding="utf-8")
@@ -1712,7 +1823,7 @@ class _FakeLLM:
         self.reply = reply
         self.calls = 0
 
-    def chat_json(self, system, user, retries=2):
+    def chat_json(self, system, user, retries=2, timeout=None):
         self.calls += 1
         if self.reply is None:
             raise AssertionError("这一步不该调模型")
@@ -1731,7 +1842,7 @@ def _deps_and_batch() -> bool:
     from app.planner import fix_deps
 
     plan = Plan(steps=[
-        Step(id="s1", tool="read_table", args={"path": "data/sales.csv"}),
+        Step(id="s1", tool="read_table", args={"path": "data/_selftest_sales_597.csv"}),
         Step(id="s2", tool="profile_data", args={"source": "s1"}, depends_on=["s1"], parallel=True),
         Step(id="s3", tool="aggregate", args={"source": "s1", "group_by": ["a"]}, parallel=True),
         Step(id="s4", tool="make_chart", args={"source": "s9"}, parallel=True),
@@ -1994,7 +2105,7 @@ def _agg_summary_has_numbers() -> bool:
     reg = build_registry(CONFIG)
     sb = Sandbox(read_dirs=CONFIG.read_dirs, write_dirs=CONFIG.write_dir)
     ctx = ToolContext(sandbox=sb, artifacts_dir=CONFIG.write_dir, cfg=CONFIG)
-    r = reg.call("read_table", {"path": "data/sales.csv"}, ctx)
+    r = reg.call("read_table", {"path": "data/_selftest_sales_597.csv"}, ctx)
     if not r.ok:
         return False
     ctx.data_store["s1"] = r.frame
@@ -2408,7 +2519,7 @@ def _subagent_fc_path() -> bool:
         def __init__(self):
             self.seen = []
 
-        def chat_tools(self, messages, tools, max_tokens=0):
+        def chat_tools(self, messages, tools, max_tokens=0, timeout=None):
             self.seen = tools
             return _Msg()
 
@@ -2698,7 +2809,8 @@ def _ui_guards() -> bool:
         # 早已结束的 run（断流没摘干净），**服务端才是真值**。2026-11-22 起钉
         # "runId 对不上就弃本地"这条新不变量（老写法是本地无条件优先，
         # 另一窗口起的新一轮永远接不上）。
-        and "rec.runId !== c.running.run_id" in html
+        and "if(c.running){" in html
+        and "state.bgRuns.delete(c.id);" in html
         and "if(parked){ parkRunning(); }" in html
         and "或者先点停止，再开新会话" not in html
         # 「待确认」：黑底白字挂在左侧那一行（用户 20:44 指定的配色），
@@ -2713,9 +2825,12 @@ def _ui_guards() -> bool:
         and html.count("isComposing") >= 3
         # 唯一一处漏转义的插值也补上了
         and '${esc(it.id)}' in html
-        # 启动顺序：等列表/恢复落定，且带 #run= 时不恢复上次会话（两件事不能抢）
+        # 启动顺序：等列表/恢复落定；?c= 先恢复指定会话，否则才恢复上次会话；
+        # 带 #run= 时不恢复（两件事不能抢）。
         and "await Promise.all([loadHistory(), loadConversations()])" in html
-        and "if(!/^#run=/.test(location.hash)){ await restoreLastConversation(); }" in html
+        and 'let resumeCid = "";' in html
+        and "await resumeConversation(resumeCid, {silent:true});" in html
+        and "await restoreLastConversation();" in html
         # 工作区：重渲染前先把手输的内容收回状态（否则点 ＋/× 会吞掉刚打的路径）
         and "function syncWsFromDom(" in html
         and "syncWsFromDom(kind);                   // 先收下别的框里输了一半的内容" in html
@@ -2742,6 +2857,11 @@ def _ui_guards() -> bool:
         and 'id="sRemoteQr"' in html
         and "/api/remote/qr" in html
         and 'data-scheme="https"' in html
+        # 双模式/权限状态（2026-12-02）：状态行 + 临时写入 + 模式选择 + Tailscale 按钮
+        and 'id="sRemoteStatus"' in html
+        and 'id="sRemoteLease"' in html
+        and 'id="sRemoteMode"' in html
+        and 'id="sRemoteTsOn"' in html
         # 远程设备退出登录（本机隐藏）
         and 'id="sRemoteLogout"' in html
         # 移动端 M1（2026-11-26）：骨架 + 交互契约守卫
@@ -4865,7 +4985,7 @@ def _dsh_adapters() -> bool:
     import tempfile
 
     if not shutil.which("node"):
-        return True
+        raise Skip("未安装 Node（dsh 插件可选依赖）")
 
     tmp = Path(tempfile.mkdtemp())
     root = tmp / "plugins"
@@ -5020,6 +5140,116 @@ def _model_library() -> bool:
 
         return bool(seeded and no_plain and added and switched and kept and back and blocked)
     finally:
+        cfgmod.ENV_PATH = old_env
+        for key, value in zip(("api_key", "base_url", "model", "mock"), saved, strict=True):
+            object.__setattr__(CONFIG, key, value)
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _model_providers() -> bool:
+    """提供商：探测网关、按提供商分组、启停/改名/排序，注册名只读。
+
+    用一个本机假网关，不碰用户的 models.json / .env。重点守两件事：
+    1. 探测出来的注册名就是保存进库的 `model`，改名只能改 `name`；
+    2. 提供商顺序/名称变化后，public() 里的 groups 顺序也跟着变。
+    """
+    import json
+    import tempfile
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    import app.config as cfgmod
+    from app import models
+
+    calls = {"n": 0}
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            if self.path.rstrip("/") == "/v1/models":
+                calls["n"] += 1
+                if calls["n"] <= 2:
+                    rows = [{"id": "alpha", "context_length": 32768},
+                            {"id": "beta", "max_model_len": 8192}]
+                else:
+                    rows = [{"id": "alpha", "context_length": 65536},
+                            {"id": "beta", "max_model_len": 8192},
+                            {"id": "gamma", "limits": {"context_window": 200000}}]
+                body = json.dumps({"data": rows}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+    srv = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_port}/v1"
+
+    tmp = Path(tempfile.mkdtemp())
+    env = tmp / ".env"
+    env.write_text("OPENAI_API_KEY=sk-old\nOPENAI_BASE_URL=https://a/v1\nMODEL=m-old\n",
+                   encoding="utf-8")
+    old_env = cfgmod.ENV_PATH
+    saved = (CONFIG.api_key, CONFIG.base_url, CONFIG.model, CONFIG.mock)
+    cfgmod.ENV_PATH = env
+    for key, value in zip(("api_key", "base_url", "model"),
+                          ("sk-old", "https://a/v1", "m-old"), strict=True):
+        object.__setattr__(CONFIG, key, value)
+    try:
+        cfg = replace(CONFIG, env_path=env, model="m-old", base_url="https://a/v1")
+        models.load(cfg)
+        info = models.probe_models_info(base, "sk-test")
+        detected = [x["id"] for x in info]
+        windows = {x["id"]: x["context_window"] for x in info}
+        d = models.add_provider(cfg, "测试提供商", base, "sk-test", ["alpha", "beta"])
+        p = next(x for x in d["providers"] if x["name"] == "测试提供商")
+        alpha = next(x for x in p["models"] if x["model"] == "alpha")
+        beta = next(x for x in p["models"] if x["model"] == "beta")
+        # 学校网关这种拆开报的：网站上的 256K = 输入 240K + 输出 16K。
+        split = models._window_from_model_entry(
+            {"max_input_tokens": 245760, "max_output_tokens": 16384})
+        explicit = models._window_from_model_entry(
+            {"context_length": 128000, "max_input_tokens": 245760,
+             "max_output_tokens": 16384})
+        grouped = (split == 262144 and explicit == 128000
+                   and sorted(detected) == ["alpha", "beta"]
+                   and windows == {"alpha": 32768, "beta": 8192}
+                   and alpha["context_window"] == 32768
+                   and beta["context_window"] == 8192
+                   and alpha["context_window_source"] == "model"
+                   and beta["context_window_source"] == "model"
+                   and all(x["enabled"] for x in p["models"]))
+        d = models.rename_model(cfg, alpha["id"], "A 显示名")
+        renamed = next(x for x in d["items"] if x["id"] == alpha["id"])
+        read_only = renamed["name"] == "A 显示名" and renamed["model"] == "alpha"
+        d = models.toggle_model(cfg, alpha["id"], False)
+        off = next(x for x in d["items"] if x["id"] == alpha["id"])["enabled"] is False
+        ids = [x["id"] for x in reversed(d["providers"])]
+        d = models.reorder_providers(cfg, ids)
+        ordered = [x["id"] for x in d["providers"]] == ids
+        d = models.rename_provider(cfg, p["id"], "改名后的提供商")
+        provider_named = any(x["name"] == "改名后的提供商" for x in d["providers"])
+        d = models.refresh_providers(cfg, p["id"])
+        p2 = next(x for x in d["providers"] if x["id"] == p["id"])
+        alpha2 = next(x for x in p2["models"] if x["model"] == "alpha")
+        gamma2 = next((x for x in p2["models"] if x["model"] == "gamma"), None)
+        refreshed = (gamma2 is not None
+                     and alpha2["context_window"] == 65536
+                     and gamma2["context_window"] == 200000
+                     and d["refreshed"][0]["added"] == 1)
+        before = len(d["providers"])
+        d = models.delete_provider(cfg, p["id"])
+        removed = len(d["providers"]) == before - 1
+        return bool(grouped and read_only and off and ordered and provider_named
+                    and refreshed and removed)
+    finally:
+        srv.shutdown()
         cfgmod.ENV_PATH = old_env
         for key, value in zip(("api_key", "base_url", "model", "mock"), saved, strict=True):
             object.__setattr__(CONFIG, key, value)
@@ -5394,12 +5624,12 @@ def _dsh_kernel_mode() -> bool:
     import tempfile
 
     if not shutil.which("node"):
-        return True
+        raise Skip("未安装 Node（dsh 插件可选依赖）")
 
     from app.dsh_host import find_dsh_packages
 
     if find_dsh_packages() is None:
-        return True
+        raise Skip("本机没有 dsh 包（走兼容模式）")
 
     tmp = Path(tempfile.mkdtemp())
     root = tmp / "plugins"
@@ -5477,14 +5707,14 @@ def _plugin_env_passthrough() -> bool:
         return False
 
     if not shutil.which("node"):
-        return True
+        raise Skip("未安装 Node（dsh 插件可选依赖）")
 
     import json
 
     from app.dsh_host import find_dsh_packages
 
     if find_dsh_packages() is None:
-        return True
+        raise Skip("本机没有 dsh 包（走兼容模式）")
 
     tmp = Path(tempfile.mkdtemp())
     root = tmp / "plugins"
@@ -5547,8 +5777,8 @@ def _splash_page() -> bool:
     # `SPLASH_MODE=daily` 且今天已演过时它也是 False，于是整条用例直接
     # return True 空跑（2026-11-01 发现：等于一直没测过，三档开关的回归
     # 怎么改都是绿的）。只看文件在不在，模式在下面钉成 always。
-    if not (splash._has("splash.css") and splash._has("splash.js")):
-        return True
+    if not splash.assets_ok():
+        raise Skip("启动画面资源未打包")
 
     old_mode = os.environ.get("SPLASH_MODE")
     os.environ["SPLASH_MODE"] = "always"
@@ -5616,6 +5846,35 @@ def _splash_page() -> bool:
             os.environ["SPLASH"] = old_sp
     screen_ok = minimal_ok and none_ok and anim_ok
 
+    # daily 已演过 ≠ 资源缺失（2026-12-03 用户报的假警报）：
+    # 设置面板要用 assets_ok 判“包缺没缺”；available 还会因为“今天演过”为假。
+    # 另外，生成启动页本身不许提前记账 —— 否则 _boot_window 复判时会翻假，
+    # 刚生成的动画页会被 load_url 直接顶掉。
+    old_shown = splash.shown_today
+    old_mark = splash.mark_shown
+    old_splash = os.environ.get("SPLASH")
+    marks: list[int] = []
+    try:
+        os.environ["SPLASH"] = "on"
+        os.environ["SPLASH_MODE"] = "daily"
+        splash.shown_today = lambda: True
+        daily_ok = (splash.assets_ok() is True
+                    and splash.available() is False
+                    and splash.settings().get("assets_ok") is True)
+
+        splash.shown_today = lambda: False
+        splash.mark_shown = lambda: marks.append(1)
+        page = desktop.splash_html("http://127.0.0.1:9")
+        boot_ok = ("dsh-startup-root" in page and not marks)
+    finally:
+        splash.shown_today = old_shown
+        splash.mark_shown = old_mark
+        os.environ["SPLASH_MODE"] = "always"
+        if old_splash is None:
+            os.environ.pop("SPLASH", None)
+        else:
+            os.environ["SPLASH"] = old_splash
+
     # ③e 旁白关掉时不该再内联那六段（约 120 KB base64）：运行时压根不取，
     #    塞进去只是把启动页撑大。关掉后页面必须明显变小、且一段音频都不剩。
     old_voice = os.environ.get("SPLASH_VOICE")
@@ -5661,8 +5920,8 @@ def _splash_page() -> bool:
     else:
         os.environ["SPLASH_MODE"] = old_mode
     return bool(no_external and wired and audio_ok and pace_ok and speed_ok
-                and single_lang and screen_ok and lean_ok and bailout
-                and branded and can_disable)
+                and single_lang and screen_ok and daily_ok and boot_ok
+                and lean_ok and bailout and branded and can_disable)
 
 
 def _voice_edge() -> bool:
@@ -6444,7 +6703,7 @@ def _convert_skill_wiring() -> bool:
 
 
 def _data_files_and_upload() -> bool:
-    """数据面板与拖拽上传：列得出、传得进、不覆盖、拒非法（2026-11-01）。
+    """数据面板与拖拽上传：列得出、传得进、不覆盖、视频音频也能收（2026-12-01）。
 
     为什么要守：这三个接口是"把数据弄进来"的唯一入口，出错时用户完全没法自查
     （传了个同名文件被静默覆盖、传了 xls 被告知成功但读不了）。
@@ -6461,10 +6720,10 @@ def _data_files_and_upload() -> bool:
     made: list[Path] = []
 
     try:
-        # ① 列表：必须带行列（sales.csv 是固定数据：597 行 × 7 列）
+        # ① 列表：必须带行列（自测大样本固定 597 行 × 7 列）
         r = c.get("/api/data/files")
         files = (r.json() or {}).get("files") or []
-        hit = next((f for f in files if f["name"] == "sales.csv"), None)
+        hit = next((f for f in files if f["name"] == "_selftest_sales_597.csv"), None)
         listed = bool(r.status_code == 200 and hit
                       and hit["rows"] == 597 and hit["cols"] == 7)
 
@@ -6481,9 +6740,22 @@ def _data_files_and_upload() -> bool:
         made.append(p2)
         dedupe = r2.status_code == 200 and p2.is_file() and p1.read_bytes() == body
 
-        # ④ 非法后缀要拒（不是"先存下来再说"）
-        r3 = c.post("/api/upload?name=bad.exe", content=b"MZ")
-        reject = r3.status_code == 400
+        # ④ 任意后缀都能传：视频/音频/可执行文件不再按白名单拦截，
+        #    但文件名仍要清洗（路径穿越/非法字符由 _clean_name 处理）。
+        media_name = "_selftest_up.mp4"
+        media_body = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom"
+        p3 = root / media_name
+        for stale in (p3, root / "_selftest_up-2.mp4"):
+            try:
+                stale.unlink()
+            except OSError:
+                pass
+        r3 = c.post(f"/api/upload?name={media_name}", content=media_body)
+        made.append(p3)
+        media_ok = r3.status_code == 200 and p3.is_file() and p3.read_bytes() == media_body
+        after = (c.get("/api/data/files").json() or {}).get("files") or []
+        media_hit = next((f for f in after if f["name"] == media_name), None)
+        media_ok = bool(media_ok and media_hit and media_hit.get("data_like") is False)
 
         # ⑤ 定位文件：只允许读区/写区里的路径
         outside = c.post("/api/reveal", json={"path": "C:/Windows/win.ini"}).status_code
@@ -6512,7 +6784,7 @@ def _data_files_and_upload() -> bool:
         _assert(dir_ok, f"「打开数据目录」没打开目录本身：{seen[:1]}")
         _assert(file_ok, f"定位文件没用 /select：{seen[1:2]}")
 
-        return bool(listed and up_ok and dedupe and reject and guard and dir_ok and file_ok)
+        return bool(listed and up_ok and dedupe and media_ok and guard and dir_ok and file_ok)
     finally:
         for f in made:
             try:
@@ -6644,9 +6916,11 @@ def _plus_menu_wiring() -> bool:
         if f'kind === "{k}"' not in html:
             bad.append(f"「{k}」没有处理分支")
 
-    # 上传：文件框的 accept 要和后端允许的后缀对齐；导入只能有一份实现
-    if 'id="plusFile"' not in html or 'accept=".csv' not in html:
-        bad.append("没有文件选择框，或 accept 没和后端对齐")
+    # 上传：文件框必须是全类型（视频/音频也要能选），且导入只能有一份实现
+    if 'id="plusFile"' not in html or 'accept="*/*"' not in html:
+        bad.append("没有文件选择框，或 accept 不是全类型")
+    if "ATTACH_EXT" in html:
+        bad.append("还留着附件后缀白名单")
     # 加了附件的模型之后：拖拽 / 文件框 / 粘贴三条路都只能进 addAttachments，
     # 不能各自写一份上传 —— 那样"何时上传、传完说什么"迟早对不上。
     if "importFiles" in html:
@@ -6799,11 +7073,33 @@ def _ux_wiring() -> bool:
         "成品搜索": ('id="outSearchInput"', "searchOutputs(", "/api/output/search"),
         "主题跟随系统": ('data-theme="auto"', "prefers-color-scheme", "function applyTheme("),
         "插件能力边界": ("llmOnly", "拦不到本程序的模型请求"),
+        "预览弹窗": ('id="previewModal"', "openArtifactModal(", "closeArtifactModal(",
+                     'id="previewResize"', "applyPreviewSize(", "PV_SIZE_KEY"),
+        "文件搜索与滚轮": ('id="dataSearchInput"', "function renderDataFiles(",
+                        "dataCache", "dataList.scrollTop"),
+        "文件列表限高": ("#dataFiles{", "max-height:150px", "overflow-y:auto"),
+        "会话记录可滚动": ('class="side-rest"', "</div><!-- /side-rest -->",
+                        "max-height:min(216px,32vh)", ".convs{"),
+        "底部仅设置": ('id="settingsBtn"',),
+        "示例胶囊会收起": ("function setHintsOff(", "setHintsOff(true)"),
+        "文件区整体下移": (".side-rest>:first-child{margin-top:auto}",),
+        "模型提供商自动探测": ("autoRefreshProviders(", "refreshProviders(",
+                          "/api/models/providers/refresh"),
+        "提供商排序按钮": ("mp-move", "data-pup", "data-pdown"),
+        "顶部提醒": ('id="topNotices"', "function showTopNotice("),
+        "文件名限宽滚动": ('class="nm scroll"', 'class="nm-t"', "--nm-shift"),
+        "椭圆按钮": ('class="act pill"',),
     }
     for label, needles in checks.items():
         missing = [n for n in needles if n not in html]
         if missing:
             bad.append(f"{label} 少了 {missing}")
+    # 底部只留「设置」；状态/工具胶囊已经删除，不能再长回来
+    if 'id="modelBadge"' in html or 'id="toolBadge"' in html:
+        bad.append("底部还留着模型/工具胶囊")
+    # 预览改成弹窗后不能跑完自动盖一层 —— 那样会打断用户，应该等点产物卡
+    if "showArtifact(show[0])" in html:
+        bad.append("成品跑完会自动弹出预览，应该等用户点开")
     # 数据行上的两颗按钮不能顺带触发"点行填词"（会把写了一半的草稿覆盖掉）
     if 'closest("[data-prev]") || ev.target.closest("[data-prof]")' not in html:
         bad.append("数据行的「预览 / 画像」会顺带把任务填进输入框")
@@ -7186,7 +7482,9 @@ def _ux_batch3() -> bool:
         "焦点陷阱": ("installFocusTraps", "aria-modal", 'id="srLive"', "aria-live"),
         "定时记录": ('id="schedHistory"', "loadSchedHistory", "/api/schedules/history"),
         "上下文圆环": ('id="ctxArc"', 'id="ctxPct"', 'id="ctxUsage"', "function renderCtxMeter(",
-                    "active_context_window", "resetContextMeter", 'id="sMWin"'),
+                    "active_context_window", "resetContextMeter", "context_window_effective",
+                    "context_window_source", "function modelWindowText(",
+                    ".modal.above-settings", "above-settings"),
         "思考动效": ("function thinkCaret(", "think-caret", "@keyframes caretBreathe",
                     "@keyframes stepBreathe", "prefers-reduced-motion", "atBottom"),
         # 到达类动效：每条都是一次性事件，不是循环装饰。
@@ -7634,14 +7932,19 @@ def _key_fallback() -> bool:
     这是"同伴不填也能用、填了就用自己的"的全部逻辑，错一处就会变成
     "他填了自己的 Key 却还在花我的额度"，所以三种状态都要钉住。
     """
+    # 自测环境可能开着 MOCK_LLM；是否 ready 要看 Key，不要被 mock 模式带偏。
     own = replace(CONFIG, api_key="sk-mine", fallback_api_key="sk-fallback",
-                  base_url="https://api.example.com/v1", model="test-model")
+                  base_url="https://api.example.com/v1", model="test-model",
+                  mock=False)
     fb = replace(CONFIG, api_key="", fallback_api_key="sk-fallback",
-                 base_url="https://api.example.com/v1", model="test-model")
+                 base_url="https://api.example.com/v1", model="test-model",
+                 mock=False)
     none = replace(CONFIG, api_key="", fallback_api_key="",
-                   base_url="https://api.example.com/v1", model="test-model")
+                   base_url="https://api.example.com/v1", model="test-model",
+                   mock=False)
     tpl = replace(CONFIG, api_key="sk-xxxx-your-key", fallback_api_key="sk-fallback",
-                  base_url="https://api.example.com/v1", model="test-model")
+                  base_url="https://api.example.com/v1", model="test-model",
+                  mock=False)
     return (own.key() == "sk-mine" and own.key_source() == "own"
             and fb.key() == "sk-fallback" and fb.key_source() == "fallback"
             and none.key() == "" and none.key_source() == "none"
@@ -8013,11 +8316,12 @@ def _mobile_settings_simplified() -> bool:
         'MOBILE_SETTINGS_PANES = new Set(["usage", "remote", "about"])' in html
         and "function syncMobileSettings()" in html
         and "syncMobileSettings();" in html
-        and 'setPane(isMobile() ? "remote" : "general", true)' in html
+        and 'setPane((document.body.classList.contains("m") || !remoteIsLocal) ? "remote" : "general", true)' in html
         and 'class="field remote-admin"' in html
         and 'class="sub mobile-only"' in html
         and '["#sSave", "#setDocLink", "#openSched", "#modelBtn"]' in html
-        and "[data-speak],.hdel[data-del],[data-delcid],[data-purge],#openTrash,#clearHistory" in html
+        and "body.m [data-speak],body.remote [data-speak]" in html
+        and "body.m #clearHistory,body.remote #clearHistory" in html
         and "function fillRemoteLanIp" in html
         and "top:50%" in html
         and "#hintChips,.hero .chips,#startHints" in html
@@ -8055,6 +8359,8 @@ def _android_shell_guards() -> bool:
     notify = (base / "java" / "com" / "laser" / "mobile" / "NotifyService.java").read_text(encoding="utf-8")
     index = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
     voice_api = (ROOT / "app" / "api" / "voice.py").read_text(encoding="utf-8")
+    reasoning_at = local_js.find('if (e.type === "reasoning")')
+    answer_at = local_js.find('if (e.type === "answer")')
     return bool(
         "sameOrigin(url, baseUrl)" in java
         and "lu.getFragment()" in java
@@ -8085,7 +8391,12 @@ def _android_shell_guards() -> bool:
         and "parent_id" in local_store
         and "selected_child_id" in local_store
         and "pinned" in local_store
+        and "deleteConversation" in local_store
+        and "thinking_ms" in local_store
+        and "thinkingMs" in local_js
+        and "updateThinkingMs" in local_bridge
         and "LaserChatEvent" in local_bridge
+        and "deleteConversation" in local_bridge
         and "regenerate" in local_bridge
         and "selectVersion" in local_bridge
         and "AudioRecord" in remote_voice
@@ -8093,12 +8404,22 @@ def _android_shell_guards() -> bool:
         and "RECORD_AUDIO" in manifest
         and "stage-head" in local_html
         and "composer-wrap" in local_html
-        and "thinkDock" in local_html
-        and "thinkToggle" in local_html
+        and "thinkDock" not in local_html
+        and "thinkToggle" not in local_html
+        and "think-head" in local_css
         and "LaserLocal" in local_js
         and "LaserChatEvent" in local_js
         and "selectVersion" in local_js
         and "doRetract" in local_js
+        and "deleteConvId" in local_js
+        and "syncThink" in local_js
+        and "think-inline" in local_css
+        and "think-window" in local_css
+        and "thinkOpenIds" in local_js
+        and 0 <= reasoning_at < answer_at
+        and "scheduleAnswerRender(m.id)" in local_js[reasoning_at:answer_at]
+        and "convMenu" in local_html
+        and "deleteMask" in local_html
         and "sticky" in local_js
         and "--ds-bg-app" in local_css
         and "stage-head" in local_css
@@ -8194,15 +8515,20 @@ def _splash_clips_sane() -> bool:
     clips = sorted((ROOT / "web" / "splash" / "audio" / "en").glob("line-*.mp3"))
     if len(clips) != 6:
         return False
+    takes_dir = ROOT / "data" / "splash" / "takes" / "en"
+    # 公开仓库不带克隆参考音频（授权不清晰）；没有 take 时只能查时长范围，
+    # 不能把“文件不在”误判成旁白有问题。
+    have_takes = takes_dir.is_dir()
     for clip in clips:
-        take = ROOT / "data" / "splash" / "takes" / "en" / (clip.stem + ".wav")
-        if not take.is_file():
-            return False
         est = clip.stat().st_size * 8 / 48000
         if not 0.6 <= est <= 2.5:
             return False
-        if abs(est - _splash_trimmed_seconds(take)) > 0.25:
-            return False
+        if have_takes:
+            take = takes_dir / (clip.stem + ".wav")
+            if not take.is_file():
+                return False
+            if abs(est - _splash_trimmed_seconds(take)) > 0.25:
+                return False
     return True
 
 
@@ -8257,7 +8583,6 @@ def _run_zip(tmp: Path) -> bool:
     "把这次的东西全带走"。重名的（两张都叫 chart.png）要在 zip 里补序号，
     不能让后一张把前一张盖掉。
     """
-    import io
     import json as _json
     import zipfile
 
@@ -8292,9 +8617,15 @@ def _run_zip(tmp: Path) -> bool:
     finally:
         runs_mod.CONFIG, app_state.SANDBOX = old_cfg, old_sb
 
-    with zipfile.ZipFile(io.BytesIO(resp.body)) as zf:
-        names = zf.namelist()
-        body = zf.read("报告.md").decode("utf-8")
+    # 现在 zip 走临时文件 + FileResponse，不再在内存里拼 bytes；
+    # 直接读取响应指向的文件，读完删掉。
+    zpath = Path(resp.path)
+    try:
+        with zipfile.ZipFile(zpath) as zf:
+            names = zf.namelist()
+            body = zf.read("报告.md").decode("utf-8")
+    finally:
+        zpath.unlink(missing_ok=True)
     return bool(
         resp.media_type == "application/zip"
         and 'filename="LAser-20260101-000000-abcd.zip"' in resp.headers["content-disposition"]
@@ -8681,7 +9012,9 @@ def _settings_cases() -> None:
         def no_leak_in_public():
             CONFIG_public = CONFIG.public()
             _assert("sk-hot000000000" not in str(CONFIG_public), "public() 泄漏了完整 Key")
-            _assert(CONFIG_public["api_key_masked"].startswith("sk-ho"), "打码格式不对")
+            masked = CONFIG_public["api_key_masked"]
+            _assert(masked.endswith("0000") and "sk-hot" not in masked,
+                    f"打码格式不对：{masked!r}")
 
         case("接口返回不泄漏完整 Key")(no_leak_in_public)
     finally:
@@ -8985,10 +9318,10 @@ def _params_from_manifest() -> bool:
     from app.params import extract
 
     man = {
-        "inputs": [{"path": "data/sales.csv"}],
+        "inputs": [{"path": "data/_selftest_sales_597.csv"}],
         "artifacts": [{"path": "output/r1/report.html"}],
         "steps": [
-            {"id": "s1", "tool": "read_table", "args": {"path": "data/sales.csv"}},
+            {"id": "s1", "tool": "read_table", "args": {"path": "data/_selftest_sales_597.csv"}},
             {"id": "s2", "tool": "aggregate",
              "args": {"source": "s1", "group_by": ["品类"], "metric": "销售额",
                       "agg": "sum", "top": 10}},
@@ -9001,7 +9334,7 @@ def _params_from_manifest() -> bool:
     labels = {f["label"]: f["value"] for f in p["fields"]}
     assert labels["分组"] == "品类、区域", labels
     assert labels["指标"] == "销售额" and labels["算法"] == "合计", labels
-    assert labels["取前"] == "10 名" and labels["数据"] == "data/sales.csv", labels
+    assert labels["取前"] == "10 名" and labels["数据"] == "data/_selftest_sales_597.csv", labels
     assert "按 品类、区域 分组" in p["draft"] and "取前 10 名" in p["draft"], p["draft"]
     assert "网页报告" in p["draft"], p["draft"]
     assert extract({"steps": []})["has"] is False
@@ -9238,6 +9571,12 @@ def _ncm_unpack() -> bool:
     # 命名跟网易云自己的 .lrc 一致：`歌手 - 曲名`
     assert res["out"].name == "歌手 - 测试曲.flac", res["out"].name
     assert res["notes"] == [], res["notes"]
+
+    # 预览走 decode_to：只解密、按调用方给的名字落盘（缓存要可复用，不能每次堆一份）
+    cached = tmp / "preview.flac"
+    got = ncm.decode_to(p1, cached)
+    assert got["format"] == "flac" and cached.read_bytes() == flac
+    assert sorted(x.name for x in tmp.iterdir() if x.name.startswith(".")) == []
 
     # 不是 NCM：要明说，不能猜
     bad = tmp / "x.ncm"
@@ -9802,17 +10141,22 @@ def _child_env_contract() -> bool:
 
     from app.childenv import clean_env
 
-    keys = ("USERNAME", "OPENAI_API_KEY", "LASER_API_KEY", "HF_HOME")
+    keys = ("USERNAME", "OPENAI_API_KEY", "LASER_API_KEY", "HF_HOME",
+            "HF_TOKEN", "HUGGINGFACEHUB_API_TOKEN")
     old = {k: os.environ.get(k) for k in keys}
     try:
         os.environ["USERNAME"] = "tester"
         os.environ["OPENAI_API_KEY"] = "sk-secret"
         os.environ["LASER_API_KEY"] = "secret"
         os.environ["HF_HOME"] = r"C:\hf-cache"
+        os.environ["HF_TOKEN"] = "hf-secret"
+        os.environ["HUGGINGFACEHUB_API_TOKEN"] = "hf-secret2"
         env = clean_env()
         assert env.get("USERNAME") == "tester", "系统身份丢了，torch 会起不来"
         assert "OPENAI_API_KEY" not in env, "API Key 泄露给子进程"
         assert "LASER_API_KEY" not in env, "本地密钥泄露给子进程"
+        assert "HF_TOKEN" not in env, "HF Token 泄露给子进程"
+        assert "HUGGINGFACEHUB_API_TOKEN" not in env, "HF Hub Token 泄露给子进程"
         assert env.get("HF_HOME") == r"C:\hf-cache", "HF 缓存路径丢了"
         return True
     finally:
@@ -10542,7 +10886,8 @@ def _remote_cases() -> None:
     if ENV_PATH.exists():
         env_backup = ENV_PATH.read_bytes()
     old_access, old_token = CONFIG.remote_access, CONFIG.remote_token
-    TOKEN = "pairtest1234abcd"
+    import secrets
+    TOKEN = "pairtest" + secrets.token_hex(8)   # 不把公开固定码写进真实 .env
     try:
         def remote_roundtrip():
             # 开关 + 显式配对码一起写：热更新 + 落盘都要对上
@@ -10552,9 +10897,18 @@ def _remote_cases() -> None:
             _assert(CONFIG.remote_token == TOKEN, "配对码没写进内存")
             _assert("REMOTE_ACCESS=1" in text, "REMOTE_ACCESS 没落盘")
             _assert(f"REMOTE_TOKEN={TOKEN}" in text, "REMOTE_TOKEN 没落盘")
+            apply_remote_settings(mode="tailscale", lan_port=9443)
+            text = ENV_PATH.read_text(encoding="utf-8")
+            _assert(CONFIG.remote_mode == "tailscale", "远程模式没进内存")
+            _assert("REMOTE_MODE=tailscale" in text, "REMOTE_MODE 没落盘")
+            _assert(CONFIG.remote_lan_port == 9443, "LAN 端口没进内存")
+            _assert("REMOTE_LAN_PORT=9443" in text, "REMOTE_LAN_PORT 没落盘")
+            apply_remote_settings(mode="auto", lan_port=8443)
             # 开着却给空码：必须自动生成（空密钥的 HMAC 等于没锁门）
             apply_remote_settings(token="")
             _assert((CONFIG.remote_token or "").strip() != "", "空配对码没被自动生成挡住")
+            # 自动生成会换码；后面的代理/登录用例仍用固定 TOKEN。
+            apply_remote_settings(token=TOKEN)
 
         case("远程：配置写入 .env 并热更新（空码自动生成）")(remote_roundtrip)
 
@@ -10570,12 +10924,27 @@ def _remote_cases() -> None:
             """
             c = TestClient(laser_app, client=("127.0.0.1", 44445))
             r = c.get("/api/settings",
-                      headers={"X-Forwarded-For": "203.0.113.9"})
+                      headers={"X-Forwarded-For": "203.0.113.9", "X-Forwarded-Proto": "https"})
             _assert(r.status_code == 401,
                     f"代理来源应要求登录，实为 {r.status_code}")
+            # 没有代理头的回环来源不再自动信任：它可能是本机 nginx。
+            # 桌面窗口必须先访问 /__desktop?t=... 拿到 HttpOnly Cookie。
             r = c.get("/api/settings")
+            _assert(r.status_code == 403,
+                    f"无桌面 Cookie 的回环来源应 403，实为 {r.status_code}")
+            from app import state as _st
+            # 桌面入口的 Host 是 127.0.0.1（真实桌面窗口就是这样），
+            # default testserver 会被本机 Host 白名单挡住。
+            desk = TestClient(laser_app, base_url="http://127.0.0.1:8000",
+                              client=("127.0.0.1", 44445))
+            r = desk.get("/__desktop", params={"t": _st.DESKTOP_TOKEN},
+                         follow_redirects=False)
+            _assert(r.status_code == 302, f"桌面入口应 302，实为 {r.status_code}")
+            _assert(_st.DESKTOP_COOKIE in (r.headers.get("set-cookie") or ""),
+                    "桌面入口没种 Cookie")
+            r = desk.get("/api/settings")
             _assert(r.status_code == 200,
-                    f"没有代理头的本机来源应放行，实为 {r.status_code}")
+                    f"拿到桌面 Cookie 后应放行，实为 {r.status_code}")
 
         case("远程：代理转发的本机连接仍要求会话")(proxy_not_local)
 
@@ -10633,7 +11002,7 @@ def _remote_cases() -> None:
 
         def remote_matrix():
             # 外来来源 10.77.0.1：未登录 → /api 401；页面 → 302 /login
-            c = TestClient(laser_app, client=("10.77.0.1", 44444),
+            c = TestClient(laser_app, base_url="https://testserver", client=("10.77.0.1", 44444),
                            follow_redirects=False)
             r = c.get("/api/settings")
             _assert(r.status_code == 401, f"外来未登录 /api 应 401，实为 {r.status_code}")
@@ -10670,11 +11039,21 @@ def _remote_cases() -> None:
             # 同源 Origin 放行；跨源 Origin 403
             # TestClient 默认 Host 是 testserver —— 同源 Origin 必须与它一致
             r = c.get("/api/status",
-                      headers={"Origin": "http://testserver"})
+                      headers={"Origin": "https://testserver"})
             _assert(r.status_code == 200, "同源 Origin 应放行")
             r = c.get("/api/status",
                       headers={"Origin": "http://evil.example.com"})
             _assert(r.status_code == 403, f"跨源 Origin 应 403，实为 {r.status_code}")
+            # 分块请求体一律拒绝，避免未认证/认证端点被 chunked 大包打内存。
+            r = c.post("/api/settings/remote-safe", content=b"{}",
+                       headers={"Transfer-Encoding": "chunked"})
+            _assert(r.status_code == 413,
+                    f"分块请求体应 413，实为 {r.status_code}")
+            # 超长 exp 的伪造 Cookie 只能是 401，不能让 int() 抛成 500。
+            c.cookies.set("laser_session", "9" * 500 + ".deadbeef")
+            r = c.get("/api/settings")
+            _assert(r.status_code == 401,
+                    f"超长 Cookie 应 401，实为 {r.status_code}")
             # 登出 → Cookie 失效
             c.post("/auth/logout")
             r = c.get("/api/settings")
@@ -10692,7 +11071,7 @@ def _remote_cases() -> None:
             object.__setattr__(CONFIG, "remote_token", "")
             exp = int(_time.time() + 3600)
             mac = _hmac.new(b"", str(exp).encode(), _hashlib.sha256).hexdigest()
-            c = TestClient(laser_app, client=("10.77.0.7", 44450))
+            c = TestClient(laser_app, base_url="https://testserver", client=("10.77.0.7", 44450))
             c.cookies.set("laser_session", f"{exp}.{mac}")
             r = c.get("/api/settings")
             _assert(r.status_code == 401,
@@ -10703,7 +11082,7 @@ def _remote_cases() -> None:
 
         def remote_pair_local_only():
             # 配对码明文只在**本机**可见：外来来源哪怕已登录也 403
-            c_out = TestClient(laser_app, client=("10.77.0.2", 44445))
+            c_out = TestClient(laser_app, base_url="https://testserver", client=("10.77.0.2", 44445))
             c_out.post("/auth/login", json={"token": TOKEN})
             r = c_out.post("/api/remote/pair", json={})
             _assert(r.status_code == 403, f"外来来源拿配对码应 403，实为 {r.status_code}")
@@ -10725,7 +11104,7 @@ def _remote_cases() -> None:
             _assert(b"<svg" in r.content[:400], "返回内容不是 SVG")
             r = c.get("/api/remote/qr", params={"link": "not-a-url"})
             _assert(r.status_code == 400, f"坏链接应 400，实为 {r.status_code}")
-            c_out = TestClient(laser_app, client=("10.77.0.5", 44448))
+            c_out = TestClient(laser_app, base_url="https://testserver", client=("10.77.0.5", 44448))
             c_out.post("/auth/login", json={"token": TOKEN})
             r = c_out.get("/api/remote/qr",
                           params={"link": "http://192.168.1.10:8000/login?t=x"})
@@ -10733,9 +11112,192 @@ def _remote_cases() -> None:
 
         case("远程：配对二维码本机可生成 / 坏链接 400 / 外来 403")(remote_qr)
 
+        def remote_lease_and_file_write():
+            """上传/删除默认拒绝；电脑本机开 30 分钟租约后才放行。"""
+            from app.remote_policy import LEASE
+
+            c = TestClient(laser_app, base_url="https://testserver",
+                           client=("10.77.0.8", 44449))
+            c.post("/auth/login", json={"token": TOKEN})
+            LEASE.disable()
+            try:
+                r = c.post("/api/upload?name=lease-selftest.txt", content=b"x")
+                _assert(r.status_code == 403,
+                        f"未开租约时远程上传应 403，实为 {r.status_code}")
+                # 远程不能自己给自己开租约
+                r = c.post("/api/remote/lease", json={"enabled": True})
+                _assert(r.status_code == 403,
+                        f"远程开租约应 403，实为 {r.status_code}")
+                r = TestClient(laser_app).post(
+                    "/api/remote/lease", json={"enabled": True, "seconds": 60})
+                _assert(r.status_code == 200, f"本机开租约应 200，实为 {r.status_code}")
+                r = c.post("/api/upload?name=lease-selftest.txt", content=b"x")
+                _assert(r.status_code == 200,
+                        f"租约内远程上传应 200，实为 {r.status_code}")
+            finally:
+                LEASE.disable()
+                try:
+                    (CONFIG.read_dir / "lease-selftest.txt").unlink()
+                except OSError:
+                    pass
+
+        case("远程：文件写入默认拒绝，本机开租约后放行")(remote_lease_and_file_write)
+
+        def remote_safe_settings():
+            """远程可改交互开关，但不能夹带 Key/base_url。"""
+            old = CONFIG.wait_hint
+            c = TestClient(laser_app, base_url="https://testserver",
+                           client=("10.77.0.9", 44451))
+            c.post("/auth/login", json={"token": TOKEN})
+            try:
+                r = c.post("/api/settings/remote-safe",
+                           json={"wait_hint": not old})
+                _assert(r.status_code == 200,
+                        f"远程普通设置应 200，实为 {r.status_code}")
+                _assert(CONFIG.wait_hint is (not old), "远程普通设置没生效")
+                r = c.post("/api/settings/remote-safe",
+                           json={"wait_hint": True, "api_key": "sk-bad"})
+                _assert(r.status_code == 400,
+                        f"远程夹带 Key 应 400，实为 {r.status_code}")
+                # 远程改 base_url 不能指向回环/内网（防止拿电脑当 SSRF 跳板）。
+                from app.api.settings import _internal_host
+                from app.remote_policy import LEASE
+
+                _assert(not _internal_host("8.8.8.8"), "公网 IP 不该被当成内网")
+                _assert(_internal_host("2130706433"), "整数形式回环应被拒绝")
+                _assert(_internal_host("127.1"), "简写回环应被拒绝")
+                TestClient(laser_app).post(
+                    "/api/remote/lease", json={"enabled": True, "seconds": 60})
+                try:
+                    for bad in ("https://127.0.0.1:9/v1",
+                                "https://localhost:9/v1",
+                                "https://192.168.1.9/v1",
+                                "https://2130706433/v1",
+                                "https://127.1/v1"):
+                        r = c.post("/api/mobile/api",
+                                   json={"fields": ["base_url"], "base_url": bad})
+                        _assert(r.status_code == 400,
+                                f"远程内网地址应 400：{bad}，实为 {r.status_code}")
+                finally:
+                    LEASE.disable()
+                # 远程确认“覆盖文件”也必须先有租约；用一个假 session 验证
+                # 路由在调用 answer 之前就会 403。
+                from types import SimpleNamespace
+
+                from app import state as _st
+
+                rid = "selftest-overwrite-confirm"
+                _st.RUNS[rid] = SimpleNamespace(
+                    _confirm_id="cid", pending={"kind": "overwrite"},
+                    answer=lambda *a, **k: True)
+                try:
+                    r = c.post(f"/api/run/{rid}/confirm",
+                               json={"approved": True, "confirm_id": "cid"})
+                    _assert(r.status_code == 403,
+                            f"无租约远程确认覆盖应 403，实为 {r.status_code}")
+                finally:
+                    _st.RUNS.pop(rid, None)
+            finally:
+                object.__setattr__(CONFIG, "wait_hint", old)
+
+        case("远程：普通设置白名单（不碰 Key/base_url）")(remote_safe_settings)
+
+        def remote_plugin_confirm():
+            from app import remote_confirm
+
+            result = []
+            th = threading.Thread(
+                target=lambda: result.append(
+                    remote_confirm.request_action(
+                        "plugin.install", "测试插件", "仅用于自测", "10.77.0.11", 5)))
+            th.start()
+            try:
+                pending = []
+                for _ in range(50):
+                    pending = remote_confirm.pending()
+                    if pending:
+                        break
+                    time.sleep(0.02)
+                _assert(bool(pending), "确认队列没登记待确认动作")
+                _assert(remote_confirm.resolve(pending[0]["id"], True), "确认动作失败")
+                th.join(timeout=3)
+                _assert(result == [True], "电脑确认后远程动作没有放行")
+
+                # 异步版本不占线程池；确认后 future 要能唤醒。
+                import asyncio as _asyncio
+
+                async def _async_confirm():
+                    task = _asyncio.create_task(
+                        remote_confirm.request_action_async(
+                            "plugin.install", "异步确认", "用于自测", "10.77.0.12", 5))
+                    for _ in range(100):
+                        items = remote_confirm.pending()
+                        if items:
+                            remote_confirm.resolve(items[-1]["id"], True)
+                            break
+                        await _asyncio.sleep(0.02)
+                    return await task
+
+                _assert(_asyncio.run(_async_confirm()) is True,
+                        "异步确认队列没有放行")
+            finally:
+                remote_confirm.cancel_all()
+
+        case("远程：插件动作等待电脑确认（拒绝/超时路径可取消）")(remote_plugin_confirm)
+
+        def remote_status_and_tls():
+            from app.security.tls import ensure_tls_material
+
+            st = TestClient(laser_app).get("/api/remote/status")
+            _assert(st.status_code == 200, f"远程状态应 200，实为 {st.status_code}")
+            body = st.json()
+            for key in ("lan_url", "tailscale", "write", "tls_ready"):
+                _assert(key in body, f"远程状态缺 {key}")
+            with tempfile.TemporaryDirectory(prefix="laser-tls-selftest-") as d:
+                mat = ensure_tls_material(Path(d))
+                _assert(mat.cert_path.is_file() and mat.key_path.is_file()
+                        and mat.ca_path.is_file(), "自动 TLS 文件没生成")
+                _assert("127.0.0.1" in mat.names, "TLS SAN 缺 127.0.0.1")
+                _assert(len(mat.ca_fingerprint) == 64, "CA 指纹长度不对")
+                from app.security.tls import validate_material
+
+                ok, why = validate_material(mat.cert_path, mat.key_path)
+                _assert(ok, f"自动证书校验失败：{why}")
+                # 拿 CA 证书冒充 leaf：key/cert 不配对，必须被识别。
+                ok_bad, _ = validate_material(mat.ca_path, mat.key_path)
+                _assert(not ok_bad, "CA 证书 + leaf 私钥应校验失败")
+
+        case("远程：状态字段齐全 + 自动 TLS 证书可生成")(remote_status_and_tls)
+
+        def tailscale_parser():
+            from app import tailscale as ts
+
+            _assert(ts.url_for("pc.tail.test", 443) == "https://pc.tail.test",
+                    "Tailscale 443 URL 不对")
+            _assert(ts.url_for("pc.tail.test", 9443) == "https://pc.tail.test:9443",
+                    "Tailscale 非 443 URL 不对")
+            _assert(ts._pick_port("", (443, 9443)) == 443,
+                    "空 Serve 配置应优先 443")
+            real = ts._serve_json
+            ts._serve_json = lambda: {"Web": {
+                "pc.tail.test:9443": {"Handlers": {
+                    "/": {"Proxy": "http://127.0.0.1:8765"}}},
+                "other.tail.test:443": {"Handlers": {
+                    "/": {"Proxy": "http://127.0.0.1:9999"}}},
+            }}
+            try:
+                _assert(ts.find_target_mapping(8765) == ("pc.tail.test", 9443),
+                        "Serve JSON 精确映射解析不对")
+                _assert(ts.find_target_mapping(1234) is None,
+                        "不存在的 target 不该匹配")
+            finally:
+                ts._serve_json = real
+
+        case("Tailscale：URL 构造与端口/映射解析")(tailscale_parser)
+
         def remote_rate_limit():
             # 5 分钟内同来源连错 5 次 → 第 6 次 429（用独立 IP，别污染别人）
-            c = TestClient(laser_app, client=("10.77.0.3", 44446))
+            c = TestClient(laser_app, base_url="https://testserver", client=("10.77.0.3", 44446))
             for i in range(5):
                 _assert(c.post("/auth/login", json={"token": f"bad{i}"}).status_code == 401,
                         f"第 {i + 1} 次错码应 401")
@@ -10746,7 +11308,7 @@ def _remote_cases() -> None:
 
         # 换配对码 = 全员踢线：旧会话立刻失效
         def remote_rotate_kicks():
-            c = TestClient(laser_app, client=("10.77.0.4", 44447))
+            c = TestClient(laser_app, base_url="https://testserver", client=("10.77.0.4", 44447))
             c.post("/auth/login", json={"token": TOKEN})
             _assert(c.get("/api/settings").status_code == 200, "登录后应 200")
             apply_remote_settings(regenerate=True)
@@ -10781,6 +11343,7 @@ def _orchestrator_cases() -> None:
     from app.orchestrator import run_agent as orch_run_agent
 
     old_mock, old_arch, old_verify = CONFIG.mock, CONFIG.agent_arch, CONFIG.orch_verify
+    old_planner, old_worker = CONFIG.orch_planner_model, CONFIG.orch_worker_model
     object.__setattr__(CONFIG, "mock", True)
     object.__setattr__(CONFIG, "agent_arch", "classic")
     made: list[str] = []
@@ -10849,6 +11412,7 @@ def _orchestrator_cases() -> None:
                 registry = REG          # _prepare_replan_steps 只用到 self.registry
                 # 走 `prepare_extra_steps`（公开入口）时它内部会调私有实现，
                 # 这里把真实实现挂上去，替身只替换"有没有注册表"这一项。
+                visible_tool_names = lambda self: set(self.registry.names())
                 _prepare_replan_steps = Planner._prepare_replan_steps
 
             synth = Step(id="x-verify", title="复核", tool="render_report", args={})
@@ -11523,12 +12087,17 @@ def _orchestrator_cases() -> None:
         env_backup = ENV_PATH.read_bytes() if ENV_PATH.exists() else None
         try:
             def arch_roundtrip():
-                apply_orch_settings(agent_arch="orchestrator", orch_verify=False)
+                apply_orch_settings(agent_arch="orchestrator", orch_verify=False,
+                                    orch_planner_model="m-plan", orch_worker_model="m-work")
                 text = ENV_PATH.read_text(encoding="utf-8")
                 _assert(CONFIG.agent_arch == "orchestrator", "内存里的架构没切过去")
                 _assert(CONFIG.orch_verify is False, "复核开关没写进去")
+                _assert(CONFIG.orch_planner_model == "m-plan", "规划模型没热更新")
+                _assert(CONFIG.orch_worker_model == "m-work", "执行模型没热更新")
                 _assert("AGENT_ARCH=orchestrator" in text, "AGENT_ARCH 没落盘")
                 _assert("ORCH_VERIFY=0" in text, "ORCH_VERIFY 没落盘")
+                _assert("ORCH_PLANNER_MODEL=m-plan" in text, "规划模型没落盘")
+                _assert("ORCH_WORKER_MODEL=m-work" in text, "执行模型没落盘")
 
             case("多机器人：切换写入 .env 并热更新")(arch_roundtrip)
         finally:
@@ -11536,6 +12105,8 @@ def _orchestrator_cases() -> None:
                 ENV_PATH.write_bytes(env_backup)      # 字节级还原，不留测试痕迹
             object.__setattr__(CONFIG, "agent_arch", old_arch)
             object.__setattr__(CONFIG, "orch_verify", old_verify)
+            object.__setattr__(CONFIG, "orch_planner_model", old_planner)
+            object.__setattr__(CONFIG, "orch_worker_model", old_worker)
 
         # 接线：_run_thread 按 agent_arch 分流（真开一次运行线程入口）
         from app.api import runs as api_runs
@@ -11565,10 +12136,41 @@ def _orchestrator_cases() -> None:
             classic.finished and bool(cfin) and cfin[0]["status"] == "done"
             and not any(e.get("type") == "run_started" and e.get("arch") == "orchestrator"
                         for e in classic.history)))
+
+        # 规划/执行预检：同模型 + 串行网关必须在保存前被拦下；设置页必须有
+        # 两个折叠选择器（不能又退回一大段说明文字）。
+        def orch_model_check():
+            from app import model_check
+            from app.models import public as model_public
+
+            items = model_public(CONFIG).get("items") or []
+            assert items, "模型库没有可测的条目"
+            mid = items[0]["id"]
+            old_probe = model_check.probe_concurrency
+            model_check.probe_concurrency = lambda cfg: {
+                "ok": False, "verdict": "serial",
+                "detail": "两次请求排成了两倍时间（自测桩）",
+            }
+            try:
+                result = model_check.validate_orchestrator(
+                    CONFIG, mid, mid, probe=True)
+            finally:
+                model_check.probe_concurrency = old_probe
+            codes = [x["code"] for x in result["errors"]]
+            assert not result["ok"] and "SAME_MODEL_NO_CONCURRENCY" in codes, codes
+            html = (CONFIG.web_dir / "index.html").read_text(encoding="utf-8")
+            assert "sOrchPlannerBtn" in html and "sOrchWorkerBtn" in html
+            assert "orch-pick-menu" in html
+            return True
+
+        case("多机器人：同模型+串行网关在保存前报错，设置页有双选择器")(
+            lambda: _ok(orch_model_check()))
     finally:
         object.__setattr__(CONFIG, "mock", old_mock)
         object.__setattr__(CONFIG, "agent_arch", old_arch)
         object.__setattr__(CONFIG, "orch_verify", old_verify)
+        object.__setattr__(CONFIG, "orch_planner_model", old_planner)
+        object.__setattr__(CONFIG, "orch_worker_model", old_worker)
         # 自测产生的运行记录不留历史：与 [6] 同一条清理纪律
         for rid in made:
             for d in (CONFIG.runs_dir / rid, CONFIG.write_dir / rid):

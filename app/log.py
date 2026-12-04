@@ -40,7 +40,12 @@ from pathlib import Path
 
 # 错误信息里可能带完整 Key / Bearer token（模型的 401 常把 Key 回显出来）。
 # 日志会长期留在磁盘上，写之前统一抹掉；只影响日志，不影响界面/工具输出。
-_SECRET_RE = re.compile(r"(sk-[^\s,;'\"）)]{4,}|Bearer\s+[A-Za-z0-9._\-]{12,})")
+_SECRET_RE = re.compile(
+    r"(sk-[^\s,;'\"）)]{4,}"
+    r"|Bearer\s+[A-Za-z0-9._\-]{12,}"
+    r"|(?i:(?:REMOTE_TOKEN|(?:[A-Z0-9]+_)?API_KEY|(?:[A-Z0-9]+_)?TOKEN|SECRET|PASSWORD)\s*=\s*\S+)"
+    r"|(?<![A-Za-z0-9])[0-9a-fA-F]{32,}(?![A-Za-z0-9]))"
+)
 
 _LOCK = threading.Lock()
 _MAX_BYTES = 5 * 1024 * 1024      # 超过 5MB 转 .old（失败就算了，下次启动还能转）

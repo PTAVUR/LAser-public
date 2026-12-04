@@ -86,9 +86,20 @@ _STATE: dict = {
 # ──────────────────────────────────────────────────────────── 路径与发现
 
 def home() -> Path:
-    """Sub-LAser 仓库根目录。找不到就返回第一个候选（调用方据此报"缺什么"）。"""
+    """Sub-LAser 仓库根目录。找不到就返回第一个候选（调用方据此报"缺什么"）。
+
+    优先读运行中的 `CONFIG.local_ai_home`：设置页保存后会热更新它，只读
+    `os.getenv` 的话要重启程序才生效，用户会以为"填了没保存"。
+    """
     cands = []
-    raw = (os.getenv("LOCAL_AI_HOME") or "").strip()
+    raw = ""
+    try:
+        from .config import CONFIG
+
+        raw = str(getattr(CONFIG, "local_ai_home", "") or "").strip()
+    except Exception:  # noqa: BLE001 —— 配置没加载时退回环境变量
+        raw = ""
+    raw = raw or (os.getenv("LOCAL_AI_HOME") or "").strip()
     if raw:
         cands.append(Path(raw).expanduser())
     try:

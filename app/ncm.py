@@ -26,9 +26,11 @@ import re
 import shutil
 import struct
 import subprocess
+import threading
+import uuid
+from pathlib import Path
 
 from .childenv import clean_env
-from pathlib import Path
 
 MAGIC = b"CTENFDAM"
 CORE_KEY = bytes.fromhex("687A4852416D736F356B496E62617857")
@@ -257,38 +259,155 @@ def open_ncm(path: Path) -> dict:
             "prefix": prefix[:8].hex(" ")}
 
 
+def decode_to(path: Path, dst: Path, *, progress=None, cancel=None) -> dict:
+    """把 NCM 里的音频**原样**解到 dst（不转码），给预览/缓存用。
+
+    和 `unpack` 的区别：不按元数据起名、不碰封面、不转码，只负责解密。
+    输出名由调用方给（预览缓存按源文件指纹命名），因此同一个文件重复预览
+    不会在缓存目录里堆出 `(1)(2)`。
+    """
+    path = Path(path)
+    dst = Path(dst)
+    with path.open("rb") as f:
+        meta, pos, _cover, box = _read_meta(f)
+        fmt, _prefix = _peek(f, pos, box)
+        if not fmt:
+            # 同 unpack：个别客户端把封面长度写错，音频起点要就近扫一段。
+            for delta in range(-8, 4096):
+                cand = pos + delta
+                if cand < 0:
+                    continue
+                got, _ = _peek(f, cand, box)
+                if got:
+                    pos, fmt = cand, got
+                    break
+        if not fmt:
+            raise NcmError("解出来的数据不像任何已知音频（不是 FLAC/MP3/OGG/WAV）",
+                           hint="可能是更新的容器版本，或者文件本身不完整",
+                           code="UNKNOWN_AUDIO")
+        total = max(1, path.stat().st_size - pos)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        tmp = _tmp_name(dst, "dec")
+        written = 0
+        try:
+            with tmp.open("wb") as w:
+                f.seek(pos)
+                while True:
+                    if cancel is not None and cancel.is_set():
+                        raise NcmError("已取消", code="CANCELLED")
+                    buf = bytearray(f.read(CHUNK))
+                    if not buf:
+                        break
+                    _decrypt_chunk(buf, box)
+                    w.write(buf)
+                    written += len(buf)
+                    if progress is not None:
+                        progress(min(100.0, written / total * 100))
+            if cancel is not None and cancel.is_set():
+                raise NcmError("已取消", code="CANCELLED")
+            tmp.replace(dst)
+        except BaseException:
+            _unlink_quiet(tmp)
+            raise
+    return {"out": dst, "format": fmt, "meta": meta, "bytes": written}
+
+
 def _safe_name(text: str, fallback: str) -> str:
     name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", str(text or "")).strip(" .")
     return name[:120] or fallback
 
 
-def _free_path(p: Path) -> Path:
-    """不覆盖已有文件：占用了就加 (1)(2)…"""
-    if not p.exists():
-        return p
-    n = 1
-    while True:
-        cand = p.with_name(f"{p.stem} ({n}){p.suffix}")
-        if not cand.exists():
+def _tmp_name(target: Path, tag: str) -> Path:
+    """同目录唯一临时名：pid + 线程 id + uuid，两个实例/线程同时解同一首歌也不碰。
+
+    保留原扩展名（并放在最后）：ffmpeg 靠后缀判断封面/输出的容器格式。
+    """
+    return target.with_name(
+        f".{target.stem}.{os.getpid()}.{threading.get_ident()}."
+        f"{uuid.uuid4().hex[:8]}.{tag}{target.suffix}")
+
+
+def _unlink_quiet(path: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _claim_target(target: Path) -> Path:
+    """原子占一个最终文件名，返回已建好的空占位文件（绝不覆盖已有文件）。"""
+    def _make(p: Path) -> bool:
+        try:
+            with p.open("xb"):
+                pass
+            return True
+        except FileExistsError:
+            return False
+        except PermissionError:
+            if os.path.lexists(str(p)):
+                return False
+            raise
+        except IsADirectoryError:
+            return False
+        except OSError:
+            raise
+
+    if _make(target):
+        return target
+    for n in range(1, 1000):
+        cand = target.with_name(f"{target.stem} ({n}){target.suffix}")
+        if _make(cand):
             return cand
-        n += 1
+    raise NcmError("同名文件太多了，先清理输出目录再解",
+                   hint="这里不会覆盖任何已有文件", code="NAME_CONFLICT")
+
+
+def _ffmpeg_exe() -> str:
+    raw = (os.getenv("FFMPEG_EXE") or "").strip()
+    if raw and Path(raw).is_file():
+        return raw
+    return shutil.which("ffmpeg") or ""
 
 
 def _transcode(src: Path, dst: Path) -> None:
-    exe = shutil.which("ffmpeg")
+    """把 src 转成 FLAC 到 dst：先写唯一临时文件，成功后再原子替换。"""
+    exe = _ffmpeg_exe()
     if not exe:
         raise NcmError("要转成 FLAC 需要 ffmpeg，但没找到它",
                        hint="把 ffmpeg 放 PATH 里，或者 target 选 keep 直接拿原始格式",
                        code="NO_FFMPEG")
-    proc = subprocess.run(
-        [exe, "-y", "-loglevel", "error", "-i", str(src), "-c:a", "flac", str(dst)],
-        capture_output=True, timeout=600, env=clean_env())
-    if proc.returncode != 0 or not dst.is_file():
-        tail = (proc.stderr or b"").decode("utf-8", "replace").strip().splitlines()[-1:]
-        dst.unlink(missing_ok=True)          # 半截产物留着只会让人以为是好的
-        raise NcmError("ffmpeg 转码失败：" + (tail[0] if tail else f"exit {proc.returncode}"),
-                       hint="target 选 keep 可以直接拿里面原有的格式",
-                       code="TRANSCODE")
+    tmp = _tmp_name(dst, "flac")
+    try:
+        try:
+            proc = subprocess.run(
+                [exe, "-y", "-loglevel", "error", "-i", str(src),
+                 "-c:a", "flac", str(tmp)],
+                capture_output=True, timeout=600, env=clean_env(),
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except subprocess.TimeoutExpired as e:
+            raise NcmError("ffmpeg 转码超时（600 秒），已终止并清理半成品",
+                           hint="target 选 keep 可以直接拿里面原有的格式",
+                           code="TRANSCODE_TIMEOUT") from e
+        except OSError as e:
+            raise NcmError(f"ffmpeg 启动失败：{e}",
+                           hint="检查 FFMPEG_EXE 或 PATH 里的 ffmpeg 是否可用",
+                           code="NO_FFMPEG") from e
+        try:
+            size = tmp.stat().st_size if tmp.is_file() else 0
+        except OSError:
+            size = 0
+        if proc.returncode != 0 or size <= 0:
+            tail = (proc.stderr or b"").decode("utf-8", "replace").strip().splitlines()[-1:]
+            raise NcmError("ffmpeg 转码失败：" + (tail[0] if tail else f"exit {proc.returncode}"),
+                           hint="target 选 keep 可以直接拿里面原有的格式",
+                           code="TRANSCODE")
+        try:
+            os.replace(tmp, dst)
+        except OSError as e:
+            raise NcmError(f"转码结果改名失败：{e}", code="TRANSCODE") from e
+    finally:
+        # 成功时 tmp 已被 replace 走；失败/超时/被打断时这里清掉半成品。
+        _unlink_quiet(tmp)
 
 
 def _attach_cover(media: Path, cover: bytes) -> str:
@@ -297,28 +416,36 @@ def _attach_cover(media: Path, cover: bytes) -> str:
     只对**转码产物**做：`keep` 承诺的是"和里面那份音频逐字节一致"，
     往里塞封面就破坏了这个承诺。失败不算错误 —— 音频是对的，少张图而已。
     """
-    exe = shutil.which("ffmpeg")
+    exe = _ffmpeg_exe()
     if not exe or not cover or len(cover) < 64:
         return ""
-    tmp_dir = media.parent
-    pic = tmp_dir / f".{media.stem}.cover.jpg"
-    tmp_out = tmp_dir / f".{media.stem}.cover{media.suffix}"
-    pic.write_bytes(cover)
+    pic = _tmp_name(media.with_suffix(".jpg"), "cover")
+    tmp_out = _tmp_name(media, "coverout")
     try:
-        proc = subprocess.run(
-            [exe, "-y", "-loglevel", "error", "-i", str(media), "-i", str(pic),
-             "-map", "0:a", "-map", "1", "-c", "copy",
-             "-disposition:v", "attached_pic",
-             "-metadata:s:v", "title=Album cover",
-             "-metadata:s:v", "comment=Cover (front)", str(tmp_out)],
-            capture_output=True, timeout=600, env=clean_env())
+        pic.write_bytes(cover)
+        try:
+            proc = subprocess.run(
+                [exe, "-y", "-loglevel", "error", "-i", str(media), "-i", str(pic),
+                 "-map", "0:a", "-map", "1", "-c", "copy",
+                 "-disposition:v", "attached_pic",
+                 "-metadata:s:v", "title=Album cover",
+                 "-metadata:s:v", "comment=Cover (front)", str(tmp_out)],
+                capture_output=True, timeout=600, env=clean_env(),
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except (subprocess.TimeoutExpired, OSError):
+            return ""
         if proc.returncode != 0 or not tmp_out.is_file():
             return ""
-        tmp_out.replace(media)
+        try:
+            os.replace(tmp_out, media)
+        except OSError:
+            return ""
         return f"已把封面（{len(cover) // 1024} KB）嵌进去"
+    except OSError:
+        return ""
     finally:
-        pic.unlink(missing_ok=True)
-        tmp_out.unlink(missing_ok=True)
+        _unlink_quiet(pic)
+        _unlink_quiet(tmp_out)
 
 
 def unpack(path: Path, out_dir: Path, target: str = "keep") -> dict:
@@ -369,53 +496,73 @@ def unpack(path: Path, out_dir: Path, target: str = "keep") -> dict:
         stem = _safe_name(f"{artist_name} - {base}" if artist_name else base, path.stem)
 
         want = "flac" if want_raw == "flac" else fmt
-        # 成品名按**目标格式**定，别让目录里已有的 mp3 把 flac 挤成 `(1).flac`
-        final = _free_path(out_dir / f"{stem}.{want}")
-        out = final
-
-        # 要转码时先落到临时文件：直接把 mp3 写成成品再转，
-        # 会留下一个用户没要的 mp3（第二次跑还会多出 `(1).mp3`）。
-        # 名字里带 pid：两个实例同时解同一首歌，共用一个 .tmp 会互相删。
-        if want != fmt:
-            out = out_dir / f".{stem}.{fmt}.{os.getpid()}.tmp"
-        out.parent.mkdir(parents=True, exist_ok=True)
-
-        with out.open("wb") as w:
-            f.seek(pos)
-            while True:
-                buf = bytearray(f.read(CHUNK))
-                if not buf:
-                    break
-                _decrypt_chunk(buf, box)
-                w.write(buf)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        # **任何模式都先写唯一临时文件**：keep 模式也一样。直接写成品时，
+        # 同名并发/中途失败会留下半截音频，或被另一个进程覆盖。
+        raw_tmp = _tmp_name(out_dir / f"{stem}.{fmt}", "raw")
+        try:
+            with raw_tmp.open("wb") as w:
+                f.seek(pos)
+                while True:
+                    buf = bytearray(f.read(CHUNK))
+                    if not buf:
+                        break
+                    _decrypt_chunk(buf, box)
+                    w.write(buf)
+        except BaseException:
+            _unlink_quiet(raw_tmp)
+            raise
 
     transcoded = False
-    if want != fmt:
-        try:
-            _transcode(out, final)
-        except NcmError as e:
-            # 转码失败时**不能**把已经解好的音频删掉 —— 原来的 finally 无条件 unlink，
-            # 于是"真音频没了 + 一个半截 flac"。这里删掉半成品，把原件改成正式名字留下。
-            final.unlink(missing_ok=True)
-            keep = _free_path(out_dir / f"{stem}.{fmt}")
+    out = raw_tmp
+    try:
+        if want != fmt:
+            final = _claim_target(out_dir / f"{stem}.{want}")
             try:
-                if keep != out:
-                    out.replace(keep)
+                _transcode(raw_tmp, final)
+            except NcmError as e:
+                # 转码失败时**不能**把已经解好的音频删掉。
+                # 删掉空占位和半截 flac，把原始音频原子改名成正式文件留下。
+                _unlink_quiet(final)
+                try:
+                    keep = _claim_target(out_dir / f"{stem}.{fmt}")
+                except NcmError:
+                    keep = raw_tmp
+                    raw_tmp = None
+                else:
+                    try:
+                        os.replace(raw_tmp, keep)
+                        raw_tmp = None
+                    except OSError:
+                        _unlink_quiet(keep)
+                        keep = raw_tmp
+                        raw_tmp = None
+                notes.append(f"要 {want.upper()} 但转码失败（{e.message}）；"
+                             f"原始 {fmt.upper()} 已保留：{keep.name}")
+                return {"out": keep, "format": fmt, "source_format": fmt, "meta": meta,
+                        "cover": cover, "transcoded": False, "degraded": True,
+                        "notes": notes}
+            _unlink_quiet(raw_tmp)              # 中间那份原始音频不留在成品目录
+            raw_tmp = None
+            out = final
+            transcoded = True
+            notes.append(f"里面是 {fmt.upper()}，按要求转成了 {want.upper()}（有损转无损，音质不会变好）")
+            if cover:
+                note = _attach_cover(final, cover)
+                if note:
+                    notes.append(note)
+        else:
+            final = _claim_target(out_dir / f"{stem}.{fmt}")
+            try:
+                os.replace(raw_tmp, final)
             except OSError:
-                keep = out      # 改不了名就如实报临时文件名，别谎报成 keep
-            notes.append(f"要 {want.upper()} 但转码失败（{e.message}）；"
-                         f"原始 {fmt.upper()} 已保留：{keep.name}")
-            return {"out": keep, "format": fmt, "source_format": fmt, "meta": meta,
-                    "cover": cover, "transcoded": False, "degraded": True,
-                    "notes": notes}
-        out.unlink(missing_ok=True)         # 中间那个 mp3 不留在成品目录里
-        out = final
-        transcoded = True
-        notes.append(f"里面是 {fmt.upper()}，按要求转成了 {want.upper()}（有损转无损，音质不会变好）")
-        if cover:
-            note = _attach_cover(final, cover)
-            if note:
-                notes.append(note)
+                _unlink_quiet(final)
+                raise
+            raw_tmp = None
+            out = final
+    finally:
+        if raw_tmp is not None:
+            _unlink_quiet(raw_tmp)
 
     return {"out": out, "format": fmt if not transcoded else want,
             "source_format": fmt, "meta": meta, "cover": cover,

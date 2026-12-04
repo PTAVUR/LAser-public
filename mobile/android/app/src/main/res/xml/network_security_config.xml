@@ -1,7 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 局域网直连是 http（Tailscale Serve 才是 https）：
-     允许明文流量，安全由「远程访问配对码 + 会话 Cookie」那层兜住。
-     不拨号公网、只连自己电脑的私网地址，见 docs/REMOTE.md。 -->
+<!-- 远程连接只接受 HTTPS（Java 连接卡片会拒绝 http 配对链接）：
+     - LAN 直连用程序自动生成的本地 CA，用户首次安装一次（App 内提供下载入口）；
+     - Tailscale 用系统受信证书。
+     这里仍允许明文流量，是为了「本机对话」能连用户自己的 http 网关
+     （Ollama / 校内 vLLM 等）；远程 WebView 不会用 http 地址。 -->
 <network-security-config>
-    <base-config cleartextTrafficPermitted="true" />
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+            <certificates src="user" />
+        </trust-anchors>
+    </base-config>
 </network-security-config>

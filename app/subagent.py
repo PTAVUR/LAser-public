@@ -82,7 +82,37 @@ def sub_config(cfg: Config) -> Config:
     不清的话 SUB_API_KEY 没填时会走主 AI 的备用 Key，看起来正常、实则是另一把。
     """
     key, base, model = cfg.sub_credentials()
-    return replace(cfg, api_key=key, fallback_api_key="", base_url=base, model=model)
+    extra = {}
+    # SUB_MODEL 换成另一条模型时，窗口不能沿用主模型的：deepseek 128K →
+    # gemini 1M 会让圆环和压缩阈值全算错。只有明确另配了模型才重算；
+    # 留空 = 继承主模型，继续用主配置已经解析好的窗口。
+    if (getattr(cfg, "sub_model", "") or "").strip():
+        from .context_window import resolve_limit
+
+        extra["context_window"] = resolve_limit(
+            0, model, getattr(cfg, "context_window", 0))[0]
+    return replace(cfg, api_key=key, fallback_api_key="", base_url=base,
+                   model=model, **extra)
+
+
+def _refresh_write(ctx: ToolContext) -> bool:
+    """子任务/批量开始前重新确认写入租约。
+
+    运行开始时 `ctx.allow_write` 只是快照；远程用户可能在跑的过程中才点
+    「开启 30 分钟临时写入」。子任务在后台跑，不能一直拿着过期值 ——
+    开跑前再问一次租约；本地运行本来就是 True，不产生额外开销。
+    """
+    try:
+        from .remote_policy import LEASE
+
+        if getattr(ctx, "remote", False):
+            # 远程运行必须双向同步：租约过期后要立刻收回写权限。
+            ctx.allow_write = LEASE.active()
+        elif not getattr(ctx, "allow_write", True) and LEASE.active():
+            ctx.allow_write = True
+    except Exception:  # noqa: BLE001 —— 远程模块不可用就保持原值
+        pass
+    return bool(getattr(ctx, "allow_write", False))
 
 
 def _brief(step: Step, tool: str, args: dict[str, Any], hints: list[str] | None) -> str:
@@ -137,7 +167,9 @@ def _ask(
     try:
         # retries=1：从 AI 是并行跑的一环，卡住比失败更糟 —— 宁可这一次交回失败，
         # 让主 AI 的重规划接手。
-        raw = llm.chat_json(SUB_SYSTEM, user, retries=1)
+        # 自救不能等满 LLM_TIMEOUT（默认 900 秒）；给一个短上限，失败就交回
+        # 主流程重规划，避免一个失败步拖住整批并行。
+        raw = llm.chat_json(SUB_SYSTEM, user, retries=1, timeout=45)
     except LLMError:
         return None
     except Exception:  # noqa: BLE001 —— 从 AI 出任何问题都不该把主流程带崩
@@ -168,6 +200,7 @@ def run_step(
     attempts = 0
     fixed = False
     note = ""
+    _refresh_write(ctx)
     # 默认只允许"非 spawn / 非联网 / 非要确认"的工具；批内自救不能绕过
     # 主循环的授权和确认槽位。
     allowed = fixable_tools(registry) if only is None else set(only)
@@ -221,8 +254,6 @@ def run_step(
 # 只有后者能让**模型调用**并行起来 —— 这是唯一能真正压掉时间的地方：
 # 实测 3 个模型调用并行 29.5s → 6.1s（0.21x），而单纯并行工具只有 -22%。
 # ─────────────────────────────────────────────────────────────
-
-_SUB_MAX_STEPS = 4          # 子任务最多拆几步：再多的活主 AI 自己干更划算
 
 # 子智能体优先用这几个。**清单越长模型越犹豫** —— 实测给 12 个工具时，
 # 模型会把几千个 token 全花在"该用哪个工具"上（单次 213 秒、输出 0 字）。
@@ -296,7 +327,11 @@ def run_sub_task(goal: str, hint: str, ctx: ToolContext, registry: ToolRegistry,
         return ToolResult(ok=False, error_code="NO_TOOLS", error="手上没有可用的工具")
 
     spec_tools = registry.openai_tools(only=set(names))
-    budget = float(getattr(cfg, "sub_timeout", 75.0) or 0)
+    # SUB_TIMEOUT 是**整个子任务**的总预算，不是每一轮各等一次。
+    # 以前每轮都传同一个 budget，最坏 3 轮 × 75 秒 = 225 秒，和配置说明不符。
+    budget = max(0.0, float(getattr(cfg, "sub_timeout", 75.0) or 0))
+    deadline = (time.monotonic() + budget) if budget > 0 else 0.0
+    _refresh_write(ctx)
     messages: list[dict] = [
         {"role": "system", "content": SUB_AGENT_SYSTEM},
         {"role": "user", "content": goal + (f"\n（提示：{hint}）" if hint else "")},
@@ -312,16 +347,25 @@ def run_sub_task(goal: str, hint: str, ctx: ToolContext, registry: ToolRegistry,
         if ctx.cancelled():
             return ToolResult(ok=False, error_code="USER_CANCELLED",
                               error="你点了停止，子任务已中断")
+        _refresh_write(ctx)
+        remaining = (deadline - time.monotonic()) if deadline else 0.0
+        if deadline and remaining <= 0:
+            return ToolResult(
+                ok=False, error_code="SUB_TIMEOUT",
+                error=f"子任务总用时超过 {budget:.0f} 秒，已放弃（超时熔断）。"
+                      "这件事改由主 AI 用普通步骤自己做即可，不要再拆")
+        wait_s = remaining if deadline else budget
         try:
             msg = _call_with_timeout(
-                lambda: llm.chat_tools(messages, spec_tools), budget)
+                lambda: llm.chat_tools(messages, spec_tools, timeout=wait_s),
+                wait_s)
         except Exception as e:  # noqa: BLE001 —— 子任务失败不该带走整个运行
             return ToolResult(ok=False, error_code="SUB_FAILED",
                               error=f"子智能体调用失败：{type(e).__name__}: {e}")
         if msg is _TIMEOUT:
             return ToolResult(
                 ok=False, error_code="SUB_TIMEOUT",
-                error=f"子智能体想了 {budget:.0f} 秒还没给出方案，已放弃（超时熔断）。"
+                error=f"子任务总用时超过 {budget:.0f} 秒还没给出方案，已放弃（超时熔断）。"
                       "这件事改由主 AI 用普通步骤自己做即可，不要再拆")
 
         calls = list(getattr(msg, "tool_calls", None) or [])

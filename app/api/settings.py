@@ -1,24 +1,32 @@
-"""`/api/settings` 相关路由。"""
+﻿"""`/api/settings` 相关路由。"""
 from __future__ import annotations
 
-import threading
-import time
+import ipaddress
+import socket
+import urllib.parse
 from dataclasses import replace
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
+from starlette.concurrency import run_in_threadpool
 
-from .. import state
-from ..config import (CONFIG, DEFAULT_READ_DIR, DEFAULT_WRITE_DIR, WorkspaceError,
-                      apply_network, apply_orch_settings, apply_parallel_settings,
-                      apply_settings, apply_splash_settings, apply_workspace)
+from .remote import desktop_ok
+
+from .. import log, state
+from ..remote_policy import LEASE
+from ..config import (CONFIG, CUSTOM_PROMPT_MAX, DEFAULT_READ_DIR, DEFAULT_WRITE_DIR,
+                      WorkspaceError, apply_custom_prompt, apply_network,
+                      apply_orch_settings, apply_parallel_settings, apply_settings,
+                      apply_splash_settings, apply_ui_settings, apply_workspace)
 from ..llm import LLM, LLMError
+from ..model_check import format_issues, probe_concurrency, validate_orchestrator
+from ..models import ModelError
+from ..models import activate as model_activate
+from ..models import public as model_public
+from ..remote_policy import audit
 from ..subagent import sub_config
 
 router = APIRouter()
 from .skills import _count_files
-
-
-_CONCURRENCY_LOCK = threading.Lock()
 
 
 @router.get("/api/settings")
@@ -30,6 +38,91 @@ def get_settings():
 # ── 手机端 API 配置（用户明确要求手机可自填，并选择同步哪些字段）──
 # 只允许 base_url / model / api_key 这三项；手机不能改工作区/插件等。
 _MOBILE_API_FIELDS = {"base_url", "model", "api_key"}
+
+
+def _url_host(value: str) -> str:
+    try:
+        return (urllib.parse.urlsplit(value).hostname or "").lower().rstrip(".")
+    except ValueError:
+        return ""
+
+
+def _url_origin(value: str) -> tuple[str, str, int]:
+    """规范化 origin：scheme + host + 显式端口。只比较 host 会漏掉换端口。"""
+    try:
+        p = urllib.parse.urlsplit(value)
+    except ValueError:
+        return ("", "", 0)
+    scheme = (p.scheme or "").lower()
+    host = (p.hostname or "").lower().rstrip(".")
+    try:
+        port = p.port
+    except ValueError:
+        port = None
+    if not port:
+        port = 443 if scheme == "https" else 80
+    return (scheme, host, port)
+
+
+def _internal_host(host: str) -> bool:
+    """接口地址是否指向本机/内网。
+
+    远程改 base_url 等于让电脑按攻击者指定的地址发请求（还可能带上刚
+    填的 Key），必须挡住回环、私网、链路本地和常见的本地域名。已经在用
+    的内网地址保持原样不拦：用户可能只是在手机上把路径/端口改回来。
+    """
+    if not host:
+        return True
+    if host in {"localhost", "localhost.localdomain", "ip6-localhost"}:
+        return True
+    if host.endswith(".localhost"):
+        return True
+    for suffix in (".local", ".internal", ".home.arpa", ".lan"):
+        if host.endswith(suffix):
+            return True
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        # inet_aton 风格（2130706433 / 127.1 / 0x7f000001）不是合法
+        # ipaddress 字符串，但系统解析器可能当回环处理，一并按内网拒绝。
+        labels = host.split(".")
+        if all(x.isdigit() for x in labels if x):
+            return True
+        if host.startswith("0x") or any(x.startswith("0x") for x in labels):
+            return True
+        return False
+    return not addr.is_global
+
+
+def _resolves_private(host: str) -> bool:
+    """DNS 解析后再判一次：`evil.example -> 127.0.0.1` 不能靠字面 host 绕过。
+
+    DNS rebinding 仍有时间窗，但远程改 base_url 这种一次性操作先把
+    明显指向内网的解析结果挡住，比只看字符串强。
+    """
+    if not host:
+        return True
+    try:
+        infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
+    except OSError:
+        return True            # 解析不了就不让远程改，失败关闭
+    for info in infos:
+        try:
+            addr = ipaddress.ip_address(info[4][0])
+        except ValueError:
+            return True
+        if not addr.is_global:
+            return True
+    return False
+
+
+def _clean_prompt(value) -> str:
+    if not isinstance(value, str):
+        raise HTTPException(400, "个性化提示词必须是文本")
+    text = value.strip()
+    if len(text) > CUSTOM_PROMPT_MAX:
+        raise HTTPException(400, f"个性化提示词最多 {CUSTOM_PROMPT_MAX} 个字符")
+    return text
 
 
 @router.get("/api/mobile/api")
@@ -45,11 +138,13 @@ def mobile_api_get():
 
 
 @router.post("/api/mobile/api")
-def mobile_api_set(payload: dict):
+async def mobile_api_set(payload: dict, request: Request):
     """手机保存 API 配置；fields 里勾了哪几项就只改哪几项。
 
     这是唯一一处允许远程写 API 配置的入口（由用户明确要求）：
     仍然要求已登录的远程会话；不改其它设置，也不会把完整 Key 回传。
+    安全约束：远程把 base_url 换到新地址时，如果这次没有一起提交新 Key，
+    旧 Key 会被清掉 —— 否则下一轮会把原 Key 发到新地址。
     """
     raw_fields = payload.get("fields")
     if not isinstance(raw_fields, list):
@@ -58,16 +153,36 @@ def mobile_api_set(payload: dict):
     unknown = fields - _MOBILE_API_FIELDS
     if unknown:
         raise HTTPException(400, "不支持的字段：" + "、".join(sorted(unknown)))
+    if (not desktop_ok(request)
+            and ({"base_url", "api_key"} & fields)
+            and not LEASE.active()):
+        raise HTTPException(
+            403, "远程修改接口地址/Key 需要先在电脑开启 30 分钟临时写入。")
 
     base = str(payload.get("base_url") or "").strip()
     model = str(payload.get("model") or "").strip()
     key = str(payload.get("api_key") or "").strip()
+    remote = not desktop_ok(request)
+    base_changed = bool(
+        "base_url" in fields
+        and _url_origin(base) != _url_origin(CONFIG.base_url))
 
     if "base_url" in fields:
         if not base or not (base.startswith("http://") or base.startswith("https://")):
             raise HTTPException(400, "接口地址要以 http:// 或 https:// 开头")
+        if remote and not base.startswith("https://"):
+            raise HTTPException(400, "远程修改接口地址必须使用 HTTPS")
         if len(base) > 300:
             raise HTTPException(400, "接口地址太长")
+        if remote and base_changed:
+            new_host = _url_host(base)
+            private = await run_in_threadpool(_resolves_private, new_host)
+            if _internal_host(new_host) or private:
+                raise HTTPException(
+                    400, "远程不能把接口地址改到本机或内网；请到电脑「设置 → 模型」里修改。")
+            if "api_key" not in fields:
+                # 不换 Key 只换地址时，备用 Key/从 AI Key 仍会被带到新地址。
+                raise HTTPException(400, "远程更换接口地址时必须同时提交新的 API Key。")
     if "model" in fields:
         if not model:
             raise HTTPException(400, "模型名不能为空")
@@ -76,14 +191,84 @@ def mobile_api_set(payload: dict):
     if "api_key" in fields and not key:
         raise HTTPException(400, "勾选了同步 Key，但 Key 输入框是空的")
 
+    if remote and (("api_key" in fields) or base_changed):
+        # Key 或接口主机变化等于把后续模型请求改道；租约只能证明“现在允许写”，
+        # 仍要在电脑上确认一次，避免丢失手机静默改 .env。
+        from .. import remote_confirm
+
+        if remote_confirm.too_many_pending():
+            raise HTTPException(429, "待确认的远程动作太多，请先在电脑上处理。")
+        peer = request.client.host if request.client else ""
+        ok = await remote_confirm.request_action_async(
+            "api.config", "远程修改模型接口/Key",
+            f"地址：{base or CONFIG.base_url}；{'包含新 Key' if 'api_key' in fields else '不改 Key'}",
+            peer)
+        audit("remote.api.config", bool(ok), peer=peer,
+              path="/api/mobile/api",
+              detail="base_url" if "base_url" in fields else "api_key")
+        if not ok or not LEASE.active():
+            raise HTTPException(403, "电脑端没有确认、确认期间租约已过期，或 60 秒内未响应；配置未修改。")
+
     if fields:
-        apply_settings(
-            api_key=key if "api_key" in fields else CONFIG.own_key(),
+        # 远程改 base_url 且没有同时提交新 Key：旧 Key 不能再沿用到新地址。
+        # 本机（桌面/自测）保持原来的“留空不改 Key”行为。
+        clear_key = bool(remote and base_changed and "api_key" not in fields)
+        await run_in_threadpool(
+            apply_settings,
+            api_key=key if "api_key" in fields else ("" if clear_key else CONFIG.own_key()),
             base_url=base if "base_url" in fields else CONFIG.base_url,
             model=model if "model" in fields else CONFIG.model,
             mock=False,
         )
+        if remote and base_changed:
+            # 从 AI 的 Key 也绑在旧地址上；换地址必须清掉，不能让并行/多机器人
+            # 继续把 SUB_API_KEY 发到新网关。用户需要重新配置从 AI 凭据。
+            from ..config import apply_parallel_settings
+            await run_in_threadpool(
+                apply_parallel_settings, None, None, "", "", "", None, None, None)
+        if clear_key:
+            return {**mobile_api_get(), "key_cleared": True}
     return mobile_api_get()
+
+
+# ── 个性化提示词：电脑设置页 + 手机同步 ─────────────────────────────
+# 手机只能通过这个口读写"提示词"这一项；其它设置仍然只允许本机改。
+# 电脑端关掉同步后，手机推上来的内容不落盘，避免"我明明关了同步"还被覆盖。
+
+@router.get("/api/settings/prompt")
+def prompt_get():
+    return {"prompt": CONFIG.custom_prompt, "sync": CONFIG.custom_prompt_sync}
+
+
+@router.post("/api/settings/prompt")
+def prompt_set(payload: dict):
+    prompt = _clean_prompt(payload.get("prompt", ""))
+    sync = payload.get("sync")
+    try:
+        apply_custom_prompt(prompt, None if sync is None else bool(sync))
+    except (OSError, ValueError) as e:
+        raise HTTPException(500, f"保存个性化提示词失败：{e}") from e
+    return {"ok": True, "prompt": CONFIG.custom_prompt,
+            "sync": CONFIG.custom_prompt_sync}
+
+
+@router.get("/api/mobile/prompt")
+def mobile_prompt_get():
+    return {"prompt": CONFIG.custom_prompt, "sync": CONFIG.custom_prompt_sync}
+
+
+@router.post("/api/mobile/prompt")
+def mobile_prompt_set(payload: dict):
+    if not CONFIG.custom_prompt_sync:
+        return {"ok": False, "sync": False,
+                "error": "电脑端已关闭提示词同步",
+                "prompt": CONFIG.custom_prompt}
+    prompt = _clean_prompt(payload.get("prompt", ""))
+    try:
+        apply_custom_prompt(prompt, True)
+    except (OSError, ValueError) as e:
+        raise HTTPException(500, f"保存个性化提示词失败：{e}") from e
+    return {"ok": True, "prompt": CONFIG.custom_prompt, "sync": True}
 
 
 # ── 本地小模型（Sub-LAser）──────────────────────────────────────────
@@ -185,6 +370,9 @@ def save_local_ai(payload: dict):
     be = payload.get("backend")
     if be is not None and str(be).strip().lower() not in ("auto", "ollama", "service"):
         raise HTTPException(400, "backend 只能是 auto / ollama / service")
+    home = payload.get("home")
+    if home is not None and not isinstance(home, str):
+        raise HTTPException(400, "home 必须是字符串路径")
 
     enabled = payload.get("enabled")
     was_enabled = CONFIG.local_ai
@@ -203,6 +391,7 @@ def save_local_ai(payload: dict):
             ollama_model=payload.get("ollama_model"),
             autostart=payload.get("autostart"),
             keep_alive=payload.get("keep_alive"),
+            home=home,
         )
     except (OSError, ValueError) as e:
         raise HTTPException(500, f"写入配置失败（{CONFIG.env_path}）：{e}") from e
@@ -329,6 +518,78 @@ def save_settings(payload: dict):
     return {"ok": True, **CONFIG.public(), "models": models}
 
 
+@router.post("/api/settings/remote-safe")
+def save_remote_safe(payload: dict, request: Request):
+    """远程普通设置：只允许交互开关和“选择已有模型”。
+
+    API Key / base_url / 模型库增删改仍然走本机；这里不接受这些字段，
+    即使前端误传也不会落盘。
+    """
+    allowed = {"wait_hint", "wait_hint_music", "fx_scroll", "fx_overshoot",
+               "notify_sound", "model_id"}
+    unknown = set(payload or {}) - allowed
+    if unknown:
+        raise HTTPException(400, "远程设置不支持字段：" + "、".join(sorted(unknown)))
+    flags = {}
+    for key in ("wait_hint", "wait_hint_music", "fx_scroll",
+                "fx_overshoot", "notify_sound"):
+        if key in (payload or {}):
+            value = payload.get(key)
+            if value is not None and not isinstance(value, bool):
+                raise HTTPException(400, f"{key} 必须是布尔值")
+            flags[key] = value
+    model_id = str((payload or {}).get("model_id") or "").strip()
+    old_model_id = ""
+    old_llm = (CONFIG.own_key(), CONFIG.base_url, CONFIG.model, CONFIG.mock)
+    old_flags = {k: getattr(CONFIG, k) for k in flags if flags[k] is not None}
+    applied_flags = False
+    try:
+        if model_id:
+            data = model_public(CONFIG)
+            item = next((x for x in data["items"] if x["id"] == model_id), None)
+            if item is None:
+                raise HTTPException(400, "模型库里没有这一条")
+            if item.get("is_plugin"):
+                raise HTTPException(400, "插件提供的模型不能从远程切换")
+            if (not desktop_ok(request) and not LEASE.active()
+                    and (item.get("base_url") != CONFIG.base_url
+                         or item.get("model") != CONFIG.model)):
+                raise HTTPException(
+                    403, "远程切换不同网关/模型的条目需要电脑开启 30 分钟临时写入。")
+            old_model_id = str(data.get("active") or "")
+        # 这两个写入各自是原子的，但合在一起不是。先确定模型合法，再写；
+        # 后一步失败就把前一步回滚，避免“开关改了、模型没换”这种半套配置。
+        apply_ui_settings(**flags)
+        applied_flags = True
+        if model_id:
+            model_activate(CONFIG, model_id)
+    except HTTPException:
+        raise
+    except (OSError, ValueError, ModelError) as e:
+        if model_id:
+            try:
+                if old_model_id:
+                    model_activate(CONFIG, old_model_id)
+                else:
+                    from ..config import apply_settings
+
+                    apply_settings(old_llm[0], old_llm[1], old_llm[2],
+                                   mock=bool(old_llm[3]))
+            except Exception:  # noqa: BLE001 —— 回滚失败也报原始错误
+                pass
+        if applied_flags:
+            try:
+                apply_ui_settings(**old_flags)
+            except Exception:  # noqa: BLE001
+                pass
+        raise HTTPException(500, f"保存远程设置失败：{e}") from e
+    audit("remote.settings.safe", True,
+          peer=request.client.host if request.client else "",
+          path="/api/settings/remote-safe",
+          detail="model=" + (model_id or "unchanged"))
+    return {"ok": True, **CONFIG.public(), "models": model_public(CONFIG)}
+
+
 @router.post("/api/settings/network")
 def save_network(payload: dict):
     """联网策略：ask（每次问）/ always（不再问）/ never（禁止）。
@@ -376,26 +637,48 @@ def save_parallel(payload: dict):
 
 @router.post("/api/settings/orchestrator")
 def save_orchestrator(payload: dict):
-    """多机器人（Orchestrator 式分工）：架构开关 + 复核开关。
+    """多机器人（Orchestrator 式分工）：架构、复核、规划/执行模型。
 
     字段缺省 = 这次不改（与 /api/settings/parallel 同一套约定）。
-    切换**只影响下一轮**：正在跑的那一轮用的是启动那一刻的配置快照。
-    执行模型不在这里配 —— 它就是「多智能体」里从 AI 的那套 SUB_* 凭据，
-    两处共用一套，免得出现"两个输入框各指一个模型"的歧义。
+    切到 orchestrator 时先预检：模型还在不在、有没有 Key、同模型时网关能不能并发。
+    预检不过**不落盘**，错误里带 `[CODE]`，修错助手可以按码定位。
     """
     arch = payload.get("agent_arch")
     if arch is not None and str(arch).strip().lower() not in ("classic", "orchestrator"):
         raise HTTPException(400, "agent_arch 只能是 classic 或 orchestrator")
+    arch_val = (CONFIG.agent_arch if arch is None else str(arch).strip().lower())
+    planner = (CONFIG.orch_planner_model if "orch_planner_model" not in payload
+               else str(payload.get("orch_planner_model") or "").strip())
+    worker = (CONFIG.orch_worker_model if "orch_worker_model" not in payload
+              else str(payload.get("orch_worker_model") or "").strip())
+
+    warnings: list[dict] = []
+    if arch_val == "orchestrator" and not CONFIG.mock:
+        try:
+            check = validate_orchestrator(CONFIG, planner, worker, probe=True)
+        except Exception as e:  # noqa: BLE001 —— 预检自己坏了也要给用户一句话
+            log.exc("orchestrator/config", e, note="模型预检异常")
+            raise HTTPException(500, f"模型预检失败：{type(e).__name__}: {e}") from e
+        warnings = list(check.get("warnings") or [])
+        if check.get("errors"):
+            text = format_issues(check["errors"])
+            log.warn("orchestrator/config", "保存被拒绝：" + text)
+            raise HTTPException(400, text)
+
     try:
         apply_orch_settings(
-            agent_arch=None if arch is None else str(arch).strip().lower(),
+            agent_arch=None if arch is None else arch_val,
             orch_verify=payload.get("orch_verify"),
+            orch_planner_model=(None if "orch_planner_model" not in payload
+                                else planner),
+            orch_worker_model=(None if "orch_worker_model" not in payload
+                               else worker),
         )
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
     except OSError as e:
         raise HTTPException(500, f"写入配置失败（{CONFIG.env_path}）：{e}") from e
-    return {"ok": True, **CONFIG.public()}
+    return {"ok": True, **CONFIG.public(), "warnings": warnings}
 
 
 @router.post("/api/llm/concurrency")
@@ -413,63 +696,7 @@ def check_concurrency(payload: dict | None = None):
     """
     which = str((payload or {}).get("which") or "main").strip().lower()
     cfg = CONFIG if which != "sub" else sub_config(CONFIG)
-    if not cfg.key():
-        return {"ok": False, "verdict": "no_key",
-                "detail": "还没有配置 API Key，先在「接入 API」里填一个。"}
-
-    if not _CONCURRENCY_LOCK.acquire(blocking=False):
-        return {"ok": False, "verdict": "busy",
-                "detail": "上一次检测还没结束，稍等一下再点。"}
-    try:
-        from concurrent.futures import ThreadPoolExecutor
-
-        def once() -> float:
-            client = LLM(cfg)._client_or_raise()
-            t0 = time.time()
-            client.chat.completions.create(
-                model=cfg.model,
-                messages=[{"role": "user", "content": "只回复 OK 两个字母"}],
-                max_tokens=8,
-                temperature=0,
-            )
-            return time.time() - t0
-
-        try:
-            base = once()
-            t0 = time.time()
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                futs = [pool.submit(once) for _ in range(2)]
-                for f in futs:
-                    f.result()
-            both = time.time() - t0
-        except Exception as e:  # noqa: BLE001 —— 测不通要说人话，不是把栈丢给前端
-            msg = str(e)
-            code = getattr(e, "status_code", None) or getattr(e, "status", None)
-            limited = (code == 429) or ("429" in msg) or ("rate limit" in msg.lower())
-            return {
-                "ok": False,
-                "verdict": "limited" if limited else "error",
-                "detail": ("这个接口对并发有限制（429）。开了并行大概率更慢，"
-                           "建议把开关关掉。" if limited else f"请求失败：{msg[:200]}"),
-            }
-
-        ratio = (both / base) if base > 0 else 0.0
-        parallel = ratio < 1.6
-        return {
-            "ok": True,
-            "verdict": "parallel" if parallel else "serial",
-            "base_ms": int(base * 1000),
-            "both_ms": int(both * 1000),
-            "ratio": round(ratio, 2),
-            "detail": (
-                f"单次 {base * 1000:.0f}ms，两次并发 {both * 1000:.0f}ms（{ratio:.1f}×）—— "
-                + ("接口支持并发，可以打开多智能体并行。"
-                   if parallel else
-                   "两次请求几乎排成了两倍时间，说明服务端在排队；开并行不会变快，建议关掉。")
-            ),
-        }
-    finally:
-        _CONCURRENCY_LOCK.release()
+    return probe_concurrency(cfg)
 
 
 @router.get("/api/settings/splash")

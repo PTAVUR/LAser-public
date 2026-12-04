@@ -167,9 +167,8 @@ def _write_cached_catalog(cfg, data: dict) -> None:
     path = _cache_file(cfg)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(path)          # 原子替换：写一半断电不会留下半个 JSON
+        from .atomic import atomic_write_json
+        atomic_write_json(path, data, indent=0)          # 原子替换：写一半断电不会留下半个 JSON
     except OSError:
         pass                        # 缓存写不了不影响这次使用
 
@@ -213,6 +212,47 @@ def _installable(spec: str) -> bool:
         return False
     return bool(spec.startswith(("github:", "http://", "https://"))) or bool(
         re.match(r"^(?:@[\w.-]+/)?[\w.-]+(?:@[\w.^~<>=-]+)?$", spec))
+
+
+def check_updates(cfg, plugins, refresh: bool = False) -> dict:
+    """Compare installed dsh plugins against the cached market catalog.
+
+    This is detection only. Auto-update stays opt-in: replacing a running
+    plugin directory without a user-visible confirmation is too risky.
+    """
+    data = catalog(cfg, force=bool(refresh))
+    entries = data.get("plugins") or []
+    by_npm = {str(e.get("npm") or "").strip(): e for e in entries
+              if str(e.get("npm") or "").strip()}
+    by_name = {str(e.get("name") or "").strip(): e for e in entries
+               if str(e.get("name") or "").strip()}
+    out = []
+    for p in plugins:
+        if getattr(p, "kind", "") != "dsh" or not getattr(p, "version", ""):
+            continue
+        src = getattr(p, "source", {}) or {}
+        ref = str(src.get("ref") or "").strip()
+        entry = by_npm.get(ref) or by_name.get(ref) or by_name.get(p.name)
+        if not entry:
+            continue
+        latest = str(entry.get("version") or "").strip()
+        if latest and latest != str(p.version).strip():
+            out.append({
+                "id": p.id,
+                "name": p.name,
+                "installed": p.version,
+                "latest": latest,
+                "npm": str(entry.get("npm") or ""),
+                "url": str(entry.get("url") or ""),
+                "deprecated": bool(entry.get("deprecated")),
+            })
+    return {
+        "items": out,
+        "checked": sum(1 for p in plugins if getattr(p, "kind", "") == "dsh"),
+        "catalog_updated": str(data.get("updated") or ""),
+        "cached": bool(data.get("_stale_error")),
+        "error": str(data.get("_stale_error") or ""),
+    }
 
 
 def search(cfg, query: str = "", limit: int = 30, category: str = "",
@@ -662,7 +702,18 @@ def _entry_file(pkg: dict, pkg_dir: Path) -> str:
     for name in (cand, "index.js", "index.mjs", "index.cjs"):
         rel = str(name or "").strip()
         rel = rel[2:] if rel.startswith("./") else rel.lstrip("/")
-        if rel and (pkg_dir / rel).is_file():
+        if not rel:
+            continue
+        # 入口必须是包内文件：`../`、盘符、UNC 都不能逃出 pkg_dir。
+        # 这里不是“防自己”，而是防恶意 package.json 把入口指到包外。
+        if ".." in Path(rel).parts:
+            continue
+        try:
+            resolved = (pkg_dir / rel).resolve()
+            resolved.relative_to(pkg_dir.resolve())
+        except (OSError, ValueError):
+            continue
+        if resolved.is_file():
             return rel
     raise MarketError("找不到入口文件（package.json 的 main/exports 都指向不存在的文件）")
 
@@ -1051,6 +1102,73 @@ def uninstall(cfg, plugin_id: str) -> dict:
     shutil.move(str(target), str(dest))
     out = {"ok": True, "id": pid, "moved_to": str(dest)}
     out.update(_reload(cfg, ""))
+    return out
+
+
+def update(cfg, plugin, *, version: str = "", before_replace=None) -> dict:
+    """Update an installed plugin in place, with a backup and rollback.
+
+    `before_replace` is called after the new package has been downloaded and
+    validated, immediately before the old directory is moved aside. It should
+    stop the old plugin process (Windows locks files otherwise).
+    """
+    if plugin is None or getattr(plugin, "kind", "") != "dsh" or not plugin.path:
+        raise MarketError("只能更新已安装的 dsh 插件")
+    target = Path(plugin.path)
+    if not (target / "plugin.json").is_file():
+        raise MarketError(f"{target} 不是插件目录（没有 plugin.json）")
+    src = getattr(plugin, "source", {}) or {}
+    spec = str(src.get("ref") or "").strip()
+    entry = {}
+    if not spec:
+        entry = _find_entry(cfg, plugin.name) or {}
+        spec = _entry_spec(entry)
+    if not spec:
+        raise MarketError("不知道这个插件的下载来源，无法自动更新；请从插件市场重新安装")
+    source = parse_source(spec, version or str(src.get("version") or ""))
+    root = _plugins_root(cfg)
+    root.mkdir(parents=True, exist_ok=True)
+    tmp = root / ".tmp" / f"upd-{uuid.uuid4().hex[:8]}"
+    tmp.mkdir(parents=True, exist_ok=True)
+    backup = root / ".backup" / f"{plugin.id}-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:4]}"
+    moved_old = False
+    try:
+        archive = _download(source, tmp, cfg)
+        unpacked = tmp / "x"
+        unpacked.mkdir()
+        _safe_extract(archive, unpacked)
+        pkg_dir = _find_package_root(unpacked, source)
+        pkg = _read_package_json(pkg_dir)
+        entry_file = _ensure_looks_like_plugin(pkg, pkg_dir)
+        manifest = _manifest(plugin.id, pkg, pkg_dir, entry_file, source, entry)
+        if before_replace is not None:
+            before_replace()
+        backup.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(target), str(backup))
+        moved_old = True
+        shutil.move(str(pkg_dir), str(target))
+        (target / "plugin.json").write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    except Exception:
+        # 新包没装成：把旧目录放回原位，不能让用户失去一个原本可用的插件。
+        if moved_old and backup.is_dir():
+            try:
+                if target.exists():
+                    shutil.rmtree(target, ignore_errors=True)
+                shutil.move(str(backup), str(target))
+            except Exception:
+                pass
+        raise
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    out = {
+        "ok": True,
+        "id": plugin.id,
+        "from": plugin.version,
+        "to": manifest.get("version") or version,
+        "backup": str(backup),
+    }
+    out.update(_reload(cfg, plugin.id))
     return out
 
 

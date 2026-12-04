@@ -21,18 +21,37 @@ def get_fix_config():
 def save_fix_config(payload: dict):
     """保存修错模型配置。`clear=true` 显式清空 Key（退回"未配置"）。"""
     mode = str(payload.get("mode") or "free").strip().lower()
+    if mode not in ("free", "main", "custom"):
+        mode = "free"
     key = str(payload.get("api_key") or "").strip()
     base = str(payload.get("base_url") or "").strip()
     model = str(payload.get("model") or "").strip()
 
+    clear = bool(payload.get("clear"))
     if mode == "free":
         # 免费模式的地址/Key/模型是**内置只读**的：无论前端传了什么，都不落盘。
         # 这样"只读"就不只是界面上的禁用属性，接口层也拦住了。
         base = CONFIG.fix_base_url
         model = CONFIG.fix_model
-        if not payload.get("clear"):
+        if clear:
+            key = ""                     # clear=true 必须真的清掉，不能把旧 Key 又留下
+        elif not key:
             key = CONFIG.fix_api_key
-    elif not key and not payload.get("clear"):
+    elif mode == "custom":
+        # custom 缺地址/模型就是配置不完整；不要悄悄回退主配置。
+        base = base or (CONFIG.fix_base_url or "").strip()
+        model = model or (CONFIG.fix_model or "").strip()
+        if not base:
+            raise HTTPException(400, "自定义修错模式需要填接口地址")
+        if not model:
+            raise HTTPException(400, "自定义修错模式需要填模型名")
+        if clear:
+            key = ""
+        elif not key:
+            key = CONFIG.fix_api_key
+    elif clear:
+        key = ""
+    elif not key:
         key = CONFIG.fix_api_key        # 表单留空 = 沿用（和主配置一样的手感）
 
     try:
@@ -44,15 +63,22 @@ def save_fix_config(payload: dict):
 
 @router.post("/api/fix/test")
 def test_fix_config(payload: dict):
-    """拿表单里的值试一次，不落盘。填错 Key 时能立刻知道。"""
+    """拿表单里的值真的发一次请求，不落盘。填错 Key 时能立刻知道。
+
+    不能用 `fixer.ask()` 测：首轮会被跑题拦截，测试语"回一个字"根本到不了
+    模型，接口却显示连接成功。这里走 `fixer.ping()`，专做连通性探测。
+    """
     tmp = fixer._cfg_for_test(
         CONFIG,
-        str(payload.get("api_key") or "").strip() or CONFIG.fix_key(),
-        str(payload.get("base_url") or "").strip() or CONFIG.fix_base(),
-        str(payload.get("model") or "").strip() or CONFIG.fix_model_name(),
+        str(payload.get("api_key") or "").strip(),
+        str(payload.get("base_url") or "").strip(),
+        str(payload.get("model") or "").strip(),
+        str(payload.get("mode") or "").strip(),
     )
     try:
-        r = fixer.ask(tmp, [{"role": "user", "content": "回一个字：好"}], "")
+        r = fixer.ping(tmp)
+    except fixer.FixConfigError as e:
+        return {"ok": False, "error": str(e)}
     except fixer.FixError as e:
         return {"ok": False, "error": str(e)}
     return {"ok": True, "reply": (r.get("reply") or "")[:80], "model": r.get("model", "")}
@@ -72,11 +98,12 @@ def fix_chat(payload: dict):
     error_text = str(payload.get("error") or "")
     try:
         r = fixer.ask(CONFIG, messages, error_text)
+    except fixer.FixConfigError as e:
+        # 缺 Key / 地址 / 模型是用户能自己修的配置问题：400，不要报成上游 502。
+        raise HTTPException(400, str(e)) from e
     except fixer.FixError as e:
-        # 400：没配置 / 参数问题（用户能自己修）；502：上游报错
-        detail = str(e)
-        code = 400 if ("还没配" in detail or "没有可发送" in detail) else 502
-        raise HTTPException(code, detail) from e
+        # 其余（连不上、限额、上游拒绝）才是 502。
+        raise HTTPException(502, str(e)) from e
 
     # 成功的问答才落盘：失败的那些"没配上 Key""连不上"没有回看价值，
     # 还会把同一个指纹的干净记录冲掉。

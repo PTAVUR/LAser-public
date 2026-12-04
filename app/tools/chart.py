@@ -363,5 +363,6 @@ TOOLS = [
         category="render",
         args_model=ChartArgs,
         fn=_make_chart,
+        write=True,
     ),
 ]

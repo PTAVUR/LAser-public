@@ -8,6 +8,8 @@
 """
 from __future__ import annotations
 
+import contextvars
+import secrets
 import time
 
 from .config import CONFIG
@@ -24,6 +26,22 @@ MAX_SESSIONS = 64           # 硬上限，超出时淘汰最早结束的
 # 服务的主事件循环。运行会话要拿它把事件送回 SSE 流；定时任务是从普通线程
 # 起的，没有自己的 loop，只能借用这一个。
 MAIN_LOOP = None
+
+# 桌面/无界面启动时实际选择的内部 HTTP 端口；Tailscale Serve 要指向它，
+# 不能用调用方所在页面的端口（LAN 8443 是 HTTPS，不是后端）。
+SERVER_PORT = 0
+
+# 桌面窗口的本地凭据：本机回环代理（nginx 默认不写转发头）不能让远程请求
+# 冒充桌面。桌面首次加载 /__desktop?t=... 后种 HttpOnly Cookie。
+DESKTOP_TOKEN = secrets.token_urlsafe(32)          # 一次性入口 token
+DESKTOP_COOKIE = "laser_desktop"
+DESKTOP_COOKIE_VALUE = secrets.token_urlsafe(32)   # Cookie 里的长期值（与入口 token 分离）
+
+# 当前 HTTP 请求是不是“远程来源”。中间件在每个请求进入时设置；同步端点
+# 在线程池里运行时 anyio 会复制 contextvars，定时任务/启动运行据此决定
+# 这一轮能不能沿用桌面权限（不能只信 TCP 回环）。
+REQUEST_REMOTE: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "laser_request_remote", default=False)
 
 
 def build_sandbox() -> Sandbox:

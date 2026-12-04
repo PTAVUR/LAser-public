@@ -37,8 +37,9 @@
 - **消息树**：`parent_id + selected_child_id`；重新生成、编辑重发都新建兄弟分支，
   旧回答不删除；
 - **撤回**：把当前路径退回父节点，分支仍保留；从上一轮的「分支」里可以恢复；
-- **思考过程**：固定在上方的「思考过程」条，展开后是独立窗口；历史消息的
-  思考也可以点开。窗口有自己的滚动跟随，不会拽动主对话；
+- **思考过程**：每条回答上方的「已思考（用时 N 秒）」标题行；展开后是会话内的
+  圆角滚动窗口，标题和「展开/收起」始终可见，窗口自己的滚动不会拽动主对话；
+  用时在流式结束后写入本机数据库，重开 App 仍在；历史消息的思考也可以点开；
 - **流式输出**：SSE 增量渲染；用户往上滑后只更新内容，不再强制滚回底部，
   回到底部附近才恢复跟随；切换分支时保持切换按钮在视口里的位置；
 - **Markdown**：助手正文/思考用 marked + DOMPurify 渲染并清洗，代码块、列表、
@@ -86,15 +87,15 @@ $env:JAVA_HOME = "E:\Android\AndroidStudio\jbr"
 正式分发用 `assembleRelease`，**务必自建 keystore 并长期保存**：
 换签名后只能卸载重装（会丢登录态与本地数据）。
 
-### 已验证的构建（2026-11-28）
+### 已验证的构建（2026-12-03）
 
-- `com.laser.mobile` / versionName **0.3.0**（versionCode 3）；
+- `com.laser.mobile` / versionName **0.3.7**（versionCode 10）；
 - debug 包名 `com.laser.mobile.debug`，可与正式包并排安装；
 - minSdk 29、targetSdk 36、compileSdk 37；
-- 权限：INTERNET / CAMERA / RECORD_AUDIO / POST_NOTIFICATIONS / FOREGROUND_SERVICE(+SPECIAL_USE)；
+- 权限：INTERNET / ACCESS_NETWORK_STATE / CAMERA / RECORD_AUDIO / POST_NOTIFICATIONS / FOREGROUND_SERVICE(+SPECIAL_USE)；
 - 应用名「LAser 远程」，5 档图标全部打进（mipmap 48~192）；
 - **debug**：Android Debug 签名；**release**：自建 keystore（CN=LAser，`apksigner` V2 验证通过）；
-- 分发包：`dist/laser-mobile-0.3.0-debug.apk`、`dist/laser-mobile-0.3.0.apk` + `SHA256SUMS.txt`。
+- 分发包：`dist/laser-mobile-0.3.7-debug.apk`、`dist/laser-mobile-0.3.7.apk` + `SHA256SUMS.txt`。
 
 > **签名密钥务必长期保存**：`laser-release.jks` + `keystore.properties`（密码在后者里）。
 > 丢失后无法覆盖升级，只能卸载重装（丢登录态与本地数据）。
@@ -110,7 +111,7 @@ $env:JAVA_HOME = "E:\Android\AndroidStudio\jbr"
 ## 用法
 
 1. 安装 APK → 默认进入「本机对话」；
-2. 点右上角「设置」填本机网关 / 模型 / Key，电脑关掉也能问答；
+2. 点右上角「设置」填本机网关 / 模型 / Key；下面的「个性化提示词」会附加到系统提示词，默认与电脑同步，也可以关掉只在本机生效；
 3. 点顶部「连接电脑」→ 扫码或填地址 → 连上后自动切到完整电脑界面；
 4. 运行中可随时点顶部「本机对话」切回本机，电脑任务不受影响；再点「连接电脑」切回去；
 5. 电脑上的 LAser 跑完一轮 → 锁屏通知；点通知回到结果；
@@ -136,8 +137,12 @@ $env:JAVA_HOME = "E:\Android\AndroidStudio\jbr"
 ## 已知边界
 
 - 本机对话只做纯文本问答；文件、工具、插件、定时任务仍然要用「连接电脑」；
-- 本机 API Key 存在应用私有 SharedPreferences（明文，依赖 Android 应用沙箱）；
-- 明文 HTTP 仅建议用于局域网（Tailscale 请用 `tailscale serve` 的 HTTPS）；
+- 本机 API Key 和配对码都用 Android Keystore 的 AES-GCM 加密后落盘；旧版本明文 Key 会在首次读取时自动迁移；
+- 远程连接只接受 HTTPS：LAN 直连首次需要安装程序生成的本地 CA（连接卡片里有下载入口）；
+  配对链接里的 `ca` 指纹会保存，自动切换前校验服务端证书链最后一张 CA；Tailscale 地址使用
+  受信证书，不需要装 CA；旧 http 配对链接不再接受；
+- 远程 WebView 会保存 LAN 和 Tailscale 两个地址，网络变化时在两者之间自动切换；
+- 本机对话支持不同会话并行生成，同一会话仍然串行；
 - 仅打包现代 WebView（minSdk 29）；Android 10 以下不装；
 - **WebView 没有内置 PDF 阅读器**：PDF 产物请用顶栏「下载」后用系统应用打开；
 - 前台服务常驻期间会有一条低优先级通知，可从通知里「停止监视」。

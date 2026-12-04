@@ -74,9 +74,8 @@ def save(db: dict) -> None:
     db["version"] = _VERSION
     db["updated"] = _now()
     p = path()
-    tmp = p.with_suffix(".tmp")
-    tmp.write_text(json.dumps(db, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(p)
+    from .atomic import atomic_write_json
+    atomic_write_json(p, db, indent=2)
 
 
 def upsert(record: dict) -> dict:

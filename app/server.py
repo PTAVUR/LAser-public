@@ -1,4 +1,4 @@
-"""HTTP 层：一次运行 = 一个 worker 线程 + 一条 SSE 事件流。
+﻿"""HTTP 层：一次运行 = 一个 worker 线程 + 一条 SSE 事件流。
 
 为什么用 SSE 而不是 WebSocket：事件是单向的（后端 → 前端），SSE 浏览器原生支持、
 断线自动重连、服务端就一个 async generator，比 WS 少一半代码。
@@ -8,6 +8,8 @@
 """
 from __future__ import annotations
 
+import hmac
+import re
 import sys
 import threading
 import time
@@ -18,12 +20,13 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
 from . import log, state
 from .api import (conversations as api_conversations, data as api_data,
-                  fix as api_fix, models as api_models, music as api_music,
-                  plugins as api_plugins, remote as api_remote,
+                  fix as api_fix, media as api_media, models as api_models,
+                  music as api_music, plugins as api_plugins, remote as api_remote,
                   runs as api_runs, schedules as api_schedules,
                   settings as api_settings, skills as api_skills,
                   usage as api_usage, voice as api_voice)
 from .config import CONFIG
+from .remote_policy import LEASE, audit
 
 app = FastAPI(title="LAser", version="1.0")
 
@@ -91,9 +94,23 @@ def _bootstrap_nav(request: Request) -> bool:
     if request.method not in ("GET", "HEAD"):
         return False
     path = request.url.path
-    if path == "/api/ping.gif":
-        return True
-    return not path.startswith("/api/")
+    # 只放行启动流程真正需要的几个页面/图标；不要再用“非 /api”
+    # 作为条件——否则跨站 GET 可以触发 /plugin-api 等插件副作用。
+    return path in {
+        "/", "/login", "/splash", "/__desktop", "/logo.png",
+        "/manifest.json", "/sw.js", "/icon-180.png", "/icon-192.png",
+        "/icon-512.png", "/api/ping.gif",
+    }
+
+
+# 这些本机无 Cookie 也能访问：页面壳、探活、登录页、客户端报错、公开 CA。
+# 其余本机请求必须有桌面启动 Cookie，否则按远程处理/拒绝。
+_LOCAL_OPEN = {
+    "/", "/login", "/splash", "/__desktop", "/logo.png",
+    "/manifest.json", "/sw.js", "/icon-180.png", "/icon-192.png",
+    "/icon-512.png", "/api/ping.gif", "/api/status", "/api/client-error",
+    "/api/remote/ca.crt",
+}
 
 
 def _guard_reject(request: Request, detail: str) -> JSONResponse:
@@ -108,21 +125,38 @@ def _guard_reject(request: Request, detail: str) -> JSONResponse:
     return JSONResponse(status_code=403, content={"detail": detail})
 
 
-# 远程会话只用于聊天/看进度；这些管理接口必须在本机操作。
+# 远程会话默认聊天/看进度；这些管理接口必须在本机操作。
+# 文件写入/删除另有 30 分钟租约（见 _remote_write_required）；
 # 插件安装、工作区、模型/密钥、修错配置、技能开关、定时任务、本机服务
 # 都不该由一台可能丢失的手机来改。
 _REMOTE_ADMIN_PREFIXES = (
     "/api/settings", "/api/models", "/api/plugins", "/api/skills",
-    "/api/schedules", "/api/local-ai", "/api/llm", "/api/fix", "/api/voice",
+    "/api/local-ai", "/api/llm", "/api/fix", "/api/voice", "/api/plugin",
+    # 定时任务会脱离当前租约长期运行，不能让手机拿 30 分钟租约留一条后台任务。
+    "/api/schedules",
 )
 _REMOTE_ADMIN_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 
 
+_REMOTE_PLUGIN_ACTIONS = {
+    "/api/plugins/install", "/api/plugins/update", "/api/plugins/uninstall",
+}
+
+
 def _remote_admin_blocked(request: Request) -> bool:
     path = request.url.path
+    # 远程普通设置走单独的字段白名单接口；它不碰 Key/base_url/模型库。
+    if path.rstrip("/") == "/api/settings/remote-safe":
+        return False
+    # 插件安装/更新/卸载允许远程发起，但端点内部还要租约 + 电脑端确认。
+    if path.rstrip("/") in _REMOTE_PLUGIN_ACTIONS:
+        return False
     # 插件 API 等于"运行第三方代码的入口"，整条只允许本机；
     # reveal 是让电脑打开资源管理器，也不该由手机触发。
-    if path.startswith("/plugin-api/") or path.rstrip("/") == "/api/reveal":
+    if (path.startswith("/plugin-api/") or path.startswith("/api/plugin/")
+            or path.rstrip("/") == "/api/reveal"
+            # 修错历史含完整错误原文/源码片段，不属于远程聊天权限
+            or path.startswith("/api/fix")):
         return True
     # GET 版 speak 也能真的合成语音，不能因为方法不是 POST 就漏过去。
     if path.rstrip("/") == "/api/voice/speak":
@@ -131,7 +165,60 @@ def _remote_admin_blocked(request: Request) -> bool:
         return False
     if path.startswith(_REMOTE_ADMIN_PREFIXES):
         return True
-    if path.startswith("/api/data/") or path == "/api/notify":
+    if path == "/api/notify":
+        return True
+    return False
+
+
+# 本机专属管理接口：除了 TCP 来源是回环，还必须带桌面窗口启动时种下的
+# HttpOnly Cookie。否则同机 nginx 默认不写 X-Forwarded-* 时，远程请求
+# 会被当成桌面，绕过全部远程鉴权。
+_DESKTOP_ONLY_PREFIXES = (
+    "/api/settings", "/api/models", "/api/plugins", "/api/skills",
+    "/api/schedules", "/api/local-ai", "/api/llm", "/api/fix", "/api/voice",
+    "/api/reveal", "/plugin-api", "/api/plugin", "/api/remote/pair", "/api/remote/lease",
+    "/api/remote/tailscale", "/api/remote/actions", "/api/remote/qr",
+    # 媒体缓存的清空/统计只允许桌面。手机 API 配置是“远程可改、但必须
+    # 租约+电脑确认”的入口，不能在这里一刀切；端点内部用 desktop_ok 判。
+    "/api/media/cache",
+)
+
+
+def _desktop_ok(request: Request) -> bool:
+    # 统一实现放在 remote.py：TestClient 或 /__desktop 种下的 HttpOnly Cookie。
+    return api_remote.desktop_ok(request)
+
+
+def _desktop_only(request: Request) -> bool:
+    path = request.url.path.rstrip("/") or "/"
+    if path == "/api/settings/remote-safe":
+        return False          # 远程普通设置白名单，明确允许远程
+    return any(path == p or path.startswith(p + "/") for p in _DESKTOP_ONLY_PREFIXES)
+
+
+# 这些是“写文件/删数据”的入口：默认拒绝，电脑端开启 30 分钟租约后放行。
+_REMOTE_WRITE_EXACT = {
+    "/api/upload",          # POST
+    "/api/file/delete",     # DELETE
+}
+
+
+def _remote_write_required(request: Request) -> bool:
+    path = request.url.path.rstrip("/") or "/"
+    if path in _REMOTE_WRITE_EXACT:
+        return True
+    if path.startswith("/api/data/") and request.method in ("POST", "PUT", "PATCH", "DELETE"):
+        return True
+    if path.startswith("/api/schedules") and request.method in ("POST", "PUT", "PATCH", "DELETE"):
+        return True
+    if request.method == "POST" and re.match(
+            r"^/api/run/[^/]+/(restore|plan)$", path):
+        return True
+    if request.method == "POST" and re.match(
+            r"^/api/conversation/[^/]+/(export|rollback|head|meta|main)$", path):
+        return True
+    if request.method == "POST" and re.match(
+            r"^/api/conversations/[^/]+/restore$", path):
         return True
     if request.method == "DELETE" and (
             path.startswith("/api/conversation/") or path.startswith("/api/conversations/")
@@ -140,8 +227,16 @@ def _remote_admin_blocked(request: Request) -> bool:
     return False
 
 
-@app.middleware("http")
-async def _local_origin_only(request: Request, call_next):
+def _secure_request(request: Request) -> bool:
+    """远程请求是否已经过 TLS（直接 HTTPS 或本机受信反代）。"""
+    if request.url.scheme == "https":
+        return True
+    # proxy_scheme 只在本机回环来源时接受 X-Forwarded-Proto / Forwarded；
+    # 直连远程客户端自己声明 https 不会被相信。
+    return api_remote.proxy_scheme(request) == "https"
+
+
+async def _guard_request(request: Request, call_next):
     """门卫。两条路（2026-11-26 M0 起有第二条）：
 
     · **本机来源**（桌面窗 / 自测）：沿用原有校验 —— Host 白名单防 DNS
@@ -153,15 +248,58 @@ async def _local_origin_only(request: Request, call_next):
       DNS rebinding 由 SameSite=Strict 的 Cookie 兜底：evil.com 即便解析到
       本机，浏览器也不会带上我们域下的会话 Cookie，401 挡住。
     """
-    remote_active = bool(getattr(CONFIG, "remote_access", False)
-                         or getattr(CONFIG, "remote_bound", False))
+    remote_active = bool(getattr(CONFIG, "remote_access", False))
+    path = request.url.path
+
+    # 全局请求体门禁：分块 body 一律拒绝（上传口除外），普通 JSON/API
+    # 请求再限制 Content-Length。只卡登录口会让 /api/run 等认证端点被
+    # 超大 chunked body 打成内存 DoS。
+    if path != "/api/upload" and request.headers.get("transfer-encoding"):
+        return JSONResponse(status_code=413,
+                            content={"detail": "不接受分块请求体，请带 Content-Length"})
+    if (request.method in ("POST", "PUT", "PATCH")
+            and path != "/api/upload" and not path.startswith("/plugin-api/")):
+        cl = (request.headers.get("content-length") or "").strip()
+        if cl.isdigit() and int(cl) > 8 * 1024 * 1024:
+            return JSONResponse(status_code=413,
+                                content={"detail": "请求体太大（最多 8MB）"})
+    local_peer = api_remote.peer_local(request)
+    # 桌面权限只认 TestClient / 桌面 Cookie。clients.host 是 127.0.0.1 也
+    # 可能只是本机反代；本机反代不带 X-Forwarded-* 时不能因此放行。
+    desktop_ok = _desktop_ok(request)
+    # 本机身份仍要求 TCP 回环（否则远程带着 Cookie 也会走远程鉴权），
+    # 在这个前提下桌面 Cookie 或公开页面才可信。
+    local_trusted = local_peer and (desktop_ok or path in _LOCAL_OPEN)
+    if local_peer and not desktop_ok and _desktop_only(request):
+        return JSONResponse(
+            status_code=403,
+            content={"detail": "该设置只接受桌面窗口访问。"},
+        )
+    # 远程开关关闭时，任何没有桌面 Cookie 的请求都拒绝 —— 包括本机反代/
+    # Tailscale Serve 转进来的、Host 被改写成 127.0.0.1 的请求。
+    if not remote_active and not local_trusted:
+        return JSONResponse(
+            status_code=403,
+            content={"detail": "远程访问已关闭；请从 LAser 桌面程序进入。"},
+        )
     # 登录页和前端报错口是未认证也能到的；先按 Content-Length 挡掉超大 body，
     # 否则 FastAPI 会先把几 GB JSON 读进内存，限速/鉴权都来不及生效。
-    if request.url.path in ("/auth/login", "/api/client-error"):
+    if path in ("/auth/login", "/api/client-error"):
         cl = (request.headers.get("content-length") or "").strip()
-        if cl.isdigit() and int(cl) > 64 * 1024:
+        if not cl.isdigit():
+            return JSONResponse(status_code=411, content={"detail": "缺少 Content-Length"})
+        if int(cl) > 64 * 1024:
             return JSONResponse(status_code=413, content={"detail": "请求体太大"})
-    if remote_active and not api_remote.peer_local(request):
+    if remote_active and not local_trusted:
+        # 远程功能保留，但传输必须是 HTTPS：直接 TLS，或本机受信反代终止 TLS。
+        if getattr(CONFIG, "remote_https_only", True) and not _secure_request(request):
+            return JSONResponse(
+                status_code=403,
+                content={"detail": (
+                    "远程访问必须使用 HTTPS。LAN 直连请等待程序自动证书就绪，"
+                    "跨网络请用 Tailscale；也可手动配置 REMOTE_TLS_CERT/KEY。"
+                )},
+            )
         path = request.url.path
         # 不需要会话的极小集合：登录页 / 登录登出 / 登录页要用的图标 /
         # 启动探活 / 前端报错上报（未登录页面的报错也该能到达）。
@@ -173,6 +311,16 @@ async def _local_origin_only(request: Request, call_next):
                     content={"detail": "未登录：先打开 /login，用配对码连接这台电脑。"},
                 )
             return RedirectResponse("/login", status_code=302)
+        if _remote_write_required(request):
+            if not LEASE.active():
+                audit("remote.write", False, peer=request.client.host if request.client else "",
+                      path=path, detail="远程写入租约未开启")
+                return JSONResponse(
+                    status_code=403,
+                    content={"detail": "远程写入未开启。请到电脑「设置 → 远程」开启 30 分钟临时写入。"},
+                )
+            audit("remote.write", True, peer=request.client.host if request.client else "",
+                  path=path, detail="租约内放行")
         if _remote_admin_blocked(request):
             return JSONResponse(
                 status_code=403,
@@ -190,8 +338,14 @@ async def _local_origin_only(request: Request, call_next):
 
     # ── 原有本机逻辑（一字未动）─────────────────────────────────────
     host = _host_only(request.headers.get("host") or "")
-    # TestClient 的 Host 是 testserver；只在本机来源（自测）时放行，否则拒绝。
-    if not _host_ok(host) and not (host == "testserver" and api_remote.peer_local(request)):
+    # TestClient 的 Host 是 testserver；只允许真正的 testclient，不能
+    # 让本机反代通过伪造 Host: testserver 绕过。
+    client_host = ""
+    try:
+        client_host = (request.client.host or "") if request.client else ""
+    except Exception:  # noqa: BLE001
+        pass
+    if not _host_ok(host) and not (host == "testserver" and client_host == "testclient"):
         return JSONResponse(status_code=403, content={"detail": "只接受本机访问"})
     origin = (request.headers.get("origin") or "").strip()
     site = (request.headers.get("sec-fetch-site") or "").strip().lower()
@@ -204,8 +358,25 @@ async def _local_origin_only(request: Request, call_next):
     return await call_next(request)
 
 
+@app.middleware("http")
+async def _request_remote_context(request: Request, call_next):
+    """给每个请求标一个“是否远程”的 contextvar。
+
+    同步端点在线程池里执行时 anyio 会复制 contextvars，定时任务的创建接口
+    因此能读到真实来源；调度线程没有请求上下文，改用 schedules.json 里
+    持久化的 `remote` 标记。两者都指向同一条规则：只认桌面 Cookie。
+    权限判断仍然由 `_guard_request` 做，这里只传递标记。
+    """
+    token = state.REQUEST_REMOTE.set(not api_remote.desktop_ok(request))
+    try:
+        return await _guard_request(request, call_next)
+    finally:
+        state.REQUEST_REMOTE.reset(token)
+
+
 # 远程模式下不需要会话的路径（见上面中间件的注释，逐条都有理由）
 _REMOTE_OPEN = {"/login", "/logo.png", "/api/ping.gif", "/api/client-error",
+                "/api/remote/ca.crt",
                 "/manifest.json", "/sw.js", "/icon-180.png", "/icon-192.png",
                 "/icon-512.png"}
 
@@ -335,11 +506,14 @@ def splash_preview():
     桌面版的窗口一开出来就是这段 HTML（内联在窗口里，不走服务）；
     这里给浏览器留一份同样的页面，方便"先在浏览器里看一眼再决定要不要开"。
     带 `?preview=1` 时不等于后端就绪，演完直接进主界面。
-    """
-    from .splash import available, render
 
-    if not available():
-        raise HTTPException(404, "启动动画没开（SPLASH=off）或资源缺失")
+    只要求资源在：开没开、今天演没演过都不该拦住预览 —— 用户往往正是
+    在关掉之后想先看一眼再决定要不要打开。
+    """
+    from .splash import assets_ok, render
+
+    if not assets_ok():
+        raise HTTPException(404, "动画资源缺失（web/splash 不在包里）")
     html = render("/", preview=True)
     if not html:
         raise HTTPException(500, "启动动画资源读取失败")
@@ -350,6 +524,33 @@ def splash_preview():
 
 # 首页缓存：key = (mtime_ns, size)，变了才重读重拼
 _INDEX_CACHE: dict = {"key": None, "html": "", "build": "0"}
+
+
+@app.get("/__desktop")
+def desktop_entry(t: str = ""):
+    """桌面窗口的一次性入口：校验进程级 token，种 HttpOnly Cookie 后回首页。
+
+    token 只在一开始出现在 URL 里；桌面窗口通过 pywebview 直接加载，
+    不经浏览器历史/外部网络。它让“本机回环”不再等同于“桌面”。
+    """
+    want = (state.DESKTOP_TOKEN or "").strip()
+    got = (t or "").strip()
+    if not want or not got or not hmac.compare_digest(got.encode("utf-8"), want.encode("utf-8")):
+        raise HTTPException(404, "入口无效")
+    resp = RedirectResponse("/", status_code=302)
+    # Cookie 的值与入口 token 分开：入口 token 用一次就作废，Cookie 用
+    # 独立的长期随机值。这样入口链接即使进了历史/Referer 也不能重放。
+    cookie_value = (state.DESKTOP_COOKIE_VALUE or "").strip()
+    resp.set_cookie(
+        state.DESKTOP_COOKIE, cookie_value,
+        httponly=True, samesite="strict", path="/",
+        secure=False,          # 桌面窗口走 http://127.0.0.1
+        max_age=7 * 86400,
+    )
+    state.DESKTOP_TOKEN = ""
+    resp.headers["Cache-Control"] = "no-store"
+    resp.headers["Referrer-Policy"] = "no-referrer"
+    return resp
 
 
 @app.get("/")
@@ -496,6 +697,7 @@ app.include_router(api_models.router)
 app.include_router(api_fix.router)
 app.include_router(api_skills.router)
 app.include_router(api_music.router)
+app.include_router(api_media.router)
 app.include_router(api_voice.router)
 app.include_router(api_runs.router)
 app.include_router(api_conversations.router)

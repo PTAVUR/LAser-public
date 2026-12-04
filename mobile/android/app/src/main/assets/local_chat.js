@@ -15,12 +15,6 @@
   var chatTitle = $("chatTitle");
   var chatMeta = $("chatMeta");
   var pinBtn = $("pinBtn");
-  var thinkDock = $("thinkDock");
-  var thinkToggle = $("thinkToggle");
-  var thinkLabel = $("thinkLabel");
-  var thinkTime = $("thinkTime");
-  var thinkPanel = $("thinkPanel");
-  var thinkBody = $("thinkBody");
   var drawer = $("drawer");
   var drawerMask = $("drawerMask");
   var drawerList = $("drawerList");
@@ -28,24 +22,24 @@
   var state = {
     conv: null,
     convId: "",
+    drafts: {},
     visible: [],
     versions: new Map(),
-    cfg: { base_url: "", model: "", has_key: false },
+    cfg: { base_url: "", model: "", has_key: false, prompt: "", prompt_sync: true },
     streaming: false,
-    currentAssistantId: "",
-    selectedThinkId: "",
-    thinkOpen: false,
-    thinkUserToggled: false,
-    thinkAutoOpened: false,
+    thinkOpenIds: {},
     sticky: true,
     lastTop: 0,
     lastEventAt: 0,
     pollTimer: null,
+    pollDelay: 700,
+    promptDirty: false,
     renderTimers: new Map(),
     actionMsgId: "",
     branchMsgId: "",
     editingMsgId: "",
-    renameConvId: ""
+    renameConvId: "",
+    deleteConvId: ""
   };
 
   function parse(s, fallback) {
@@ -103,9 +97,9 @@
   function refreshConfig() {
     if (!bridge) return;
     try {
-      state.cfg = parse(bridge.config() || "{}", { base_url: "", model: "", has_key: false });
+      state.cfg = parse(bridge.config() || "{}", { base_url: "", model: "", has_key: false, prompt: "", prompt_sync: true });
     } catch (e) {
-      state.cfg = { base_url: "", model: "", has_key: false };
+      state.cfg = { base_url: "", model: "", has_key: false, prompt: "", prompt_sync: true };
     }
     var cfg = state.cfg || {};
     var configured = !!(cfg.base_url && cfg.model);
@@ -113,8 +107,15 @@
     modelChip.className = "model-chip" + (configured ? "" : " off");
     if (emptyHint) {
       emptyHint.innerHTML = configured
-        ? "电脑 APP 关闭时，手机直接连网关问答。<br>不能读电脑文件，也不能执行任务。"
+        ? "电脑 APP 关闭时，手机直接连网关问答。<br>读取电脑文件或执行任务需连接电脑。"
         : "先点「设置」填接口地址和模型，<br>电脑关掉后也能直接问答。";
+    }
+    // 电脑端同步下来时，如果设置弹层正开着，把提示词字段也刷新；
+    // 但用户正在编辑时不能覆盖输入（否则他打了一半的字会被同步值顶掉）。
+    var mask = $("settingsMask");
+    if (mask && !mask.classList.contains("hidden") && !state.promptDirty) {
+      if ($("customPrompt")) $("customPrompt").value = cfg.prompt || "";
+      if ($("promptSync")) $("promptSync").checked = cfg.prompt_sync !== false;
     }
     if (state.conv) updateHeader();
   }
@@ -150,7 +151,33 @@
     var pinned = rows.filter(function (r) { return r.pinned; });
     var others = rows.filter(function (r) { return !r.pinned; });
     if (pinned.length) addConvSection("置顶", pinned);
-    addConvSection(pinned.length ? "全部对话" : "对话", others);
+    var buckets = { "今天": [], "昨天": [], "更早": [] };
+    others.forEach(function (r) {
+      var d = new Date(Number(r.updatedAt) || 0);
+      var now = new Date();
+      var start = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+      var yesterday = start - 86400000;
+      var key = "更早";
+      if (d.getTime() >= start) key = "今天";
+      else if (d.getTime() >= yesterday) key = "昨天";
+      buckets[key].push(r);
+    });
+    ["今天", "昨天", "更早"].forEach(function (k) {
+      addConvSection(k, buckets[k]);
+    });
+  }
+
+  function pinIcon() {
+    return '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" '
+      + 'stroke="currentColor" stroke-width="1.5" stroke-linecap="round" '
+      + 'stroke-linejoin="round"><path d="M6.2 2.2h3.6l-.6 4.1 2.1 2.1H4.7l2.1-2.1z"/>'
+      + '<path d="M8 8.4v5.4"/></svg>';
+  }
+
+  function moreIcon() {
+    return '<svg viewBox="0 0 24 24" width="17" height="17" fill="currentColor">'
+      + '<circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/>'
+      + '<circle cx="19" cy="12" r="1.6"/></svg>';
   }
 
   function addConvSection(title, rows) {
@@ -164,18 +191,18 @@
       row.className = "conv-row" + (r.id === state.convId ? " on" : "");
       var pin = document.createElement("span");
       pin.className = "pinmark";
-      pin.textContent = r.pinned ? "●" : "";
+      if (r.pinned) pin.innerHTML = pinIcon();
       var ct = document.createElement("span");
       ct.className = "ct";
       ct.textContent = r.title || "新对话";
       var more = document.createElement("button");
       more.className = "more";
       more.type = "button";
-      more.textContent = "⋯";
+      more.innerHTML = moreIcon();
       more.setAttribute("aria-label", "对话操作");
       more.onclick = function (e) {
         e.stopPropagation();
-        openConvActions(r);
+        openConvActions(r, more);
       };
       row.appendChild(pin);
       row.appendChild(ct);
@@ -186,11 +213,13 @@
   }
 
   function closeDrawer() {
+    hideConvMenu();
     drawer.classList.remove("open");
     drawerMask.classList.remove("on");
   }
 
   function openDrawer() {
+    hideConvMenu();
     loadConversations();
     drawer.classList.add("open");
     drawerMask.classList.add("on");
@@ -233,38 +262,55 @@
 
   function openConversation(id, forceBottom, internal) {
     if (!bridge || !id) return;
-    if (!internal && state.streaming && id !== state.convId) {
-      toast("正在生成，先停止或等它结束再切换对话");
-      return;
-    }
+    // 不同会话可以并行：切走不打断当前那条，回来时由 openJson 的
+    // streaming 状态重新接上。同一会话的发送仍由 Java 侧串行保护。
     var data = parse(bridge.openConversation(id) || "{}", {});
     if (!data || !data.id) {
       toast("会话读不出来");
       return;
     }
+    if (data.loadError) {
+      toast("会话读取失败：" + data.loadError);
+    }
     state.conv = data;
+    var switchingConv = state.convId !== data.id;
+    if (switchingConv && state.convId) {
+      // 每个会话各自保留草稿；切走时不清空，回来原样恢复。
+      state.drafts[state.convId] = inputEl.value;
+    }
     state.convId = data.id;
+    inputEl.value = state.drafts[data.id] || "";
+    inputEl.style.height = "auto";
     state.visible = computePath(data);
     state.versions = computeVersions(data);
     state.streaming = !!data.streaming;
     state.lastEventAt = 0;
-    state.sticky = true;
-    state.thinkUserToggled = false;
-    state.thinkAutoOpened = false;
+    state.pollDelay = 700;
+    if (forceBottom) state.sticky = true;
+    if (switchingConv) state.thinkOpenIds = {};
     try { localStorage.setItem("laser_last_conv", data.id); } catch (e) {}
     var lastAssistant = null;
     for (var i = state.visible.length - 1; i >= 0; i--) {
       if (state.visible[i].role === "assistant") { lastAssistant = state.visible[i]; break; }
     }
-    state.currentAssistantId = lastAssistant ? lastAssistant.id : "";
-    state.selectedThinkId = lastAssistant && lastAssistant.thinking ? lastAssistant.id : "";
-    state.thinkOpen = false;
+    // 切走期间 Java 仍在生成；事件只发给了当时打开的会话。这里用 Java
+    // 内存里的完整快照补齐，避免 DB 750ms 持久化窗口留下缺口。
+    if (lastAssistant && bridge.messageSnapshot) {
+      try {
+        var snap = parse(bridge.messageSnapshot(data.id, lastAssistant.id) || "{}", {});
+        if (snap && snap.streaming) {
+          lastAssistant.content = snap.content || "";
+          lastAssistant.thinking = snap.thinking || "";
+          if (snap.thinkingMs) lastAssistant.thinkingMs = snap.thinkingMs;
+          lastAssistant.status = "streaming";
+        }
+      } catch (e) {}
+    }
     renderAll();
     updateHeader();
     updateStreamUi();
-    renderThink();
     if (forceBottom) scrollBottom(true);
-    else if (state.sticky) scrollBottom(true);
+    else if (state.sticky) scrollBottom(false);
     loadConversations();
     schedulePoll();
   }
@@ -273,7 +319,9 @@
     threadEl.innerHTML = "";
     var lastId = state.visible.length ? state.visible[state.visible.length - 1].id : "";
     state.visible.forEach(function (m) {
-      threadEl.appendChild(buildMessage(m, m.id === lastId));
+      var row = buildMessage(m, m.id === lastId);
+      threadEl.appendChild(row);
+      syncThink(row, m);
     });
     emptyEl.style.display = state.visible.length ? "none" : "flex";
     updateHeader();
@@ -298,6 +346,79 @@
 
     fillMessage(row, m, bubble, err, foot, isLast);
     return row;
+  }
+
+  function syncThink(row, m) {
+    var box = row.querySelector(".think-inline");
+    if (!m.thinking) {
+      if (box) box.remove();
+      return;
+    }
+    if (!box) {
+      box = document.createElement("div");
+      box.className = "think-inline";
+      box.dataset.thinkId = m.id;
+      box.innerHTML =
+        '<button class="think-head" type="button" aria-expanded="false">'
+        + '<span class="think-ico"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" '
+        + 'stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">'
+        + '<path d="M12 3a6 6 0 00-3.6 10.8V17h7.2v-3.2A6 6 0 0012 3z"/>'
+        + '<path d="M9 21h6"/></svg></span>'
+        + '<span class="think-title">正在思考</span>'
+        + '<span class="think-action">收起</span>'
+        + '<span class="think-chev"><svg viewBox="0 0 12 12" width="11" height="11" fill="none" '
+        + 'stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">'
+        + '<path d="M2.5 4.5L6 8l3.5-3.5"/></svg></span>'
+        + '</button><div class="think-window"><div class="think-content md"></div></div>';
+      row.insertBefore(box, row.firstChild);
+      var win = box.querySelector(".think-window");
+      win.dataset.stick = "1";
+      win.addEventListener("scroll", function () {
+        var near = win.scrollHeight - win.scrollTop - win.clientHeight < 24;
+        win.dataset.stick = near ? "1" : "0";
+      }, { passive: true });
+      box.querySelector(".think-head").onclick = function () {
+        var cur = msgById(m.id);
+        if (!cur) return;
+        var opening = box.classList.contains("collapsed");
+        state.thinkOpenIds[m.id] = opening;
+        win.dataset.stick = "1";
+        syncThink(row, cur);
+      };
+    }
+    var wasOpen = !box.classList.contains("collapsed");
+    var active = (m.status === "streaming" || m.status === "pending") && !m.content;
+    var open = state.thinkOpenIds[m.id];
+    if (open === undefined) open = active;
+    box.classList.toggle("collapsed", !open);
+    box.classList.toggle("active", active);
+    box.querySelector(".think-head").setAttribute("aria-expanded", open ? "true" : "false");
+    var title = active ? "正在思考" : "已思考";
+    if (!active && m.thinkingMs > 0) {
+      title += "（用时 " + Math.max(1, Math.round(m.thinkingMs / 1000)) + " 秒）";
+    }
+    box.querySelector(".think-title").textContent = title;
+    box.querySelector(".think-action").textContent = open ? "收起" : "展开";
+    box.querySelector(".think-chev").style.transform = open ? "" : "rotate(-90deg)";
+    var content = box.querySelector(".think-content");
+    var src = m.thinking || "";
+    // 只在 thinking 真正变化时解析 Markdown；answer 增量不该把整段思考重解析一遍。
+    if (content.__src !== src) {
+      content.__src = src;
+      content.innerHTML = md(src);
+    }
+    var win = box.querySelector(".think-window");
+    if (open && !wasOpen && !active) {
+      // 用户手动展开一段已经结束的思考：从开头看，不要停在末尾
+      win.dataset.stick = "1";
+      win.scrollTop = 0;
+    } else if (open && active && win.dataset.stick !== "0") {
+      // 正在思考：贴着底部实时滚动，但用户往上翻时不要抢
+      win.scrollTop = win.scrollHeight;
+    } else if (!open && win.dataset.stick !== "0") {
+      // 收起时露出最后一段，和参考视频一致
+      win.scrollTop = win.scrollHeight;
+    }
   }
 
   function fillMessage(row, m, bubble, err, foot, isLast) {
@@ -331,29 +452,16 @@
       prev.className = "prev";
       prev.disabled = v.index <= 0 || state.streaming;
       prev.innerHTML = '<svg viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 2.5L10 7l-5 4.5"/></svg>';
-      prev.onclick = function () { selectVersion(v.ids[v.index - 1], m.id); };
+      prev.onclick = function () { selectVersion(v.ids[v.index - 1], m.parentId || m.id); };
       var count = document.createElement("span");
       count.textContent = (v.index + 1) + " / " + v.ids.length;
       var next = document.createElement("button");
       next.type = "button";
       next.disabled = v.index >= v.ids.length - 1 || state.streaming;
       next.innerHTML = '<svg viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 2.5L10 7l-5 4.5"/></svg>';
-      next.onclick = function () { selectVersion(v.ids[v.index + 1], m.id); };
+      next.onclick = function () { selectVersion(v.ids[v.index + 1], m.parentId || m.id); };
       ver.appendChild(prev); ver.appendChild(count); ver.appendChild(next);
       foot.appendChild(ver);
-    }
-    if (m.role === "assistant" && m.thinking) {
-      var th = document.createElement("button");
-      th.type = "button";
-      th.className = "ta";
-      th.textContent = "思考";
-      th.onclick = function () {
-        state.selectedThinkId = m.id;
-        state.thinkUserToggled = true;
-        state.thinkOpen = true;
-        renderThink();
-      };
-      foot.appendChild(th);
     }
     var more = document.createElement("button");
     more.type = "button";
@@ -388,6 +496,7 @@
       err.classList.add("hidden");
     }
     renderFoot(foot, m, row.classList.contains("last"));
+    syncThink(row, m);
   }
 
   function scheduleAnswerRender(id) {
@@ -397,7 +506,7 @@
       var m = msgById(id);
       if (m) updateMessageDom(m);
       followBottom();
-    }, 60);
+    }, 100);
     state.renderTimers.set(id, t);
   }
 
@@ -408,7 +517,7 @@
   // ── 消息操作 / 分支 / 重命名 ──────────────────────────────
 
   function hideAllSheets() {
-    ["actionMask", "branchMask", "renameMask", "editMask", "settingsMask"].forEach(function (id) {
+    ["actionMask", "branchMask", "renameMask", "editMask", "settingsMask", "deleteMask"].forEach(function (id) {
       var el = $(id);
       if (el) el.classList.add("hidden");
     });
@@ -446,10 +555,13 @@
       add("重新生成", function () { doRegenerate(m.id); }, "开一条新的回答分支");
       if (m.thinking) {
         add("查看思考过程", function () {
-          state.selectedThinkId = m.id;
-          state.thinkUserToggled = true;
-          state.thinkOpen = true;
-          renderThink();
+          state.thinkOpenIds[m.id] = true;
+          var row = threadEl.querySelector('[data-id="' + cssesc(m.id) + '"]');
+          if (row) {
+            syncThink(row, m);
+            var box = row.querySelector(".think-inline");
+            if (box) box.scrollIntoView({ block: "center" });
+          }
         });
       }
       add("撤回这条回答", function () { doRetract(m.id); }, "保留提问，旧回答可从分支恢复");
@@ -463,20 +575,38 @@
     showSheet("actionMask");
   }
 
-  function openConvActions(r) {
-    state.renameConvId = r.id;
-    var body = $("actionBody");
-    $("actionTitle").textContent = r.title || "新对话";
-    body.innerHTML = "";
-    function add(label, fn) {
+  function openConvActions(r, anchor) {
+    var menu = $("convMenu");
+    menu.innerHTML = "";
+    function icon(kind) {
+      if (kind === "pin") {
+        return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" '
+          + 'stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">'
+          + '<path d="M9 3h6l-1 7 4 4H6l4-4z"/><path d="M12 14v7"/></svg>';
+      }
+      if (kind === "edit") {
+        return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" '
+          + 'stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">'
+          + '<path d="M4 20h4l11-11-4-4L4 16z"/><path d="M13 5l4 4"/></svg>';
+      }
+      return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" '
+        + 'stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">'
+        + '<path d="M4 7h16M9 7V4h6v3M7 7l1 13h8l1-13"/></svg>';
+    }
+    function add(label, kind, danger, fn) {
       var b = document.createElement("button");
       b.type = "button";
-      b.className = "act";
-      b.textContent = label;
-      b.onclick = function () { hideAllSheets(); fn(); };
-      body.appendChild(b);
+      if (danger) b.className = "danger";
+      b.innerHTML = icon(kind) + "<span></span>";
+      b.lastChild.textContent = label;
+      b.onclick = function (e) {
+        e.stopPropagation();
+        hideConvMenu();
+        fn();
+      };
+      menu.appendChild(b);
     }
-    add(r.pinned ? "取消置顶" : "置顶对话", function () {
+    add(r.pinned ? "取消置顶" : "置顶", "pin", false, function () {
       bridge.pinConversation(r.id, !r.pinned);
       if (state.conv && state.convId === r.id) {
         state.conv.pinned = !r.pinned;
@@ -484,14 +614,69 @@
       }
       loadConversations();
     });
-    add("重命名", function () {
+    add("重命名", "edit", false, function () {
       state.renameConvId = r.id;
       $("renameInput").value = r.title || "";
       showSheet("renameMask");
       setTimeout(function () { $("renameInput").focus(); }, 80);
     });
-    add("打开", function () { closeDrawer(); openConversation(r.id, true); });
-    showSheet("actionMask");
+    add("删除", "trash", true, function () { openDeleteConv(r); });
+    menu.classList.remove("hidden");
+    var rect = anchor.getBoundingClientRect();
+    var mw = menu.offsetWidth || 150;
+    var mh = menu.offsetHeight || 130;
+    var left = Math.max(8, Math.min(window.innerWidth - mw - 8, rect.right - mw));
+    var top = rect.bottom + 6;
+    if (top + mh > window.innerHeight - 8) {
+      top = Math.max(8, rect.top - mh - 6);
+    }
+    menu.style.left = left + "px";
+    menu.style.top = top + "px";
+  }
+
+  function hideConvMenu() {
+    var menu = $("convMenu");
+    if (!menu) return;
+    menu.classList.add("hidden");
+    menu.innerHTML = "";
+  }
+
+  function openDeleteConv(r) {
+    state.deleteConvId = r.id;
+    $("deleteSub").textContent = "确定删除「" + (r.title || "新对话")
+      + "」？删除后会从对话列表里移除。";
+    showSheet("deleteMask");
+  }
+
+  function doDeleteConv() {
+    var id = state.deleteConvId;
+    if (!id) return;
+    var stream = state.streaming && state.convId === id;
+    if (!stream && bridge.streamState) {
+      try {
+        stream = !!parse(bridge.streamState(id) || "{}", {}).streaming;
+      } catch (e) {}
+    }
+    if (stream) {
+      hideAllSheets();
+      toast("这条对话还在生成，先停止再删除");
+      return;
+    }
+    var wasCurrent = state.convId === id;
+    bridge.deleteConversation(id);
+    state.deleteConvId = "";
+    hideAllSheets();
+    var rows = loadConversations();
+    if (wasCurrent) {
+      if (rows && rows.length) {
+        closeDrawer();
+        openConversation(rows[0].id, true, true);
+      } else {
+        newConversation();
+      }
+    } else {
+      toast("已删除对话");
+    }
   }
 
   function openEdit(m) {
@@ -544,7 +729,7 @@
       b.appendChild(small);
       b.onclick = function () {
         hideAllSheets();
-        selectVersion(x.id, state.branchMsgId || x.id);
+        selectVersion(x.id, parentId || x.id);
       };
       body.appendChild(b);
     });
@@ -576,12 +761,9 @@
     for (var i = state.visible.length - 1; i >= 0; i--) {
       if (state.visible[i].role === "assistant") { lastAssistant = state.visible[i]; break; }
     }
-    state.currentAssistantId = lastAssistant ? lastAssistant.id : "";
-    state.selectedThinkId = lastAssistant && lastAssistant.thinking ? lastAssistant.id : "";
     renderAll();
     updateHeader();
     updateStreamUi();
-    renderThink();
     loadConversations();
   }
 
@@ -589,9 +771,6 @@
     if (state.streaming) { toast("正在生成，先停止"); return; }
     var r = parse(bridge.regenerate(state.convId, assistantId) || "{}", {});
     if (!r.ok) { toast(r.error || "重新生成失败"); return; }
-    state.selectedThinkId = r.assistantMessageId || assistantId;
-    state.thinkUserToggled = false;
-    state.thinkOpen = false;
     openConversation(state.convId, true);
   }
 
@@ -643,22 +822,22 @@
     var parent = state.visible.length ? state.visible[state.visible.length - 1].id : "";
     var r = parse(bridge.send(convId, parent, text) || "{}", {});
     if (!r.ok) { toast(r.error || "发送失败"); return; }
+    delete state.drafts[convId];
     inputEl.value = "";
     inputEl.style.height = "auto";
     state.sticky = true;
-    state.thinkUserToggled = false;
-    state.thinkOpen = false;
-    state.thinkAutoOpened = false;
-    state.selectedThinkId = r.assistantMessageId || "";
     updateStreamingFlag(true);
     openConversation(convId, true, true);
   }
 
   function stop() {
     if (!bridge) return;
-    bridge.stop();
+    if (bridge.stopConversation && state.convId) {
+      bridge.stopConversation(state.convId);
+    } else {
+      bridge.stop();
+    }
     state.streaming = false;
-    state.currentAssistantId = "";
     updateStreamUi();
     if (state.convId) openConversation(state.convId, false);
     toast("已停止");
@@ -666,7 +845,13 @@
 
   window.LaserChatEvent = function (raw) {
     var e = parse(raw || "{}", {});
-    if (!e || e.conversationId !== state.convId) return;
+    if (!e || e.conversationId !== state.convId) {
+      // 后台会话结束：列表里的状态/时间要更新，但不要把内容画到当前会话。
+      if (e && (e.type === "done" || e.type === "error" || e.type === "stopped")) {
+        loadConversations();
+      }
+      return;
+    }
     state.lastEventAt = Date.now();
     var m = e.messageId ? msgById(e.messageId) : null;
     if (e.type === "start") {
@@ -678,101 +863,59 @@
       if (!m) return;
       m.thinking = (m.thinking || "") + (e.delta || "");
       m.status = "streaming";
-      state.selectedThinkId = m.id;
-      if (!state.thinkUserToggled && !state.thinkOpen) {
-        state.thinkOpen = true;
-        state.thinkAutoOpened = true;
-      }
-      renderThink();
+      scheduleAnswerRender(m.id);
       updateStreamingFlag(true);
       return;
     }
     if (e.type === "answer") {
       if (!m) return;
-      var had = !!m.content;
+      if (e.thinkingMs) m.thinkingMs = e.thinkingMs;
       m.content = (m.content || "") + (e.delta || "");
       m.status = "streaming";
-      if (!had && state.thinkAutoOpened && !state.thinkUserToggled) {
-        state.thinkOpen = false;
-        renderThink();
-      }
       scheduleAnswerRender(m.id);
       updateStreamingFlag(true);
       return;
     }
     if (e.type === "done") {
-      if (m) { m.status = "done"; m.error = ""; updateMessageDom(m); }
+      if (m) {
+        if (typeof e.content === "string") m.content = e.content;
+        if (typeof e.thinking === "string") m.thinking = e.thinking;
+        if (e.thinkingMs) m.thinkingMs = e.thinkingMs;
+        m.status = "done";
+        m.error = "";
+        updateMessageDom(m);
+      }
       updateStreamingFlag(false);
-      state.currentAssistantId = "";
-      state.thinkAutoOpened = false;
-      renderThink();
+      if (state.conv) state.conv.streaming = false;
       loadConversations();
       return;
     }
     if (e.type === "error") {
-      if (m) { m.status = "error"; m.error = e.error || "请求失败"; updateMessageDom(m); }
+      if (m) {
+        if (typeof e.content === "string") m.content = e.content;
+        if (typeof e.thinking === "string") m.thinking = e.thinking;
+        if (e.thinkingMs) m.thinkingMs = e.thinkingMs;
+        m.status = "error";
+        m.error = e.error || "请求失败";
+        updateMessageDom(m);
+      }
       updateStreamingFlag(false);
-      state.currentAssistantId = "";
-      state.thinkAutoOpened = false;
-      renderThink();
+      if (state.conv) state.conv.streaming = false;
       toast(e.error || "请求失败");
       return;
     }
     if (e.type === "stopped") {
-      if (m) { m.status = "stopped"; updateMessageDom(m); }
-      updateStreamingFlag(false);
-      state.currentAssistantId = "";
-      state.thinkAutoOpened = false;
-      renderThink();
-      return;
-    }
-  };
-
-  // ── 思考窗口 ──────────────────────────────────────────────
-
-  function thinkMessage() {
-    if (state.selectedThinkId) {
-      var chosen = msgById(state.selectedThinkId);
-      return chosen && chosen.thinking ? chosen : null;
-    }
-    for (var i = state.visible.length - 1; i >= 0; i--) {
-      if (state.visible[i].role === "assistant" && state.visible[i].thinking) {
-        state.selectedThinkId = state.visible[i].id;
-        return state.visible[i];
+      if (m) {
+        if (typeof e.content === "string") m.content = e.content;
+        if (typeof e.thinking === "string") m.thinking = e.thinking;
+        if (e.thinkingMs) m.thinkingMs = e.thinkingMs;
+        m.status = "stopped";
+        updateMessageDom(m);
       }
-    }
-    return null;
-  }
-
-  function renderThink() {
-    var m = thinkMessage();
-    var has = !!(m && m.thinking);
-    if (!has) {
-      thinkDock.classList.add("hidden");
-      thinkPanel.classList.add("hidden");
-      state.thinkOpen = false;
+      updateStreamingFlag(false);
+      if (state.conv) state.conv.streaming = false;
       return;
     }
-    thinkDock.classList.remove("hidden");
-    var active = m && (m.status === "streaming" || m.status === "pending") && !m.content;
-    thinkToggle.classList.toggle("active", !!active);
-    thinkToggle.classList.toggle("open", state.thinkOpen);
-    thinkToggle.setAttribute("aria-expanded", state.thinkOpen ? "true" : "false");
-    thinkLabel.textContent = active ? "正在思考" : "思考过程";
-    thinkTime.textContent = active ? "" : "";
-    thinkBody.innerHTML = m && m.thinking ? md(m.thinking) : "";
-    thinkPanel.classList.toggle("hidden", !state.thinkOpen);
-    if (state.thinkOpen) {
-      requestAnimationFrame(function () {
-        thinkBody.scrollTop = thinkBody.scrollHeight;
-      });
-    }
-  }
-
-  thinkToggle.onclick = function () {
-    state.thinkUserToggled = true;
-    state.thinkOpen = !state.thinkOpen;
-    renderThink();
   };
 
   // ── 滚动：用户上滑后绝不拽回底部 ──────────────────────────
@@ -803,38 +946,31 @@
   }
   window.addEventListener("resize", function () { followBottom(); });
 
-  // 思考窗口自己的滚动：用户上翻时不拽底。
-  var thinkStick = true;
-  var thinkLastTop = 0;
-  var thinkWasOpen = false;
-  thinkBody.addEventListener("scroll", function () {
-    var near = thinkBody.scrollHeight - thinkBody.scrollTop - thinkBody.clientHeight < 24;
-    if (near) thinkStick = true;
-    else if (thinkBody.scrollTop < thinkLastTop) thinkStick = false;
-    thinkLastTop = thinkBody.scrollTop;
-  }, { passive: true });
-  // 增量重绘时保持思考窗口的跟随状态。
-  var _renderThink = renderThink;
-  renderThink = function () {
-    _renderThink();
-    if (state.thinkOpen && !thinkWasOpen) thinkStick = true;
-    thinkWasOpen = state.thinkOpen;
-    if (state.thinkOpen && thinkStick) thinkBody.scrollTop = thinkBody.scrollHeight;
-  };
-
   // ── 流恢复轮询（WebView 重载/切页后仍能看到结果）──────────
 
-  function schedulePoll() {
+  function schedulePoll(delay) {
     clearTimeout(state.pollTimer);
     if (!state.conv || !state.conv.streaming) return;
+    var wait = Math.max(300, Number(delay) || 700);
     state.pollTimer = setTimeout(function () {
       if (!state.convId) return;
       if (Date.now() - state.lastEventAt < 1200) {
-        schedulePoll();
+        schedulePoll(700);
         return;
       }
-      var data = parse(bridge.openConversation(state.convId) || "{}", {});
-      if (!data || !data.id) return;
+      var cid = state.convId;
+      var data = parse(bridge.openConversation(cid) || "{}", {});
+      // 空响应/读失败：不要停掉轮询（否则界面永远停在“正在生成”），
+      // 继续退避重试；切了会话就交给新会话自己的 poll。
+      if (!data || !data.id) {
+        if (cid === state.convId && state.conv.streaming) {
+          state.pollDelay = Math.min(8000, Math.max(700, (state.pollDelay || 700) * 1.7));
+          schedulePoll(state.pollDelay);
+        }
+        return;
+      }
+      if (data.id !== cid) { return; }
+      state.pollDelay = 700;
       var wasStreaming = state.conv.streaming;
       state.conv = data;
       state.visible = computePath(data);
@@ -847,25 +983,37 @@
         if (state.visible[i].role === "assistant") { last = state.visible[i]; break; }
       }
       if (last) {
-        state.selectedThinkId = last.thinking ? last.id : state.selectedThinkId;
+        // DB 750ms 才落一次盘；轮询到旧快照时用 Java 内存里的完整内容补齐。
+        if (data.streaming && bridge.messageSnapshot) {
+          try {
+            var snap = parse(bridge.messageSnapshot(data.id, last.id) || "{}", {});
+            if (snap && snap.streaming) {
+              last.content = snap.content || last.content || "";
+              last.thinking = snap.thinking || last.thinking || "";
+              if (snap.thinkingMs) last.thinkingMs = snap.thinkingMs;
+            }
+          } catch (e) {}
+        }
         var dom = msgById(last.id);
         if (dom) updateMessageDom(dom);
-        renderThink();
       }
       if (state.streaming) schedulePoll();
       else if (wasStreaming) { loadConversations(); }
-    }, 700);
+    }, wait);
   }
 
   // ── 设置 ──────────────────────────────────────────────────
 
   function openSettings(msg) {
     if (!bridge) return;
+    state.promptDirty = false;          // 重新打开：允许用最新配置回填
     refreshConfig();
     $("base").value = state.cfg.base_url || "";
     $("model").value = state.cfg.model || "";
     $("key").value = "";
     $("key").placeholder = state.cfg.has_key ? "已保存，留空不改" : "填写网关的 API Key";
+    $("customPrompt").value = state.cfg.prompt || "";
+    $("promptSync").checked = state.cfg.prompt_sync !== false;
     $("cfgmsg").textContent = msg || "";
     showSheet("settingsMask");
     setTimeout(function () {
@@ -878,11 +1026,33 @@
     var b = $("base").value.trim();
     var m = $("model").value.trim();
     var k = $("key").value.trim();
+    var oldBase = state.cfg.base_url || "";
+    var trimSlash = function (s) { return String(s || "").replace(/\/+$/, ""); };
+    // 桥接层在地址变化且 Key 留空时会自动清掉旧 Key（防止旧 Key 被发到新地址）。
+    // 这是有损操作，保存前必须让用户知道并确认。
+    var willClearKey = !!(oldBase && b && trimSlash(b) !== trimSlash(oldBase)
+                           && !k && state.cfg.has_key);
+    if (willClearKey) {
+      var okClear = window.confirm(
+        "接口地址已改变，Key 留空会清空本机已保存的 Key。\n\n"
+        + "继续保存后需要重新填写新地址的 Key；取消则回到设置补填。");
+      if (!okClear) {
+        $("cfgmsg").textContent = "地址已改但 Key 留空：保存会清空旧 Key，请先填写新 Key。";
+        try { $("key").focus(); } catch (e) {}
+        return;
+      }
+    }
     var r = parse(bridge.saveConfig(b, m, k) || "{}", { ok: false, error: "保存失败" });
     if (!r.ok) { $("cfgmsg").textContent = r.error || "保存失败"; return; }
+    var p = $("customPrompt").value.trim();
+    var ps = $("promptSync").checked;
+    var pr = parse(bridge.savePrompt(p, ps) || "{}", { ok: false, error: "保存失败" });
+    if (!pr.ok) { $("cfgmsg").textContent = pr.error || "提示词保存失败"; return; }
+    state.promptDirty = false;
     refreshConfig();
     hideAllSheets();
-    toast("已保存");
+    toast(willClearKey ? "已保存；接口地址已改，旧 Key 已清空，请重新填写"
+                       : "已保存");
     try { inputEl.focus(); } catch (e) {}
   }
 
@@ -910,8 +1080,18 @@
 
   $("menuBtn").onclick = openDrawer;
   $("drawerMask").onclick = closeDrawer;
+  $("drawerClose").onclick = closeDrawer;
   $("drawerNew").onclick = newConversation;
   $("drawerGear").onclick = function () { closeDrawer(); openSettings(""); };
+  $("deleteCancel").onclick = hideAllSheets;
+  $("deleteConfirm").onclick = doDeleteConv;
+  document.addEventListener("click", function (e) {
+    var menu = $("convMenu");
+    if (!menu || menu.classList.contains("hidden")) return;
+    if (e.target.closest("#convMenu") || e.target.closest(".more")) return;
+    hideConvMenu();
+  });
+  window.addEventListener("scroll", hideConvMenu, true);
   $("newBtn").onclick = newConversation;
   $("gear").onclick = function () { openSettings(""); };
   modelChip.onclick = function () { openSettings(""); };
@@ -948,10 +1128,6 @@
     if (!r.ok) { toast(r.error || "重发失败"); return; }
     hideAllSheets();
     state.sticky = true;
-    state.thinkUserToggled = false;
-    state.thinkOpen = false;
-    state.thinkAutoOpened = false;
-    state.selectedThinkId = r.assistantMessageId || "";
     updateStreamingFlag(true);
     openConversation(state.convId, true, true);
   };
@@ -965,18 +1141,41 @@
   });
   inputEl.addEventListener("input", autoGrow);
 
+  // 用户动过提示词/同步开关后，晚到的电脑同步不能覆盖正在编辑的内容。
+  if ($("customPrompt")) {
+    $("customPrompt").addEventListener("input", function () { state.promptDirty = true; });
+  }
+  if ($("promptSync")) {
+    $("promptSync").addEventListener("change", function () { state.promptDirty = true; });
+  }
+  // 旋转/改窗口尺寸后菜单的 fixed 坐标不再对应锚点，直接收起。
+  window.addEventListener("orientationchange", function () {
+    hideConvMenu();
+  });
+  var _resizeTimer = 0;
+  window.addEventListener("resize", function () {
+    clearTimeout(_resizeTimer);
+    _resizeTimer = setTimeout(hideConvMenu, 120);
+  });
+
   // Android 返回键先关浮层，再交给 native 决定退出。
   window._localBack = function () {
     if (!$("settingsMask").classList.contains("hidden")
         || !$("editMask").classList.contains("hidden")
         || !$("renameMask").classList.contains("hidden")
         || !$("branchMask").classList.contains("hidden")
-        || !$("actionMask").classList.contains("hidden")) {
+        || !$("actionMask").classList.contains("hidden")
+        || !$("deleteMask").classList.contains("hidden")) {
       hideAllSheets();
       return "1";
     }
     if (drawer.classList.contains("open")) {
       closeDrawer();
+      return "1";
+    }
+    var cm = $("convMenu");
+    if (cm && !cm.classList.contains("hidden")) {
+      hideConvMenu();
       return "1";
     }
     return "0";
@@ -985,7 +1184,8 @@
   window._refreshConfig = refreshConfig;
 
   function newConversation() {
-    if (state.streaming) { toast("正在生成，先停止再新建对话"); return; }
+    // 新建不打断旧会话的后台生成；不同会话可以并行。
+    if (state.convId) state.drafts[state.convId] = inputEl.value;
     closeDrawer();
     var c = parse(bridge.newConversation() || "{}", {});
     if (!c.id) { toast("新建会话失败"); return; }

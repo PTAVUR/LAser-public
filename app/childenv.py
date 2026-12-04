@@ -24,13 +24,17 @@ _KEEP = {
 }
 # 本地模型/显卡运行时需要，但仍然不含密钥。
 _KEEP_PREFIX = ("CUDA", "NVIDIA", "HF_", "HUGGINGFACE", "TORCH", "OLLAMA", "LOCALAI")
+# 这些前缀里也可能有令牌（HF_TOKEN / HUGGINGFACEHUB_API_TOKEN / *_API_KEY）。
+# 插件/子进程只需要缓存路径和显存配置，不需要用户的凭据。
+_SECRET_MARKERS = ("TOKEN", "KEY", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL")
 
 
 def clean_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if k.upper() in _KEEP}
     for k, v in os.environ.items():
         ku = k.upper()
-        if ku.startswith(_KEEP_PREFIX):
+        if (ku.startswith(_KEEP_PREFIX)
+                and not any(marker in ku for marker in _SECRET_MARKERS)):
             env[k] = v
     if extra:
         env.update({str(k): str(v) for k, v in extra.items()})

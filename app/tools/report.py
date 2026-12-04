@@ -183,7 +183,15 @@ def _chart_block(path: Path) -> str:
     """
     suffix = path.suffix.lower()
     if suffix == ".svg":
-        return f'<div class="card">{path.read_text(encoding="utf-8-sig")}</div>'
+        # 内联 SVG 会进入报告页面；模型/外部文件可能塞 script/onload/外链。
+        # 这里做最小白名单清洗，只保留图形标签和普通属性。
+        import re
+        svg = path.read_text(encoding="utf-8-sig")
+        svg = re.sub(r"(?is)<(script|foreignObject|iframe|object|embed)\b.*?</\1\s*>", "", svg)
+        svg = re.sub(r"(?is)<(script|foreignObject|iframe|object|embed)\b[^>]*?/?>", "", svg)
+        svg = re.sub(r"(?i)\s+on[a-z]+\s*=\s*(\"[^\"]*\"|'[^']*'|[^\s>]+)", "", svg)
+        svg = re.sub(r"(?i)(href|xlink:href)\s*=\s*(\"|')\s*javascript:[^\"']*\2", "", svg)
+        return f'<div class="card">{svg}</div>'
     import base64
 
     mime = {
@@ -294,5 +302,6 @@ TOOLS = [
         category="render",
         args_model=ReportArgs,
         fn=_render_report,
+        write=True,
     ),
 ]

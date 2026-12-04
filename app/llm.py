@@ -24,6 +24,14 @@ class LLMError(Exception):
     pass
 
 
+class LLMRepetition(LLMError):
+    """模型在推理里连续复读同一句/同一段；由 chat_json 重试，避免无限烧 token。"""
+
+    def __init__(self, sample: str) -> None:
+        self.sample = sample
+        super().__init__(f"模型推理复读：{sample[:120]}")
+
+
 class LLMAbort(RuntimeError):
     """用户主动中断（停止 / 改道）。
 
@@ -103,6 +111,67 @@ _RETRY_IF_EMPTY = 1         # 流式只在"一个字都没吐"时才重试，避
 def _short(text: str, limit: int = 300) -> str:
     t = " ".join((text or "").split())
     return t[:limit] + ("…" if len(t) > limit else "")
+
+
+def _repetition_sample(text: str) -> str:
+    """找出"连续复读"的样本；没有就返回空串。
+
+    只用于 planning 的 reasoning 流：同一行/同一句连续 3 次，或同一段
+    >=40 字的内容连续 3 次，才判为复读。正常引用同一句话两次不会被误杀。
+    """
+    if not text:
+        return ""
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if len(lines) >= 3:
+        a, b, c = lines[-3], lines[-2], lines[-1]
+        if len(a) >= 12 and a == b == c:
+            return a
+    sentences = [s.strip() for s in re.split(r"(?<=[。！？!?])", text) if s.strip()]
+    if len(sentences) >= 3:
+        a, b, c = sentences[-3], sentences[-2], sentences[-1]
+        if len(a) >= 12 and a == b == c:
+            return a
+    for n in (80, 60, 40):
+        if len(text) >= 3 * n and text[-n:] == text[-2 * n:-n] == text[-3 * n:-2 * n]:
+            return text[-n:]
+    return ""
+
+
+def _collapse_repeats(text: str) -> str:
+    """去掉明显的连续复读：连续相同行、连续相同段落。
+
+    只处理"一模一样且紧挨着"的块；不碰正常的分点/引用，也不做模糊相似度，
+    避免把用户真需要的重复数据（比如同一行表格）误删。自由文本收尾用。
+    """
+    if not text or len(text) < 40:
+        return text
+    lines: list[str] = []
+    in_fence = False
+    for line in text.splitlines():
+        key = line.strip()
+        if key.startswith("```"):
+            in_fence = not in_fence
+            lines.append(line)
+            continue
+        # 表格行/代码块里的重复是数据，不是模型复读。
+        if in_fence or key.startswith("|"):
+            lines.append(line)
+            continue
+        if key and lines and key == lines[-1].strip():
+            continue
+        lines.append(line)
+    blocks = [b.strip() for b in re.split(r"\n\s*\n", "\n".join(lines)) if b.strip()]
+    deduped: list[str] = []
+    for block in blocks:
+        # 含表格/代码块的段落不参与整段去重。
+        if "```" in block or any(line.lstrip().startswith("|")
+                                 for line in block.splitlines()):
+            deduped.append(block)
+            continue
+        if deduped and block == deduped[-1]:
+            continue
+        deduped.append(block)
+    return "\n\n".join(deduped)
 
 
 def _http_status(e: Exception) -> int | None:
@@ -483,6 +552,24 @@ class LLM:
         except Exception:  # noqa: BLE001 —— 脱敏器坏了也不能让模型调不了
             return None
 
+    def _penalty_kwargs(self) -> dict[str, float]:
+        """自由文本的复读抑制参数；0 表示不传。
+
+        只用于 `chat()`（收尾总结/联网作答）和明确标了 `penalty=True` 的
+        `chat_with_messages()`。规划 JSON / 工具参数不传：那些地方键名、工具名
+        本来就会重复，频率惩罚反而可能把结构压坏。
+        """
+        out: dict[str, float] = {}
+        for name in ("frequency_penalty", "presence_penalty"):
+            try:
+                val = float(getattr(self.cfg, name, 0.0) or 0.0)
+            except (TypeError, ValueError):
+                continue
+            val = max(0.0, min(2.0, val))
+            if val > 0:
+                out[name] = val
+        return out
+
     def chat(self, system: str, user: str, max_tokens: int = 2400,
              thinking: bool | None = None) -> str:
         """`thinking=False` 要网关关掉推理链。
@@ -506,6 +593,7 @@ class LLM:
             messages=msgs,
             temperature=self.cfg.temperature,
             max_tokens=max_tokens,
+            **self._penalty_kwargs(),
             # 以前这里不传 timeout，会退回 SDK 默认值，`.env` 的 LLM_TIMEOUT
             # 对收尾总结/网页汇总不生效。统一按配置里的那一档走。
             timeout=self._timeout_arg(None),
@@ -519,7 +607,8 @@ class LLM:
             raise LLMError("模型返回了空结果")
         self.last_finish_reason = getattr(resp.choices[0], "finish_reason", None)
         text = resp.choices[0].message.content or ""
-        return g.restore(text) if g else text
+        text = g.restore(text) if g else text
+        return _collapse_repeats(text)
 
     def chat_json(self, system: str, user: str, retries: int = 2,
                   max_tokens: int = 2400, on_delta=None,
@@ -542,11 +631,25 @@ class LLM:
         last_err: Exception | None = None
         for _attempt in range(retries + 1):
             self.last_finish_reason = None
-            raw = (
-                self._stream_call(messages, on_delta, budget, timeout)
-                if on_delta is not None
-                else self.chat_with_messages(messages, budget, timeout)
-            )
+            try:
+                raw = (
+                    self._stream_call(messages, on_delta, budget, timeout)
+                    if on_delta is not None
+                    else self.chat_with_messages(messages, budget, timeout)
+                )
+            except LLMRepetition as e:
+                last_err = e
+                if _attempt >= retries:
+                    break
+                messages.append({"role": "assistant", "content": "（推理因复读被截断）"})
+                messages.append({
+                    "role": "user",
+                    "content": (
+                        f"你刚才在推理里反复重复同一段：{e.sample[:120]}。"
+                        "不要再复读；基于已经得到的信息，直接输出完整 JSON。"
+                    ),
+                })
+                continue
             try:
                 return parse_json(raw)
             except Exception as e:
@@ -574,6 +677,11 @@ class LLM:
                         "请只输出一个 JSON 对象，不要 markdown 代码块、不要任何解释文字。",
                     }
                 )
+        if isinstance(last_err, LLMRepetition):
+            raise LLMError(
+                "模型在推理里连续复读，重试后仍未停止；这次没有生成完整计划。"
+                "可以把任务拆小、换一个模型，或稍后再试。"
+            )
         if self.last_finish_reason == "length":
             raise LLMError(
                 f"模型输出连续被 max_tokens 截断（最后一次预算 {budget}），"
@@ -605,6 +713,7 @@ class LLM:
 
         def run() -> str:
             parts.clear()
+            reason_all = ""
             if g:
                 g.reset_stream()      # 重试时不能带着上一次没吐完的半截占位符
             self.last_finish_reason = None
@@ -628,23 +737,35 @@ class LLM:
                 self._usage_off = True
                 kw.pop("stream_options", None)
                 stream = client.chat.completions.create(**kw)
-            for chunk in stream:
-                u = getattr(chunk, "usage", None)
-                if u:
-                    self._add_usage(u)
-                choices = getattr(chunk, "choices", None)
-                if not choices:
-                    continue
-                if getattr(choices[0], "finish_reason", None):
-                    self.last_finish_reason = choices[0].finish_reason
-                delta = choices[0].delta
-                reason = getattr(delta, "reasoning_content", None)
-                if reason:
-                    emit("reason", reason)
-                text = getattr(delta, "content", None)
-                if text:
-                    parts.append(text)
-                    emit("content", text)
+            try:
+                for chunk in stream:
+                    u = getattr(chunk, "usage", None)
+                    if u:
+                        self._add_usage(u)
+                    choices = getattr(chunk, "choices", None)
+                    if not choices:
+                        continue
+                    if getattr(choices[0], "finish_reason", None):
+                        self.last_finish_reason = choices[0].finish_reason
+                    delta = choices[0].delta
+                    reason = getattr(delta, "reasoning_content", None)
+                    if reason:
+                        reason_all += reason
+                        hit = _repetition_sample(reason_all)
+                        if hit:
+                            raise LLMRepetition(hit)
+                        emit("reason", reason)
+                    text = getattr(delta, "content", None)
+                    if text:
+                        parts.append(text)
+                        emit("content", text)
+            finally:
+                close = getattr(stream, "close", None)
+                if callable(close):
+                    try:
+                        close()
+                    except Exception:  # noqa: BLE001
+                        pass
             # 扣在缓冲里的尾巴（可能只是半个占位符）在这里补发
             if g:
                 for kind in ("reason", "content"):
@@ -660,6 +781,8 @@ class LLM:
             _force_fail(self.cfg)
             try:
                 return run()
+            except LLMRepetition:
+                raise            # 交给 chat_json 换一句提示重试，不包装成普通调用失败
             except Exception as e:  # noqa: BLE001
                 if isinstance(e, LLMAbort):
                     raise            # 用户中断：不能被包成"模型调用失败"
@@ -677,7 +800,7 @@ class LLM:
         raise LLMError("调用大模型失败：流式重试后仍未成功")  # pragma: no cover
 
     def chat_tools(self, messages: list[dict], tools: list[dict],
-                   max_tokens: int = 1200) -> Any:
+                   max_tokens: int = 1200, timeout: float | None = None) -> Any:
         """一次带 `tools` 的调用，返回原始 message（可能带 `tool_calls`）。
 
         子智能体走这条路而不是 `chat_json`：见 `ToolRegistry.openai_tools` 的说明 ——
@@ -695,7 +818,7 @@ class LLM:
                 tool_choice="auto",
                 max_tokens=max_tokens,
                 temperature=0,
-                timeout=self._timeout_arg(None),
+                timeout=self._timeout_arg(timeout),
             )
 
         resp = self._request(call, retries=1)
@@ -723,7 +846,8 @@ class LLM:
 
     def chat_with_messages(self, messages: list[dict], max_tokens: int = 2400,
                            timeout: float | None = None,
-                           thinking: bool | None = None) -> str:
+                           thinking: bool | None = None,
+                           penalty: bool = False) -> str:
         """`thinking=False` 要求网关关掉推理链。
 
         为什么要这个开关：这个模型对"起个标题"这种小活也会先想一两千 token，
@@ -744,6 +868,7 @@ class LLM:
             messages=send,
             temperature=self.cfg.temperature,
             max_tokens=max_tokens,
+            **(self._penalty_kwargs() if penalty else {}),
             timeout=self._timeout_arg(timeout),
             **extra,
         ))
@@ -754,4 +879,5 @@ class LLM:
             return ""
         self.last_finish_reason = getattr(resp.choices[0], "finish_reason", None)
         text = resp.choices[0].message.content or ""
-        return g.restore(text) if g else text
+        text = g.restore(text) if g else text
+        return _collapse_repeats(text) if penalty else text

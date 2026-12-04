@@ -161,9 +161,20 @@ def _has(name: str) -> bool:
         return False
 
 
+def assets_ok() -> bool:
+    """动画资源（CSS + JS）在且不是空壳。
+
+    和 `available()` 分开：后者还包含“开关开着、今天还没演过”。
+    设置面板必须用这个判“包是不是缺资源”——2026-12-03 的实际故障是
+    `SPLASH_MODE=daily` 当天已演过，`available()` 为假，被状态栏误报成
+    “web/splash 不在包里”。
+    """
+    return _has("splash.css") and _has("splash.js")
+
+
 def available() -> bool:
     """资源在、开关开着、今天还没演过 —— 都满足才用动画版。"""
-    if not (enabled() and _has("splash.css") and _has("splash.js")):
+    if not (enabled() and assets_ok()):
         return False
     return not (_mode() == "daily" and shown_today())
 
@@ -268,6 +279,9 @@ def settings() -> dict:
         "enabled": enabled(),
         # 启动画面三档：动画 / 静态图 / 关闭（enabled 只表示"是不是动画"）
         "screen": screen(),
+        # 资源在不在（只查 css/js）。和 available 分开：daily 当天已演过时
+        # available 也是 False，不能拿它判断“包缺资源”。
+        "assets_ok": assets_ok(),
         "mode": _mode(),
         "theme": _theme(),
         "speed": _speed(),

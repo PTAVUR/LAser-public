@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """Orchestrator 主循环 —— 「规划 / 执行」双模型分工的全新架构（2026-11-22）。
 
 从哪来：`app/executor_loop.py` 是项目给"人工重写主循环"预留的空壳，
@@ -67,16 +67,44 @@ def run_agent(session: RunSession, task: str, cfg: Config,
     """跑一整轮：规划（规划模型）→ 执行（执行模型）→ 复核（规划模型）→ 收尾。
 
     签名与 `executor.run_agent` 完全一致 —— 接口层按同一个契约取（见契约第 1 节）。
+
+    起跑前再预检一次模型组合：设置保存时查过，但模型库可能在另一个窗口被改过，
+    或者用户手改了 .env。预检失败抛 `OrchestratorConfigError`，接口层转成一条
+    带错误码的用户可读消息（修错助手直接读这条）。
     """
+    planner_cfg = cfg
+    worker_cfg = None
+    if not cfg.mock:
+        from .model_check import OrchestratorConfigError, validate_orchestrator
+        from .models import ModelError, config_for_id
+
+        check = validate_orchestrator(
+            cfg, getattr(cfg, "orch_planner_model", ""),
+            getattr(cfg, "orch_worker_model", ""), probe=True)
+        if check.get("errors"):
+            raise OrchestratorConfigError(check["errors"])
+        try:
+            if getattr(cfg, "orch_planner_model", ""):
+                planner_cfg = config_for_id(cfg, cfg.orch_planner_model)
+            if getattr(cfg, "orch_worker_model", ""):
+                worker_cfg = config_for_id(cfg, cfg.orch_worker_model)
+        except ModelError as e:
+            raise OrchestratorConfigError([{
+                "code": "MODEL_NOT_FOUND", "message": str(e),
+                "hint": "在「设置 → 多机器人」重新选择规划/执行模型。",
+            }]) from e
+
     Orchestrator(session, task, cfg, registry, sandbox, context,
-                 conversation, home_node).execute()
+                 conversation, home_node, planner_cfg=planner_cfg,
+                 worker_cfg=worker_cfg).execute()
 
 
 class Orchestrator:
     """一次运行的完整生命周期。状态分三摞（跨阶段 / 阶段内 / 并行统计），别混。
 
     与 `_Run` 的字段差异：
-      · `self.exec_cfg` —— 执行模型那套凭据（SUB_*，留空继承主模型）；
+      · `self.planner_cfg` / `self.exec_cfg` —— 设置里选的规划 / 执行模型；
+        没选时分别沿用主模型 / SUB_*（再留空继承主模型）；
       · `self.verify_rounds` / `self._verify_note` —— 复核补步已用几轮、复核结论；
       · `self._fix_seen` —— 串行路径上已经自救过的步骤（同一步一轮内只救一次）；
       · `self._fix_attempts` —— 自救一共试了几次（**不占 MAX_STEPS**，见 `_exec_self_fix`）。
@@ -151,10 +179,16 @@ class Orchestrator:
                  cfg: Config, registry: ToolRegistry,
                  sandbox: Sandbox,
                  context: list[dict] | None = None,
-                 conversation=None, home_node: str = "") -> None:
+                 conversation=None, home_node: str = "",
+                 planner_cfg: Config | None = None,
+                 worker_cfg: Config | None = None) -> None:
         self.session = session
         self.task = task
+        # `cfg` 仍是全局运行边界（目录/步数/超时/并行开关）；
+        # 模型凭据单独用 planner_cfg / worker_cfg，避免换模型把边界也换掉。
         self.cfg = cfg
+        self.planner_cfg = planner_cfg or cfg
+        self.exec_cfg = worker_cfg or sub_config(cfg)
         self.registry = registry
         self.sandbox = sandbox
         self.context = context
@@ -202,16 +236,17 @@ class Orchestrator:
             confirm=self.session.ask,
             cfg=self.cfg,
             cancelled=self.session.cancelled.is_set,
+            allow_write=getattr(self.session, "remote_write_allowed", True),
+            remote=getattr(self.session, "remote_run", False),
         )
         self.ctx.spawn = self._spawn
 
-        # 规划模型：就是当前主模型（Planner 内部 LLM(cfg)）。
-        self.planner = Planner(self.cfg, self.registry, self.ctx)
+        # 规划模型：设置里选的规划模型；没选才沿用当前主模型。
+        self.planner = Planner(self.planner_cfg, self.registry, self.ctx)
 
-        # 执行模型：SUB_* 那套凭据（留空逐项继承主模型）。
+        # 执行模型：设置里选的执行模型；没选才沿用 SUB_* 那套凭据。
         # **每次调用都新建 LLM 实例**：`last_finish_reason` / `usage` 是实例属性，
         # 并行时共用会互相覆盖（见 executor.py 的实测注释）。底层 HTTP 客户端仍复用。
-        self.exec_cfg = sub_config(self.cfg)
 
         # 断点续跑（契约第 5 节）
         self._resume_data: dict | None = None
@@ -239,9 +274,9 @@ class Orchestrator:
 
         # run_started：前端只显示 ev.model，这里把配对写成一行；
         # sub_model 字段照旧单独给（老契约字段，前端 6323 行只用 model）。
-        exec_model = self.cfg.sub_credentials()[2]
+        exec_model = self.exec_cfg.model
         label = ("内置规则规划器" if self.cfg.mock
-                 else f"{self.cfg.model} ▸ {exec_model}")
+                 else f"{self.planner_cfg.model} ▸ {exec_model}")
         self.emit({
             "type": "run_started",
             "task": self.task,
@@ -462,7 +497,7 @@ class Orchestrator:
             self.message = (getattr(self, "message", "")
                              or f"运行中断：{type(e).__name__}: {e}")
             try:
-                self.emit({"type": "notice", "level": "error", "message": self.message})
+                self.emit({"type": "notice", "level": "err", "message": self.message})
             except Exception:  # noqa: BLE001
                 pass
         finally:
@@ -512,7 +547,7 @@ class Orchestrator:
         try:
             from .compaction import run as compact_run
 
-            got = compact_run(conv, self.cfg, emit=self.emit,
+            got = compact_run(conv, self.planner_cfg, emit=self.emit,
                               cancel=self.session.cancelled)
             if got:
                 log.info("orchestrator/compact",
@@ -540,7 +575,7 @@ class Orchestrator:
         if len(task) < 4:
             return
         try:
-            llm = LLM(self.cfg)
+            llm = LLM(self.planner_cfg)
             with self._agent_lock:
                 self._plan_llms.append(llm)      # 标题用的是规划模型，记在规划侧
             raw = llm.chat_with_messages(
@@ -572,7 +607,7 @@ class Orchestrator:
                         self.task,
                         on_delta=self._plan_tap(think, progress),
                         context=self.context,
-                        memory=memory_for_prompt(self.conversation, self.cfg),
+                        memory=memory_for_prompt(self.conversation, self.planner_cfg),
                         guide=guide, abort=abort,
                     )
                 except BaseException as e:  # noqa: BLE001
@@ -946,6 +981,9 @@ class Orchestrator:
 
         def one(j: int, agent: str) -> tuple[int, object]:
             st = self.steps[j]
+            if getattr(self.session, "remote_run", False):
+                from .remote_policy import LEASE
+                self.ctx.allow_write = LEASE.active()
             llm = self.new_exec_llm()
             hints = board.step_lines(snap, st, budget=self._HANDOFF_CHARS)
             try:
@@ -988,6 +1026,10 @@ class Orchestrator:
                 self.ctx.data_store[st.id] = res.frame
             st.status = "done" if res.ok else "failed"
             self.executed += 1
+            # 自救换过工具时把实际调用写回 Step，否则 plan/manifest/board
+            # 看到的还是旧工具，后续重规划会照着错误方向修。
+            if r.fixed:
+                st.tool, st.args = r.tool, dict(r.args)
             self.emit({
                 "type": "step_end", "step_id": st.id, "status": st.status,
                 "duration_ms": r.duration_ms, "summary": res.summary,
@@ -1137,6 +1179,10 @@ class Orchestrator:
         # 否则用户手动点「重试这步」也救不了了。
         self._fix_seen.add(step.id)
         self._fix_attempts += 1
+        if getattr(self.session, "remote_run", False):
+            from .remote_policy import LEASE
+
+            self.ctx.allow_write = LEASE.active()
         retry = self.registry.call(new_tool, new_args, self.ctx)
         note = f"改了做法：改用 {new_tool}" + (f"（{fix.get('why') or ''}）"
                                               if fix.get("why") else "")
@@ -1281,6 +1327,11 @@ class Orchestrator:
                     break
                 self.ctx.network_allowed = True
 
+            # 与 classic 同一条纪律：远程租约每一步重新校验，过期立即停写。
+            if getattr(self.session, "remote_run", False):
+                from .remote_policy import LEASE
+
+                self.ctx.allow_write = LEASE.active()
             t0 = time.time()
             files_before = attempts.snapshot(self.out_dir)
             result = self.registry.call(step.tool, step.args, self.ctx)
@@ -1681,12 +1732,12 @@ class Orchestrator:
                                        *getattr(self, "_plan_llms", [])])
         p_exec, c_exec, n_exec = _sum(getattr(self, "_sub_llms", []))
         prompt, comp, calls = p_plan + p_exec, c_plan + c_exec, n_plan + n_exec
-        exec_model = self.cfg.sub_credentials()[2]
+        exec_model = self.exec_cfg.model
 
         out: dict = {
             "prompt": prompt, "completion": comp, "total": prompt + comp,
             "calls": calls,
-            "plan": {"model": self.cfg.model, "prompt": p_plan,
+            "plan": {"model": self.planner_cfg.model, "prompt": p_plan,
                      "completion": c_plan, "calls": n_plan},
             "exec": {"model": exec_model, "prompt": p_exec,
                      "completion": c_exec, "calls": n_exec},
@@ -1861,6 +1912,11 @@ class Orchestrator:
                         chars=sum(len(b) for b in self.step_briefs[-10:]))
                     if not answer and self.step_summaries:
                         answer = self.step_summaries[-1].strip()
+            # 汇总期间用户点停止：不能把汇总结果当成正常完成发出去。
+            if self.session.cancelled.is_set() and self.status == "done":
+                self.status = "cancelled"
+                self.message = "你点了停止，任务已停下"
+                answer = ""
             if answer:
                 self.emit({"type": "assistant_reply", "text": answer})
                 self.replied = True
@@ -1875,8 +1931,9 @@ class Orchestrator:
             self.replied = True
             self.message = self.message or "任务完成"
 
-        if self.status == "done" and self.degraded and not self.message:
-            self.message = f"任务完成，但有 {len(self.degraded)} 个网页没能打开，已用其余资料作答"
+        if self.status == "done" and self.degraded:
+            self.message = ((self.message or "任务完成")
+                            + f"；有 {len(self.degraded)} 个网页没能打开，已用其余资料作答")
 
         if self.status == "done" and self.skipped:
             self.message = ((self.message or "任务完成")
@@ -1931,8 +1988,9 @@ class Orchestrator:
             # 台账按"模型对"记一条：两套模型分别记两行会把 runs 计数算重，
             # 而只记主模型又看不出执行侧花了多少（用量面板按 model 聚合）。
             exec_model = str((usage.get("exec") or {}).get("model") or "")
-            model_label = (self.cfg.model if exec_model in ("", self.cfg.model)
-                           else f"{self.cfg.model} ▸ {exec_model}")
+            model_label = (self.planner_cfg.model
+                           if exec_model in ("", self.planner_cfg.model)
+                           else f"{self.planner_cfg.model} ▸ {exec_model}")
             usage_log.record(self.run_id, model_label, usage, status=self.status,
                              conv_id=getattr(self.conversation, "id", "") or "",
                              source=getattr(self.conversation, "source", "") or "")
@@ -1947,7 +2005,7 @@ class Orchestrator:
             "status": self.status,
             "usage": usage,
             "conv_tokens": conv_tokens,
-            "context": context_info(self.cfg, self.conversation),
+            "context": context_info(self.planner_cfg, self.conversation),
             "kind": self.plan.kind,
             "node_id": node_id,
             "message": self.message or ("任务完成" if self.status == "done" else ""),

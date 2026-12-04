@@ -611,6 +611,8 @@ def _reverse(ctx: ToolContext, paths: list[str], goal: str = "",
     """离线体检：不联网、不执行目标程序，先看看能自己走到哪一步。
 
     这是「搜不到现成方案」之后的入口，也是没有网络时的唯一入口。
+    失败时**不是**直接向用户要样本：先让模型用 `format_lookup` 重新查一轮
+    （加密算法/密钥可能随版本更新）；lookup 也没有，才要样本或说无法继续。
     它一定会说清楚两件事：**已确定什么**（带偏移/步长/往返比例）、
     **还缺什么**（具体到"再导一份条数不同的"，不是"数据不够"）。
     """
@@ -650,6 +652,21 @@ def _reverse(ctx: ToolContext, paths: list[str], goal: str = "",
     if result.get("asks"):
         warns.append(f"还缺 {len(result['asks'])} 项信息，已在返回里逐条列出，"
                      f"**要原样转告用户**，不要自己猜或跳过")
+    if not result.get("ok") or result.get("asks"):
+        # 加密算法/密钥可能随版本更新；逆向失败或还缺关键信息时，先别急着
+        # 向用户要更多样本。把具体线索留给模型，让它先重新查一轮现成方案。
+        suffixes = sorted({Path(r).suffix.lower() for r in rels if Path(r).suffix})
+        topic = " ".join(x for x in (
+            "/".join(suffixes) or "未知格式", goal, target,
+            "加密 解密 新版 算法更新",
+        ) if x.strip())
+        result["next_action"] = "format_lookup"
+        result["lookup_topic"] = topic
+        warns.append(
+            "逆向没有完全成功。**先不要向用户要更多样本**：加密算法可能更新了，"
+            f"先调用 format_lookup(topic={topic!r}, target={target!r})，"
+            "确认网上有没有新版解密方案；只有 lookup 也没有结果，才向用户要样本/算法。"
+        )
     return ToolResult(ok=bool(result.get("ok")), summary=summary, data=result,
                       warnings=warns)
 
@@ -758,14 +775,24 @@ def _tlv(ctx: ToolContext, action: str = "decode", path: str = "",
                               warnings=[] if ok else ["编回去和原文件不一样，别拿去写回"])
         # 默认用**扩展名**起名（prst_tlv），不用文件名：
         # 同一个格式的第二个文件不该在档案里多出一条 `P02-xxx`。
-        name = (name or (p.suffix.lstrip(".") + "_tlv")).strip().replace(" ", "_")
+        name = format_kb._slug(
+            name or (p.suffix.lstrip(".") + "_tlv")
+        )
         dest = Path(ctx.out_path((out or "").strip() or f"{p.stem}.tlv.json"))
         payload = json.dumps(model, ensure_ascii=False, indent=2) + "\n"
         dest.write_text(payload, encoding="utf-8")
         # 布局也存进 workspace/formats，下次同结构直接照它编
-        spec_dir = Path(CONFIG.workspace) / "formats"
+        spec_dir = (Path(CONFIG.workspace) / "formats").resolve()
         spec_dir.mkdir(parents=True, exist_ok=True)
-        spec = spec_dir / f"{name}.tlv.json"
+        spec = (spec_dir / f"{name}.tlv.json").resolve()
+        try:
+            spec.relative_to(spec_dir)
+        except ValueError:
+            return ToolResult(
+                ok=False,
+                error_code="BAD_NAME",
+                error="格式名不合法：不能写到 workspace/formats 之外",
+            )
         spec.write_text(payload, encoding="utf-8")
         try:
             format_kb.upsert({
@@ -848,6 +875,7 @@ TOOLS = [
         category="compute",
         args_model=MapArgs,
         fn=_map,
+        write=True,
     ),
     Tool(
         name="format_registry",
@@ -856,13 +884,15 @@ TOOLS = [
         category="compute",
         args_model=RegistryArgs,
         fn=_registry,
+        write=True,
     ),
     Tool(
         name="format_reverse",
         description=("**不联网**的逆向体检：这个文件能自己推到哪一步、缺什么信息才能继续。"
                      "给出已确定的结构（块数/步长/往返比例）和一份**具体**的信息清单"
                      "（再导一份条数不同的样本、目标格式样本、字段名…）。"
-                     "搜不到现成方案或没有网络时先用它"),
+                     "搜不到现成方案或没有网络时先用它；**失败后先调用 format_lookup "
+                     "查加密算法是否更新，再向用户要样本**"),
         category="compute",
         args_model=ReverseArgs,
         fn=_reverse,
@@ -874,6 +904,7 @@ TOOLS = [
         category="compute",
         args_model=TlvArgs,
         fn=_tlv,
+        write=True,
     ),
     Tool(
         name="format_verify",

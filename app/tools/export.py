@@ -143,7 +143,15 @@ def _export_table(
             out = _out_path(ctx, filename, "数据表.csv", ".csv")
         except SandboxError as e:
             return ToolResult(ok=False, error_code=e.code, error=str(e))
-        safe.to_csv(out, index=False, encoding="utf-8-sig")   # BOM：Excel 双击不乱码
+        try:
+            safe.to_csv(out, index=False, encoding="utf-8-sig")   # BOM：Excel 双击不乱码
+        except OSError as e:
+            try: out.unlink(missing_ok=True)
+            except OSError: pass
+            return ToolResult(
+                ok=False,
+                error_code="FILE_LOCKED" if isinstance(e, PermissionError) else "EXPORT_FAILED",
+                error=f"写不进 {out.name}：{e}（如果文件正被 Excel 打开，先关掉再试）")
     else:
         try:
             out = _out_path(ctx, filename, "数据表.xlsx", ".xlsx")
@@ -151,10 +159,18 @@ def _export_table(
             return ToolResult(ok=False, error_code=e.code, error=str(e))
         # 写盘用"人话列名"：内部列名是 value，直接落盘用户看不懂（2026-10-31）
         shown = display_frame(safe)
-        with pd.ExcelWriter(out, engine="openpyxl") as writer:
-            shown.to_excel(writer, index=False, sheet_name=(sheet_name or "数据")[:31])
-            ws = writer.sheets[(sheet_name or "数据")[:31]]
-            _style_sheet(ws, shown)
+        try:
+            with pd.ExcelWriter(out, engine="openpyxl") as writer:
+                shown.to_excel(writer, index=False, sheet_name=(sheet_name or "数据")[:31])
+                ws = writer.sheets[(sheet_name or "数据")[:31]]
+                _style_sheet(ws, shown)
+        except OSError as e:
+            try: out.unlink(missing_ok=True)
+            except OSError: pass
+            return ToolResult(
+                ok=False,
+                error_code="FILE_LOCKED" if isinstance(e, PermissionError) else "EXPORT_FAILED",
+                error=f"写不进 {out.name}：{e}（如果文件正被 Excel 打开，先关掉再试）")
 
     size = out.stat().st_size
     warnings = []
@@ -551,6 +567,7 @@ TOOLS = [
         category="render",
         args_model=ExportTableArgs,
         fn=_export_table,
+        write=True,
     ),
     Tool(
         name="export_document",
@@ -558,5 +575,6 @@ TOOLS = [
         category="render",
         args_model=ExportDocArgs,
         fn=_export_document,
+        write=True,
     ),
 ]

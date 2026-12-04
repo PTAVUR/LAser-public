@@ -21,7 +21,6 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 import time
 from pathlib import Path
@@ -64,17 +63,12 @@ def save(run_dir: Path | str, payload: dict) -> None:
     data = dict(payload or {})
     data["v"] = VERSION
     data["ts"] = data.get("ts") or time.strftime("%Y-%m-%d %H:%M:%S")
-    tmp = path.with_name(path.name + ".tmp")
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp.write_text(json.dumps(data, ensure_ascii=False, default=str), encoding="utf-8")
-        os.replace(tmp, path)
+        from .atomic import atomic_write_json
+        atomic_write_json(path, data, indent=1)
     except OSError:
-        # 快照写不进去只是"下次没法自动续跑"，不该影响这一轮本身
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
+        # 快照写不进去只是“下次没法自动续跑”，不该影响这一轮本身。
+        pass
 
 
 def load(run_dir: Path | str) -> dict | None:

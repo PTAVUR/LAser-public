@@ -41,13 +41,14 @@ import _release_key as rk  # noqa: E402  和 make_release.py 共用"备用 Key"�
 OUT = ROOT / "release"
 DIST = OUT / "LAser-src"
 
-COPY_DIRS = ["app", "web", "skills", "scripts", "assets", "docs"]
+COPY_DIRS = ["app", "web", "skills", "scripts", "assets", "docs", "mobile"]
 COPY_FILES = [
     "main.py", "laser.spec", "requirements.txt", "README.md",
-    ".env.example", ".gitignore",
-    "LAser.bat", "LAser-debug.bat", "build_exe.bat",
+    ".env.example", ".gitignore", "LICENSE", "NOTICE.md",
+    "THIRD_PARTY_NOTICES.md", "LAser.bat", "LAser-debug.bat", "build_exe.bat",
 ]
-SKIP_DIR_NAMES = {"__pycache__", ".trash", ".git", ".venv", "build", "release"}
+SKIP_DIR_NAMES = {"__pycache__", ".trash", ".git", ".venv", "build", "release",
+                  "dist"}
 
 ENV_PLACEHOLDER = """\
 # ── 同伴环境配置（占位文件，Key 留空）──────────────────────────────
@@ -236,22 +237,38 @@ python scripts\\make_dev_kit.py          :: 重新打"给同伴"的源码包（�
 
 
 def _skip(name: str) -> bool:
-    return name in SKIP_DIR_NAMES or name.endswith(".pyc") or name.endswith(".log")
+    low = name.lower()
+    return (name in SKIP_DIR_NAMES or name.startswith(".")
+            or low in {"keystore.properties", "local.properties"}
+            or low.endswith((".pyc", ".log", ".key", ".pem", ".p12", ".pfx",
+                             ".jks", ".keystore")))
 
 
 def copy_tree(src: Path, dst: Path, skip_rel: tuple[str, ...] = ()) -> int:
     """整树复制。`skip_rel` 是**相对路径**（如 `cache/api`），不是目录名。
 
     为什么要按路径跳：`ext/route/cache` 里混着两种东西 ——
-    `cache/web/station_name.js` 是**必需的车站字典**（缺了路线规划直接崩），
-    `cache/api/` 才是可再生的响应缓存（3474 个文件、7.7 MB）。
-    按名字跳 cache 会把字典一起丢掉，这条是自测抓出来的。
+    `cache/web/station_name.js` 是车站字典，`cache/api/` 是响应缓存；两者都
+    来自第三方抓取，按 `ext/route/NOTICE.md` 不得再分发。源码包只带程序代码；
+    缺字典时路线技能会提示用户自己准备数据。
     """
     n = 0
     for root, dirs, files in os.walk(src):
         rel_root = Path(root).relative_to(src)
-        dirs[:] = [d for d in dirs if not _skip(d)
-                   and str((rel_root / d).as_posix()) not in skip_rel]
+        keep = []
+        for d in dirs:
+            rel = str((rel_root / d).as_posix())
+            if _skip(d) or rel in skip_rel:
+                continue
+            # 用户用 teach/tool_make 生成的内容不随源码包分发：
+            # skills/teach/<课程>、skills/tools/<自造工具>，但保留技能本体
+            # 的 tools/ 目录（那里是程序自带实现）。
+            parts = rel.split("/")
+            if (len(parts) >= 3 and parts[0] == "skills"
+                    and parts[1] in ("teach", "tools") and parts[2] != "tools"):
+                continue
+            keep.append(d)
+        dirs[:] = keep
         for f in files:
             if _skip(f) or f == ".env":
                 continue
@@ -277,11 +294,23 @@ _TEXT_EXT = {".py", ".md", ".txt", ".json", ".html", ".js", ".css", ".bat", ".sp
 _KEY_RE = re.compile(r"\bsk-(?!x{6,})[A-Za-z0-9_\-]{16,}\b")
 
 
+# 这些都是公开默认网关，不是作者私有地址；源码包/说明里出现属于正常。
+_PUBLIC_HOSTS = {"api.deepseek.com", "api.openai.com", "open.bigmodel.cn"}
+
+
 def own_hosts() -> tuple[str, ...]:
-    """本机 `.env` 里那把 Key 配的网关域名（清理和自检都按它来）。"""
-    base = rk.read_own_profile(ROOT).get("base_url") or ""
+    """本机 `.env` 里那把 Key 配的**私有**网关域名（清理和自检都按它来）。"""
+    prof = rk.read_own_profile(ROOT)
+    if not prof.get("key"):
+        return ()                    # 没配 Key，就没有需要保护的私有网关
+    base = prof.get("base_url") or ""
     m = re.match(r"https?://([^/?#]+)", base)
-    return (m.group(1),) if m else ()
+    if not m:
+        return ()
+    host = m.group(1)
+    if host.split(":")[0].lower() in _PUBLIC_HOSTS:
+        return ()
+    return (host,)
 
 
 def scrub_secrets(root: Path) -> int:
@@ -307,7 +336,7 @@ def scrub_secrets(root: Path) -> int:
     return hits
 
 
-def build(with_route: bool = True, with_cache: bool = False) -> int:
+def build(with_route: bool = True) -> int:
     if DIST.exists():
         shutil.rmtree(DIST)
     DIST.mkdir(parents=True)
@@ -317,7 +346,9 @@ def build(with_route: bool = True, with_cache: bool = False) -> int:
         src = ROOT / d
         if not src.is_dir():
             continue
-        n = copy_tree(src, DIST / d)
+        # 第三方真人语音/克隆参考音频不随源码包分发（授权不明确）。
+        skip = ("splash/audio",) if d == "web" else ()
+        n = copy_tree(src, DIST / d, skip_rel=skip)
         total += n
         print(f"  复制 {d}/（{n} 个文件）")
 
@@ -330,11 +361,13 @@ def build(with_route: bool = True, with_cache: bool = False) -> int:
             print(f"  ! 缺少 {f}（跳过）")
 
     if with_route and (ROOT / "ext" / "route").is_dir():
+        # 抓取数据（车站字典/时刻缓存）按 ext/route/NOTICE.md 不得再分发；
+        # 源码包只带程序代码，缺字典时路线技能会明确提示需要联网/不可用。
+        skip = ("cache/api", "cache/web", "data/schedule")
         n = copy_tree(ROOT / "ext" / "route", DIST / "ext" / "route",
-                      skip_rel=() if with_cache else ("cache/api",))
+                      skip_rel=skip)
         total += n
-        print(f"  复制 ext/route/（{n} 个文件；"
-              f"{'含全部缓存' if with_cache else '只留车站字典，响应缓存不带'}）")
+        print(f"  复制 ext/route/（{n} 个文件；不含抓取数据缓存）")
 
     # 源码包**不带任何凭据**（用户 2026-10-30 17:26 明确要求）：
     # 作者的 Key 和校园网关地址都不出现在包里，`.env` 只留空槽位 + 填法说明。
@@ -369,7 +402,8 @@ def build(with_route: bool = True, with_cache: bool = False) -> int:
 def verify() -> list[str]:
     bad: list[str] = []
 
-    for name in ("main.py", "laser.spec", "requirements.txt", "开发说明.md", ".env"):
+    for name in ("main.py", "laser.spec", "requirements.txt", "开发说明.md", ".env",
+                 "LICENSE", "NOTICE.md", "THIRD_PARTY_NOTICES.md"):
         if not (DIST / name).is_file():
             bad.append(f"缺少必需文件：{name}")
     for d in ("app", "web", "scripts", "skills"):
@@ -381,6 +415,19 @@ def verify() -> list[str]:
                       "LAser.exe", ".git", "laser-setup.log"):
         if (DIST / forbidden).exists():
             bad.append(f"把自己的东西打进去了：{forbidden}")
+    # 第三方语音/抓取数据授权不清晰，源码包不随附（见 THIRD_PARTY_NOTICES.md）。
+    for forbidden in ("web/splash/audio", "ext/route/cache/web",
+                      "ext/route/data/schedule", "data/splash"):
+        if (DIST / forbidden).exists():
+            bad.append(f"把不该分发的第三方素材打进去了：{forbidden}")
+    # Android 构建产物和签名材料绝不能进源码包。
+    for forbidden in ("mobile/android/dist", "mobile/android/keystore.properties",
+                      "mobile/android/local.properties"):
+        if (DIST / forbidden).exists():
+            bad.append(f"把 Android 构建/签名材料打进去了：{forbidden}")
+    for p in DIST.rglob("*"):
+        if p.is_file() and p.suffix.lower() in {".jks", ".keystore"}:
+            bad.append(f"源码包里出现签名文件：{p.relative_to(DIST)}")
 
     # 凭据：源码包里**不能有**我的 Key 和网关。发布包同样不内置 Key
     # （使用者第一次打开自己填），源码包更是要交给别人接手开发，不该夹带额度。
@@ -426,10 +473,9 @@ def verify() -> list[str]:
 def main() -> int:
     ap = argparse.ArgumentParser(description="生成交给同伴开发的源码包")
     ap.add_argument("--no-route", action="store_true", help="不带 ext/route")
-    ap.add_argument("--with-cache", action="store_true", help="带上路线缓存（默认不带）")
     args = ap.parse_args()
 
-    code = build(with_route=not args.no_route, with_cache=args.with_cache)
+    code = build(with_route=not args.no_route)
     if code:
         return code
 

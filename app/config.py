@@ -20,10 +20,12 @@ import os
 import re
 import sys
 import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from dotenv import load_dotenv
+
+from .atomic import atomic_write_json
 
 FROZEN = bool(getattr(sys, "frozen", False))
 
@@ -82,6 +84,9 @@ SEARCH_API_KEY=
 
 PORT=8000
 TEMPERATURE=0.2
+# 复读抑制：只作用于自由文本（收尾总结/联网作答），不影响规划 JSON
+FREQUENCY_PENALTY=0.3
+PRESENCE_PENALTY=0.2
 MAX_STEPS=12
 MAX_REPLANS=2
 # 规划超过多少秒后提示"可以边听歌边等"；0 = 关掉
@@ -138,11 +143,43 @@ def bootstrap_env() -> bool:
         return False
 
 
+def _env_file_encoding(path: Path) -> str | None:
+    """看 BOM 决定 `.env` 的编码；没有 BOM 就交给 python-dotenv 的默认判断。
+
+    Windows 记事本可以存成「UTF-16 LE + BOM」，而 python-dotenv 默认按 UTF-8
+    解码时会直接抛 UnicodeDecodeError（或读成一堆乱码），表现为整个 `.env`
+    像没生效。这里只认 BOM，不做无 BOM 的猜测 —— 猜错会把 GBK 中文读坏。
+    """
+    try:
+        with path.open("rb") as f:
+            head = f.read(2)
+    except OSError:
+        return None
+    if head in (b"\xff\xfe", b"\xfe\xff"):
+        return "utf-16"
+    if head == b"\xef\xbb":
+        return "utf-8-sig"
+    return None
+
+
+def _load_env_file(path: Path) -> None:
+    """按 BOM 选编码加载 `.env`；没有 BOM 时**不要传 encoding=None**。
+
+    python-dotenv 只在参数缺省时用 UTF-8；显式传 None 会退回系统码页（中文
+    Windows 是 GBK），一份正常 UTF-8 的 .env 反而读不了。
+    """
+    enc = _env_file_encoding(path)
+    if enc:
+        load_dotenv(path, encoding=enc)
+    else:
+        load_dotenv(path)
+
+
 _CREATED_ENV = bootstrap_env()
 # 打包后 .env 在 exe 旁边；同时兼容把 .env 打进包里的情况
-load_dotenv(ENV_PATH)
+_load_env_file(ENV_PATH)
 if not os.getenv("OPENAI_API_KEY"):
-    load_dotenv(RESOURCE_DIR / ".env")
+    _load_env_file(RESOURCE_DIR / ".env")
 
 
 def _int(name: str, default: int, lo: int | None = None, hi: int | None = None) -> int:
@@ -471,6 +508,40 @@ def _path_list(name: str, legacy: str, default: tuple[Path, ...]) -> tuple[Path,
     return default
 
 
+# ── 个性化提示词 ───────────────────────────────────────────────
+# 为什么不塞进 .env：提示词天然是多行的，而 .env 的 _env_value() 会把换行压成
+# 空格（否则一个值会把后面的配置项顶掉）。单独放一个 JSON，写入/读取都干净，
+# 手机同步接口也能原样取走。
+CUSTOM_PROMPT_FILE = "custom_prompt.json"
+CUSTOM_PROMPT_MAX = 8000
+
+
+def custom_prompt_path(workspace: Path) -> Path:
+    return Path(workspace) / CUSTOM_PROMPT_FILE
+
+
+def read_custom_prompt(workspace: Path) -> tuple[str, bool]:
+    """返回 (提示词, 是否与手机同步)。文件不存在/坏了就当作空提示词 + 默认同步。"""
+    try:
+        data = json.loads(custom_prompt_path(workspace).read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, TypeError):
+        return "", True
+    if not isinstance(data, dict):
+        return "", True
+    prompt = data.get("prompt")
+    if not isinstance(prompt, str):
+        prompt = ""
+    return prompt[:CUSTOM_PROMPT_MAX], bool(data.get("sync", True))
+
+
+def write_custom_prompt(workspace: Path, prompt: str, sync: bool) -> None:
+    text = str(prompt or "").strip()
+    if len(text) > CUSTOM_PROMPT_MAX:
+        raise ValueError(f"个性化提示词最多 {CUSTOM_PROMPT_MAX} 个字符")
+    atomic_write_json(custom_prompt_path(workspace),
+                      {"prompt": text, "sync": bool(sync)})
+
+
 @dataclass(frozen=True)
 class Config:
     api_key: str = (os.getenv("OPENAI_API_KEY") or "").strip()
@@ -489,6 +560,11 @@ class Config:
     base_url: str = (os.getenv("OPENAI_BASE_URL") or "https://api.deepseek.com/v1").strip()
     model: str = (os.getenv("MODEL") or "deepseek-chat").strip()
     temperature: float = _float("TEMPERATURE", 0.2)
+    # 复读抑制：frequency 管"同一个词/短语反复出现"，presence 管"同一个话题反复绕"。
+    # 只作用于自由文本（收尾总结/联网作答），不作用于规划 JSON 和工具参数，
+    # 避免把 JSON 键名或工具名压低。设为 0 可完全关闭。
+    frequency_penalty: float = _float("FREQUENCY_PENALTY", 0.3)
+    presence_penalty: float = _float("PRESENCE_PENALTY", 0.2)
 
     # 规划阶段的输出预算（tokens）。教案、计划这类长文是写在规划 JSON 里的，
     # 2400 只够一千六七百字 —— 一旦被截断，整份 JSON 得重写一遍，
@@ -684,11 +760,35 @@ class Config:
     # 跑完之后要不要让规划模型复核一遍结果（Antigravity 的 "planner steps back in"）。
     # 每轮至多多两次规划模型调用（复核一次 + 补步后不再复核）；离线模式自动跳过。
     orch_verify: bool = (os.getenv("ORCH_VERIFY") or "1").strip() in ("1", "true", "yes")
+    # 规划 / 执行模型在 models.json 里的 id。空 = 沿用旧行为：
+    # 规划用当前主模型，执行用 SUB_*（留空则继承主模型）。
+    # 存 id 而不是整套 Key：模型库改一条，这里自动跟着换，不会存两份过期的凭据。
+    orch_planner_model: str = (os.getenv("ORCH_PLANNER_MODEL") or "").strip()
+    orch_worker_model: str = (os.getenv("ORCH_WORKER_MODEL") or "").strip()
 
     # ── 远程访问（2026-11-26 M0）：手机 / 局域网浏览器连电脑上的 LAser ──
     # 默认关：开着才绑 0.0.0.0（desktop.py 按 True/False 选 host，需重启生效）。
     # 配对码是会话签名的密钥本身 —— 换一把等于把所有已连接设备踢下线。
     remote_access: bool = (os.getenv("REMOTE_ACCESS") or "0").strip() in ("1", "true", "yes")
+    # 远程访问必须加密：默认只允许 HTTPS（直接 TLS 或本机反代）。
+    # 没有证书时会退回只绑 127.0.0.1，交给 Tailscale/Caddy/nginx 终止 TLS。
+    remote_https_only: bool = (os.getenv("REMOTE_HTTPS_ONLY") or "1").strip() in (
+        "1", "true", "yes")
+    # 自动 TLS：没有手动证书时，启动时生成本机 CA + leaf。
+    # 手动 REMOTE_TLS_CERT/KEY 仍然优先，保留高级用户覆盖能力。
+    remote_tls_auto: bool = (os.getenv("REMOTE_TLS_AUTO") or "1").strip() in (
+        "1", "true", "yes")
+    remote_tls_cert: str = (os.getenv("REMOTE_TLS_CERT") or "").strip()
+    remote_tls_key: str = (os.getenv("REMOTE_TLS_KEY") or "").strip()
+    # LAN 直连的固定端口。随机端口会让手机保存的地址下次启动失效。
+    remote_lan_port: int = _int("REMOTE_LAN_PORT", 8443, 1024, 65535)
+    # auto = 同网优先 LAN，跨网切 Tailscale；lan = 只 LAN；tailscale = 只 Tailscale
+    remote_mode: str = (os.getenv("REMOTE_MODE") or "auto").strip().lower() or "auto"
+    # 程序自动配置的 Tailscale Serve 端口；0 = 还没启用。
+    remote_tailscale_port: int = _int("REMOTE_TAILSCALE_PORT", 0, 0, 65535)
+    # 启用时指向的内部 HTTP 端口；关闭 Serve 时要用同一个 target。
+    remote_tailscale_internal_port: int = _int(
+        "REMOTE_TAILSCALE_INTERNAL_PORT", 0, 0, 65535)
     # 留空时第一次「保存/生成」会自动造一把（空密钥的 HMAC 等于没锁门，不允许）。
     remote_token: str = (os.getenv("REMOTE_TOKEN") or "").strip()
 
@@ -829,6 +929,16 @@ class Config:
         return self.workspace / "runs"
 
     @property
+    def custom_prompt(self) -> str:
+        """用户长期偏好；附加在系统提示词后面，不替代工具/安全规则。"""
+        return read_custom_prompt(self.workspace)[0]
+
+    @property
+    def custom_prompt_sync(self) -> bool:
+        """默认与手机同步；关掉后手机保留自己的提示词。"""
+        return read_custom_prompt(self.workspace)[1]
+
+    @property
     def default_paths(self) -> bool:
         return (self.read_dirs == DEFAULT_READ_DIRS
                 and self.write_dirs == DEFAULT_WRITE_DIRS)
@@ -875,6 +985,38 @@ class Config:
             return "fallback"
         return "kernel" if self.is_plugin_model else "none"
 
+    def plugin_id(self) -> str:
+        """`kernel://<插件id>` 里的插件 id；不是插件模型就是空串。"""
+        if not self.is_plugin_model:
+            return ""
+        return str(self.base_url or "")[len("kernel://"):].split("/")[0].strip()
+
+    def plugin_running(self) -> bool | None:
+        """插件模型的内核现在在不在。
+
+        返回 True/False；`None` 表示宿主还没加载或插件不在当前列表里 —— 这类
+        "无法判断"不应把 `ready()` 误杀成不可用（预检会另外给清晰错误码）。
+        """
+        if not self.is_plugin_model:
+            return True
+        pid = self.plugin_id()
+        if not pid:
+            return False
+        try:
+            from .plugins import HOST
+
+            if not getattr(HOST, "_loaded", False):
+                return None
+            plugin = next((p for p in HOST.plugins if p.id == pid), None)
+            if plugin is None:
+                return None
+            if not getattr(plugin, "enabled", True) or not getattr(plugin, "available", True):
+                return False
+            bridge = HOST.bridge(pid)
+            return bool(bridge is not None and getattr(bridge, "port", 0))
+        except Exception:  # noqa: BLE001 —— 插件层坏了也不能把配置页带崩
+            return None
+
     # ── 从 AI 用的那套 ──
     def sub_credentials(self) -> tuple[str, str, str]:
         """从 AI 实际用的 (key, base_url, model)。哪项留空就继承主 AI 的哪一项。
@@ -898,8 +1040,14 @@ class Config:
         return m if m in ("free", "main", "custom") else "free"
 
     def _fix_custom(self) -> tuple[str, str]:
-        return ((self.fix_base_url or "").strip() or self.base_url,
-                (self.fix_model or "").strip() or self.model)
+        """自定义修错只认自己填的地址/模型，**不回退主对话**。
+
+        以前这里用 `or self.base_url` / `or self.model` 兜底，结果用户切到
+        custom 后只填了 Key，请求就悄悄发到主模型网关 —— 界面显示 custom，
+        实际却在用主对话的地址，排查时很难发现。缺了就留给 `fix_error()` 报错。
+        """
+        return ((self.fix_base_url or "").strip(),
+                (self.fix_model or "").strip())
 
     def fix_sealed_key(self) -> str:
         """程序里封存的那把免费 Key（app/sealed.py，界面上只读）。"""
@@ -911,12 +1059,16 @@ class Config:
             return ""
 
     def fix_key(self) -> str:
-        """免费模式优先用**内置封存**的那把；没有才用自己填的，再没有退回主对话。"""
-        if self.fix_mode_name() == "main":
+        """免费模式优先用**内置封存**的那把；没有才用自己填的，再没有退回主对话。
+
+        custom 是例外：它必须用自己填的 Key，不能拿主对话的 Key 发到自定义网关。
+        """
+        mode = self.fix_mode_name()
+        if mode == "main":
             return self.key()
-        if self.fix_mode_name() == "free":
+        if mode == "free":
             return self.fix_sealed_key() or (self.fix_api_key or "").strip() or self.key()
-        return (self.fix_api_key or "").strip() or self.key()
+        return (self.fix_api_key or "").strip()
 
     def fix_base(self) -> str:
         mode = self.fix_mode_name()
@@ -946,6 +1098,36 @@ class Config:
             return "free"
         return "main-fallback"
 
+    def fix_error(self) -> str:
+        """修错配置能不能真的发请求；空串 = 能。
+
+        单独抽出来是因为界面、`/api/fix/chat` 和连接测试都要用同一套判断：
+        以前三处各写一半，出现"界面显示可用、点发送却 502"的不一致。
+        custom 缺地址/模型/Key 都必须明确报错，不能悄悄回退主对话。
+        """
+        mode = self.fix_mode_name()
+        if mode == "custom":
+            if not (self.fix_base_url or "").strip():
+                return ("自定义修错模式缺少接口地址。请在「设置 → 修错」里填上，"
+                        "或把模式切回「跟随主对话」。")
+            if not (self.fix_model or "").strip():
+                return ("自定义修错模式缺少模型名。请在「设置 → 修错」里填上，"
+                        "或把模式切回「跟随主对话」。")
+            if not (self.fix_api_key or "").strip():
+                return ("自定义修错模式缺少 API Key。请在「设置 → 修错」里填上，"
+                        "或把模式切回「跟随主对话」。")
+        if not (self.fix_base() or "").strip():
+            return "修错模型没有接口地址，请到「设置 → 修错」里配置。"
+        if not (self.fix_model_name() or "").strip():
+            return "修错模型没有模型名，请到「设置 → 修错」里配置。"
+        if not self.fix_key():
+            return ("还没有可用的 API Key。修错默认用免费的智谱 GLM-4.7-Flash"
+                    "（内置 Key），或跟随主对话；也可以到「设置 → 修错」自己填一个。")
+        return ""
+
+    def fix_ready(self) -> bool:
+        return not self.fix_error()
+
     def fix_locked(self) -> bool:
         """免费模式下地址/Key/模型是**内置、只读**的（界面上不让改）。"""
         return self.fix_mode_name() == "free"
@@ -961,6 +1143,13 @@ class Config:
         if self.is_plugin_model:
             # 插件模型不需要 Key（见 PLUGIN_KEY 的注释）。这里必须放行，
             # 否则选完插件模型一按发送就弹"还没接入大模型"。
+            # 但如果插件明确已停用/加载失败/内核没在跑，提前说清楚，
+            # 不要等发请求时才由 live_base_url 抛一句笼统的错误。
+            running = self.plugin_running()
+            if running is False:
+                return False, (
+                    f"插件模型 {self.model} 现在用不了：插件 {self.plugin_id()} "
+                    "没有运行（可能已停用或加载失败），先到「设置 → 插件」处理。")
             return True, f"{self.model} @ 插件 {self.base_url[len('kernel://'):]}"
         if not self.key():
             return False, (
@@ -972,6 +1161,9 @@ class Config:
 
     def public(self) -> dict:
         """给前端看的配置，**绝不包含完整 Key**。"""
+        # ready() 会读 Key/插件状态，不能在一次 public() 里算两遍：
+        # 中间若刚好切了插件，会出现 ready=True 但 message 说不可用的矛盾。
+        ready, ready_message = self.ready()
         return {
             "mock": self.mock,
             "api_key_masked": mask_key(self.own_key()),
@@ -985,8 +1177,8 @@ class Config:
             "base_url": self.base_url,
             "model": self.model,
             "env_path": str(self.env_path),
-            "ready": self.ready()[0],
-            "message": self.ready()[1],
+            "ready": ready,
+            "message": ready_message,
             "net_consent": self.net_consent,
             "wait_hint": self.wait_hint,
             "wait_hint_music": self.wait_hint_music,
@@ -1009,9 +1201,21 @@ class Config:
             # 就是上面的 sub_effective_model，前端直接拿这两个字段拼说明。
             "agent_arch": self.agent_arch,
             "orch_verify": self.orch_verify,
+            "orch_planner_model": self.orch_planner_model,
+            "orch_worker_model": self.orch_worker_model,
             # 远程访问（2026-11-26 M0）：配对码只给打码形式 —— 明文只在
             # 「生成配对链接」那次（本机来源）短暂返回给设置页。
             "remote_access": self.remote_access,
+            "remote_https_only": self.remote_https_only,
+            "remote_tls_auto": self.remote_tls_auto,
+            "remote_tls_ready": bool(
+                self.remote_tls_cert and self.remote_tls_key
+                and Path(self.remote_tls_cert).is_file()
+                and Path(self.remote_tls_key).is_file()),
+            "remote_lan_port": self.remote_lan_port,
+            "remote_mode": self.remote_mode,
+            "remote_tailscale_port": self.remote_tailscale_port,
+            "remote_tailscale_internal_port": self.remote_tailscale_internal_port,
             "remote_token_masked": mask_secret(self.remote_token),
             # 本地小模型：只给开关与比例，硬件/预估由 /api/local-ai 单独算（要起进程）
             "local_ai": self.local_ai,
@@ -1061,6 +1265,13 @@ CONFIG = Config()
 CONFIG.ensure_dirs()
 
 
+def apply_custom_prompt(prompt: str, sync: bool | None = None) -> None:
+    """保存个性化提示词；sync=None 表示只改文字、不动同步开关。"""
+    _, current_sync = read_custom_prompt(CONFIG.workspace)
+    write_custom_prompt(CONFIG.workspace, prompt,
+                        current_sync if sync is None else bool(sync))
+
+
 # 注：早先这里会自动把内置示例数据铺到 workspace/data，
 # 2026-10-20 按要求去掉——程序不再带任何预置内容，
 # 首启时 workspace/data 就是空的，由用户自己放数据。
@@ -1073,9 +1284,10 @@ def mask_key(key: str) -> str:
     """只显示头尾，中间打码。日志和接口里都不能出现完整 Key。"""
     if not key:
         return ""
-    if len(key) <= 10:
+    # 只露后 4 位；短 Key 全遮。以前露前 5 位，11 位的 Key 只藏 2 个字符。
+    if len(key) <= 12:
         return "*" * len(key)
-    return f"{key[:5]}{'*' * (len(key) - 9)}{key[-4:]}"
+    return "*" * (len(key) - 4) + key[-4:]
 
 
 def mask_secret(key: str) -> str:
@@ -1143,6 +1355,17 @@ def _env_hot_update(updates: dict[str, str],
             object.__setattr__(CONFIG, name, val)
 
 
+def snapshot_config():
+    """拿一份原子配置快照：与所有 apply_* 的热更新共用一把锁。
+
+    `dataclasses.replace(CONFIG)` 是逐字段 getattr；如果另一个线程正在
+    `apply_settings` 改 Key/地址/模型，直接 replace 可能拿到“新 Key + 旧地址”。
+    运行线程必须从这一个入口拿快照。
+    """
+    with _ENV_LOCK:
+        return replace(CONFIG)
+
+
 def _read_env_text() -> str:
     """读 `.env` 原文。
 
@@ -1153,7 +1376,8 @@ def _read_env_text() -> str:
     if not ENV_PATH.exists():
         return ""
     data = ENV_PATH.read_bytes()
-    for enc in ("utf-8-sig", "gbk"):
+    encodings = ("utf-16",) if data[:2] in (b"\xff\xfe", b"\xfe\xff") else ()
+    for enc in encodings + ("utf-8-sig", "gbk"):
         try:
             return data.decode(enc)
         except UnicodeDecodeError:
@@ -1162,10 +1386,20 @@ def _read_env_text() -> str:
 
 
 def _env_value(value) -> str:
-    """写进 .env 的值只允许单行：换行会把后面的内容变成新的配置项。"""
-    text = str(value)
-    return (text.replace("\r", " ").replace("\n", " ")
+    """写进 .env 的值只允许单行，并处理会改变语义的字符。
+
+    `#` 在 dotenv 里会被当行内注释：值写 `abc#def` 时读回来可能只剩 `abc`。
+    带 `#`、首尾空白或引号的值统一加双引号（并转义反斜杠/双引号），
+    保证「写进去什么，读出来就是什么」。
+    """
+    text = (str(value).replace("\r", " ").replace("\n", " ")
             .replace("\x00", ""))
+    # 反斜杠不是问题（Windows 路径本来就是 `C:\...`），不要为了它给整段
+    # 路径加引号；只有 `#`、首尾空白、引号才需要保护。
+    if "#" in text or text != text.strip() or '"' in text:
+        escaped = text.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+    return text
 
 
 def _update_env_file(updates: dict[str, str]) -> None:
@@ -1176,12 +1410,18 @@ def _update_env_file(updates: dict[str, str]) -> None:
 
     remaining = {k: _env_value(v) for k, v in updates.items()}
     out: list[str] = []
+    written: set[str] = set()
     for line in text.splitlines():
         stripped = line.strip()
         if stripped and not stripped.startswith("#") and "=" in stripped:
             key = stripped.split("=", 1)[0].strip()
             if key in remaining:
                 out.append(f"{key}={remaining.pop(key)}")
+                written.add(key)
+                continue
+            # 同名键只保留第一处：python-dotenv 通常以最后一处为准，
+            # 只改第一处会让重启后仍旧用旧值。
+            if key in written:
                 continue
         out.append(line)
 
@@ -1246,6 +1486,32 @@ def apply_settings(api_key: str, base_url: str, model: str, mock: bool,
     if notify_sound is not None:
         attrs["notify_sound"] = bool(notify_sound)
     _env_hot_update(updates, attrs)
+
+
+def apply_ui_settings(wait_hint: bool | None = None,
+                      wait_hint_music: bool | None = None,
+                      fx_scroll: bool | None = None,
+                      fx_overshoot: bool | None = None,
+                      notify_sound: bool | None = None) -> None:
+    """只更新交互开关，不碰 API Key / base_url / 模型。
+
+    给远程普通设置用：这些字段不会改变数据去向，适合默认放行；
+    None = 这次不改（与 apply_settings 的约定一致）。
+    """
+    updates: dict[str, str] = {}
+    attrs: dict[str, object] = {}
+    for name, key, val in (
+        ("wait_hint", "WAIT_HINT", wait_hint),
+        ("wait_hint_music", "WAIT_HINT_MUSIC", wait_hint_music),
+        ("fx_scroll", "FX_SCROLL", fx_scroll),
+        ("fx_overshoot", "FX_OVERSHOOT", fx_overshoot),
+        ("notify_sound", "NOTIFY_SOUND", notify_sound),
+    ):
+        if val is not None:
+            updates[key] = "1" if val else "0"
+            attrs[name] = bool(val)
+    if updates:
+        _env_hot_update(updates, attrs)
 
 
 def apply_voice_settings(enabled: bool | None = None, service: str | None = None,
@@ -1482,12 +1748,15 @@ def apply_parallel_settings(parallel: bool | None = None,
 
 
 def apply_orch_settings(agent_arch: str | None = None,
-                        orch_verify: bool | None = None) -> None:
+                        orch_verify: bool | None = None,
+                        orch_planner_model: str | None = None,
+                        orch_worker_model: str | None = None) -> None:
     """写入「多机器人（Orchestrator）」的配置并热更新内存里的值。
 
     参数 None = 这次不改（与 apply_parallel_settings 同一套约定）。
     `agent_arch` 只认 classic / orchestrator，别的值当场抛 —— 走错架构名的
     那一轮会在接口层就被拦下，而不是默默跑回老路径让人以为切换生效了。
+    模型字段存 models.json 的 id；空串表示清除，回到旧的继承规则。
     """
     updates: dict[str, str] = {}
     attrs: dict[str, object] = {}
@@ -1500,6 +1769,14 @@ def apply_orch_settings(agent_arch: str | None = None,
     if orch_verify is not None:
         updates["ORCH_VERIFY"] = "1" if orch_verify else "0"
         attrs["orch_verify"] = bool(orch_verify)
+    if orch_planner_model is not None:
+        mid = str(orch_planner_model or "").strip()
+        updates["ORCH_PLANNER_MODEL"] = mid
+        attrs["orch_planner_model"] = mid
+    if orch_worker_model is not None:
+        mid = str(orch_worker_model or "").strip()
+        updates["ORCH_WORKER_MODEL"] = mid
+        attrs["orch_worker_model"] = mid
     if not updates:
         return
     _env_hot_update(updates, attrs)
@@ -1507,7 +1784,11 @@ def apply_orch_settings(agent_arch: str | None = None,
 
 def apply_remote_settings(enabled: bool | None = None,
                          token: str | None = None,
-                         regenerate: bool = False) -> None:
+                         regenerate: bool = False,
+                         mode: str | None = None,
+                         tailscale_port: int | None = None,
+                         tailscale_internal_port: int | None = None,
+                         lan_port: int | None = None) -> None:
     """写入「远程访问」的配置并热更新内存里的值（2026-11-26 M0）。
 
     与其它 apply_* 同一套约定：None = 这次不改。两个特殊语义：
@@ -1524,11 +1805,37 @@ def apply_remote_settings(enabled: bool | None = None,
     if enabled is not None:
         updates["REMOTE_ACCESS"] = "1" if enabled else "0"
         attrs["remote_access"] = bool(enabled)
+    if mode is not None:
+        m = str(mode).strip().lower()
+        if m not in ("auto", "lan", "tailscale"):
+            raise ValueError("远程模式只能是 auto / lan / tailscale")
+        updates["REMOTE_MODE"] = m
+        attrs["remote_mode"] = m
+    if tailscale_port is not None:
+        port = max(0, min(int(tailscale_port), 65535))
+        updates["REMOTE_TAILSCALE_PORT"] = str(port)
+        attrs["remote_tailscale_port"] = port
+    if tailscale_internal_port is not None:
+        port = max(0, min(int(tailscale_internal_port), 65535))
+        updates["REMOTE_TAILSCALE_INTERNAL_PORT"] = str(port)
+        attrs["remote_tailscale_internal_port"] = port
+    if lan_port is not None:
+        port = max(1024, min(int(lan_port), 65535))
+        updates["REMOTE_LAN_PORT"] = str(port)
+        attrs["remote_lan_port"] = port
 
     eff_enabled = (attrs.get("remote_access") if "remote_access" in attrs
                    else CONFIG.remote_access)
-    new_token = secrets.token_hex(16) if regenerate else (token or "").strip() or None
-    if eff_enabled and not (new_token or CONFIG.remote_token):
+    # None = 这次不改；空串 = 明确清空（开启远程时会立刻补一把新码）。
+    if regenerate:
+        new_token = secrets.token_hex(16)
+    elif token is not None:
+        new_token = str(token).strip()
+    else:
+        new_token = None
+    current = (new_token if new_token is not None
+               else (CONFIG.remote_token or "").strip())
+    if eff_enabled and not current:
         new_token = secrets.token_hex(16)          # 开着却没锁 → 自动配锁
     if new_token is not None:
         updates["REMOTE_TOKEN"] = new_token
@@ -1614,7 +1921,8 @@ def apply_fix_settings(api_key: str, base_url: str, model: str,
     Key 留空 = 清空（退回"未配置"），因为修错这套没有备用 Key 可退 ——
     留空时界面就该提示"去配一个"，而不是悄悄沿用主模型的 Key。
     """
-    # 留空的含义随模式而定：free → 空 Key 时退回主对话；custom → 空地址/模型时用主配置的。
+    # 留空的含义随模式而定：free → 空 Key 时退回主对话；
+    # custom → 空地址/模型/Key 就是"没配好"，由 fix_error() 明确报错，绝不回退主配置。
     api_key = (api_key or "").strip()
     base_url = (base_url or "").strip()
     model = (model or "").strip()

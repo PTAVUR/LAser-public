@@ -41,6 +41,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import re
 import socket
 import subprocess
@@ -1086,8 +1087,12 @@ def _cache_get(key: str) -> bytes | None:
 
 def _cache_put(key: str, data: bytes) -> None:
     try:
-        Path(CONFIG.voice_cache_dir).mkdir(parents=True, exist_ok=True)
-        (Path(CONFIG.voice_cache_dir) / key).write_bytes(data)
+        d = Path(CONFIG.voice_cache_dir)
+        d.mkdir(parents=True, exist_ok=True)
+        p = d / key
+        tmp = p.with_name(f"{p.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        tmp.write_bytes(data)
+        os.replace(tmp, p)
         _cache_prune(200)
     except OSError:
         pass

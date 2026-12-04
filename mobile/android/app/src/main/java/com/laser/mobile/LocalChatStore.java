@@ -6,6 +6,7 @@ import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.database.sqlite.SQLiteDatabase;
 import android.database.sqlite.SQLiteOpenHelper;
+import android.util.Log;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -34,7 +35,7 @@ import java.util.UUID;
 final class LocalChatStore extends SQLiteOpenHelper {
 
     private static final String DB_NAME = "laser_chat.db";
-    private static final int DB_VERSION = 1;
+    private static final int DB_VERSION = 2;
 
     private static final String T_CONV = "conversations";
     private static final String T_MSG = "messages";
@@ -80,6 +81,7 @@ final class LocalChatStore extends SQLiteOpenHelper {
                 + "role TEXT NOT NULL,"
                 + "content TEXT NOT NULL DEFAULT '',"
                 + "thinking TEXT NOT NULL DEFAULT '',"
+                + "thinking_ms INTEGER NOT NULL DEFAULT 0,"
                 + "status TEXT NOT NULL DEFAULT 'done',"
                 + "error TEXT,"
                 + "model TEXT,"
@@ -92,8 +94,63 @@ final class LocalChatStore extends SQLiteOpenHelper {
     }
 
     @Override
+    public void onOpen(SQLiteDatabase db) {
+        super.onOpen(db);
+        // 旧版本异常升级可能留下 version=2 但缺 thinking_ms 的库；
+        // 在打开时补列，避免只有 openJson 能读、发送/分支查询却崩。
+        try {
+            if (!hasColumn(db, T_MSG, "thinking_ms")) {
+                db.execSQL("ALTER TABLE " + T_MSG
+                        + " ADD COLUMN thinking_ms INTEGER NOT NULL DEFAULT 0");
+            }
+            THINKING_COL = 1;
+        } catch (Exception e) {
+            Log.e("LAserChat", "onOpen 补 thinking_ms 失败", e);
+        }
+    }
+
+    @Override
     public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
         // v1 是初始版本；以后只在这里加迁移，不要重建表（会丢历史）。
+        // v2：记录思考用时，供手机端标题显示「已思考（用时 N 秒）」。
+        if (oldVersion < 2) {
+            try {
+                db.execSQL("ALTER TABLE " + T_MSG
+                        + " ADD COLUMN thinking_ms INTEGER NOT NULL DEFAULT 0");
+            } catch (Exception e) {
+                // 列已存在可以继续；如果列真的没加上，绝不能把版本号静默写成 2。
+                if (!hasColumn(db, T_MSG, "thinking_ms")) {
+                    Log.e("LAserChat", "upgrade: thinking_ms 添加失败", e);
+                    throw new IllegalStateException("数据库升级失败：thinking_ms 未创建", e);
+                }
+            }
+            THINKING_COL = 1;
+        }
+    }
+
+    /** 0=未检测，1=有，2=没有；避免每次 openJson 都跑 PRAGMA table_info。 */
+    private static volatile int THINKING_COL = 0;
+
+    private static boolean thinkingColumn(SQLiteDatabase db) {
+        int known = THINKING_COL;
+        if (known == 1) return true;
+        if (known == 2) return false;
+        boolean has = hasColumn(db, T_MSG, "thinking_ms");
+        THINKING_COL = has ? 1 : 2;
+        return has;
+    }
+
+    private static boolean hasColumn(SQLiteDatabase db, String table, String column) {
+        try (Cursor c = db.rawQuery("PRAGMA table_info(" + table + ")", null)) {
+            int idx = c.getColumnIndex("name");
+            if (idx < 0) return false;
+            while (c.moveToNext()) {
+                if (column.equalsIgnoreCase(c.getString(idx))) return true;
+            }
+        } catch (Exception e) {
+            Log.e("LAserChat", "PRAGMA table_info 失败", e);
+        }
+        return false;
     }
 
     // ── 会话 ──────────────────────────────────────────────────
@@ -109,8 +166,11 @@ final class LocalChatStore extends SQLiteOpenHelper {
                 v.put("updated_at", System.currentTimeMillis());
                 getWritableDatabase().update(T_MSG, v,
                         "status IN ('pending','streaming')", null);
-            } catch (Exception ignored) { }
-            STALE_MARKED = true;
+                // 只有更新成功才记“已处理”；DB locked/磁盘错误时下次启动还能再试。
+                STALE_MARKED = true;
+            } catch (Exception e) {
+                Log.e("LAserChat", "清理残留 streaming 失败，启动时重试", e);
+            }
         }
     }
 
@@ -121,8 +181,7 @@ final class LocalChatStore extends SQLiteOpenHelper {
             SQLiteDatabase db = getWritableDatabase();
             JSONArray out = new JSONArray();
             try (Cursor c = db.rawQuery(
-                    "SELECT c.id, c.title, c.created_at, c.updated_at, c.pinned,"
-                            + " (SELECT COUNT(*) FROM " + T_MSG + " m WHERE m.conversation_id=c.id)"
+                    "SELECT c.id, c.title, c.created_at, c.updated_at, c.pinned"
                             + " FROM " + T_CONV + " c WHERE c.deleted_at IS NULL"
                             + " ORDER BY c.pinned DESC, c.updated_at DESC", null)) {
                 while (c.moveToNext()) {
@@ -133,7 +192,6 @@ final class LocalChatStore extends SQLiteOpenHelper {
                         o.put("createdAt", c.getLong(2));
                         o.put("updatedAt", c.getLong(3));
                         o.put("pinned", c.getInt(4) != 0);
-                        o.put("messageCount", c.getInt(5));
                     } catch (Exception ignored) { }
                     out.put(o);
                 }
@@ -192,11 +250,24 @@ final class LocalChatStore extends SQLiteOpenHelper {
         }
     }
 
+    /** 删除会话：软删除，列表/打开都不再返回；消息仍留在库里，避免误删后无法恢复。 */
+    void deleteConversation(String id) {
+        synchronized (lock) {
+            if (id == null || id.isEmpty()) return;
+            ContentValues v = new ContentValues();
+            v.put("deleted_at", System.currentTimeMillis());
+            v.put("pinned", 0);
+            getWritableDatabase().update(T_CONV, v, "id=? AND deleted_at IS NULL",
+                    new String[]{id});
+        }
+    }
+
     /** 打开一条会话：完整消息树 + 当前选中路径。 */
     String openJson(String id) {
         synchronized (lock) {
             SQLiteDatabase db = getWritableDatabase();
             JSONObject out = new JSONObject();
+            String rootId = "";
             try (Cursor c = db.rawQuery(
                     "SELECT id, title, created_at, updated_at, pinned, root_message_id"
                             + " FROM " + T_CONV + " WHERE id=? AND deleted_at IS NULL",
@@ -208,14 +279,17 @@ final class LocalChatStore extends SQLiteOpenHelper {
                 out.put("updatedAt", c.getLong(3));
                 out.put("pinned", c.getInt(4) != 0);
                 out.put("rootMessageId", c.isNull(5) ? JSONObject.NULL : c.getString(5));
+                rootId = c.isNull(5) ? "" : c.getString(5);
             } catch (Exception e) {
                 return "{}";
             }
             JSONArray arr = new JSONArray();
             boolean streaming = false;
+            String thinkingCol = thinkingColumn(db)
+                    ? "thinking_ms" : "0 AS thinking_ms";
             try (Cursor c = db.rawQuery(
                     "SELECT id, parent_id, selected_child_id, role, content, thinking,"
-                            + " status, error, model, created_at, updated_at"
+                            + " " + thinkingCol + ", status, error, model, created_at, updated_at"
                             + " FROM " + T_MSG + " WHERE conversation_id=? ORDER BY created_at, id",
                     new String[]{id})) {
                 while (c.moveToNext()) {
@@ -226,23 +300,50 @@ final class LocalChatStore extends SQLiteOpenHelper {
                     m.put("role", c.getString(3));
                     m.put("content", c.getString(4));
                     m.put("thinking", c.getString(5));
-                    m.put("status", c.getString(6));
-                    m.put("error", c.isNull(7) ? "" : c.getString(7));
-                    m.put("model", c.isNull(8) ? "" : c.getString(8));
-                    m.put("createdAt", c.getLong(9));
-                    m.put("updatedAt", c.getLong(10));
-                    if ("streaming".equals(c.getString(6)) || "pending".equals(c.getString(6))) {
-                        streaming = true;
-                    }
+                    m.put("thinkingMs", c.getLong(6));
+                    m.put("status", c.getString(7));
+                    m.put("error", c.isNull(8) ? "" : c.getString(8));
+                    m.put("model", c.isNull(9) ? "" : c.getString(9));
+                    m.put("createdAt", c.getLong(10));
+                    m.put("updatedAt", c.getLong(11));
                     arr.put(m);
                 }
-            } catch (Exception ignored) { }
+            } catch (Exception e) {
+                Log.e("LAserChat", "openJson 读取消息失败", e);
+                try {
+                    out.put("loadError", "读取消息失败：" + e.getMessage());
+                } catch (Exception ignored) { }
+            }
+            streaming = pathStreaming(arr, rootId);
             try {
                 out.put("messages", arr);
                 out.put("streaming", streaming);
             } catch (Exception ignored) { }
             return out.toString();
         }
+    }
+
+    /** 只看当前 selected_child_id 路径上的最后状态，别让旧分支的 pending 卡住整个会话。 */
+    private static boolean pathStreaming(JSONArray arr, String rootId) {
+        if (arr == null || rootId == null || rootId.isEmpty()) return false;
+        java.util.Map<String, JSONObject> byId = new java.util.HashMap<>();
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject m = arr.optJSONObject(i);
+            if (m != null) byId.put(m.optString("id", ""), m);
+        }
+        java.util.Set<String> seen = new java.util.HashSet<>();
+        String cur = rootId;
+        while (cur != null && !cur.isEmpty() && seen.add(cur)) {
+            JSONObject m = byId.get(cur);
+            if (m == null) break;
+            String status = m.optString("status", "");
+            if ("assistant".equals(m.optString("role", ""))
+                    && ("streaming".equals(status) || "pending".equals(status))) {
+                return true;
+            }
+            cur = m.isNull("selectedChildId") ? "" : m.optString("selectedChildId", "");
+        }
+        return false;
     }
 
     // ── 消息 / 分支 ───────────────────────────────────────────
@@ -309,11 +410,21 @@ final class LocalChatStore extends SQLiteOpenHelper {
         }
     }
 
+    /** 思考用时只写一次；不碰 updated_at，避免一条旧回答因为补时长跳到会话列表顶部。 */
+    void updateThinkingMs(String id, long ms) {
+        synchronized (lock) {
+            if (id == null || id.isEmpty() || ms <= 0) return;
+            ContentValues v = new ContentValues();
+            v.put("thinking_ms", ms);
+            getWritableDatabase().update(T_MSG, v, "id=?", new String[]{id});
+        }
+    }
+
     Message message(String id) {
         synchronized (lock) {
             try (Cursor c = getWritableDatabase().rawQuery(
                     "SELECT id, conversation_id, parent_id, selected_child_id, role, content,"
-                            + " thinking, status, error, model, created_at"
+                            + " thinking, thinking_ms, status, error, model, created_at"
                             + " FROM " + T_MSG + " WHERE id=?", new String[]{id})) {
                 if (c.moveToFirst()) return readMessage(c);
             }
@@ -433,7 +544,7 @@ final class LocalChatStore extends SQLiteOpenHelper {
         synchronized (lock) {
             try (Cursor c = getWritableDatabase().rawQuery(
                     "SELECT id, conversation_id, parent_id, selected_child_id, role, content,"
-                            + " thinking, status, error, model, created_at"
+                            + " thinking, thinking_ms, status, error, model, created_at"
                             + " FROM " + T_MSG + " WHERE id=? AND conversation_id=?",
                     new String[]{id, convId})) {
                 if (c.moveToFirst()) return readMessage(c);
@@ -446,7 +557,7 @@ final class LocalChatStore extends SQLiteOpenHelper {
         List<Message> out = new ArrayList<>();
         try (Cursor c = db.rawQuery(
                 "SELECT id, conversation_id, parent_id, selected_child_id, role, content,"
-                        + " thinking, status, error, model, created_at"
+                        + " thinking, thinking_ms, status, error, model, created_at"
                         + " FROM " + T_MSG + " WHERE conversation_id=? ORDER BY created_at, id",
                 new String[]{convId})) {
             while (c.moveToNext()) out.add(readMessage(c));
@@ -479,10 +590,11 @@ final class LocalChatStore extends SQLiteOpenHelper {
         m.role = c.getString(4);
         m.content = c.getString(5);
         m.thinking = c.getString(6);
-        m.status = c.getString(7);
-        m.error = c.isNull(8) ? "" : c.getString(8);
-        m.model = c.isNull(9) ? "" : c.getString(9);
-        m.createdAt = c.getLong(10);
+        m.thinkingMs = c.getLong(7);
+        m.status = c.getString(8);
+        m.error = c.isNull(9) ? "" : c.getString(9);
+        m.model = c.isNull(10) ? "" : c.getString(10);
+        m.createdAt = c.getLong(11);
         return m;
     }
 
@@ -507,11 +619,15 @@ final class LocalChatStore extends SQLiteOpenHelper {
                 sp.edit().putBoolean("legacy_migrated", true).apply();
                 return;
             }
-            String conv = createConversation("");
+            String conv = null;
             String parent = null;
+            boolean committed = false;
             SQLiteDatabase db = getWritableDatabase();
             db.beginTransaction();
             try {
+                // 会话创建也放进事务：迁移中途失败时回滚，不会留下一个空会话
+                // 让下次启动误判“已有数据，已经迁移过”。
+                conv = createConversation("");
                 for (int i = 0; i < old.length(); i++) {
                     JSONObject o = old.optJSONObject(i);
                     if (o == null) continue;
@@ -523,12 +639,20 @@ final class LocalChatStore extends SQLiteOpenHelper {
                     parent = id;
                 }
                 db.setTransactionSuccessful();
+                committed = true;
+            } catch (Exception e) {
+                Log.e("LAserChat", "旧 history 迁移失败，下次启动重试", e);
             } finally {
                 db.endTransaction();
+                // 事务真正提交后再记“已迁移”，否则磁盘错误会把历史永久跳过。
+                if (committed) {
+                    // 迁移成功后再删明文旧历史，避免数据库里明明已有一份还长期留明文。
+                    sp.edit().putBoolean("legacy_migrated", true)
+                            .remove("history").apply();
+                }
             }
-            sp.edit().putBoolean("legacy_migrated", true).apply();
-        } catch (Exception ignored) {
-            // 迁移失败不能挡住新会话；下次打开还会重试。
+        } catch (Exception e) {
+            Log.e("LAserChat", "旧 history 迁移入口失败", e);
         }
     }
 
@@ -581,5 +705,6 @@ final class LocalChatStore extends SQLiteOpenHelper {
         String id, conversationId, parentId, selectedChildId, role, content, thinking,
                 status, error, model;
         long createdAt;
+        long thinkingMs;
     }
 }

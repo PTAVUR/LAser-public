@@ -149,9 +149,20 @@ _ALLOWED_IMPORTS = {
     "collections", "itertools", "functools", "operator", "string", "textwrap",
     "csv", "io", "base64", "hashlib", "uuid", "random", "decimal", "fractions",
     "html", "unicodedata", "difflib", "copy", "glob", "typing", "dataclasses",
-    "enum", "zipfile", "os", "xml", "locale", "platform",
+    "enum", "zipfile", "xml", "locale", "os",
     "pandas", "numpy", "openpyxl", "docx", "docx.shared", "PIL",
 }
+_BANNED_OS_SYMBOLS = {
+    "environ", "getenv", "putenv", "unsetenv", "system", "popen", "startfile",
+    "remove", "unlink", "rmdir", "removedirs", "rename", "renames", "replace",
+    "chmod", "chown", "kill", "killpg", "abort", "_exit", "execv", "execve",
+    "execl", "spawnl", "spawnv", "fork", "truncate", "open", "write", "fdopen",
+    "mkdir", "makedirs", "link", "symlink", "utime",
+}
+# 生成工具只拿到 args 和受限 ctx；这些宿主属性会泄漏 Key/沙箱/确认回调。
+_BANNED_CTX_ATTRS = {"cfg", "confirm", "emit", "cancelled",
+                     "run_id", "step_results", "web_notes", "spawn",
+                     "artifacts_dir"}
 
 # 允许 import 但个别函数绝不能碰的（模块名, 属性名）
 _BANNED_ATTR = {
@@ -161,6 +172,7 @@ _BANNED_ATTR = {
     ("os", "kill"), ("os", "killpg"), ("os", "abort"), ("os", "_exit"),
     ("os", "execv"), ("os", "execve"), ("os", "execl"), ("os", "spawnl"),
     ("os", "spawnv"), ("os", "fork"), ("os", "putenv"), ("os", "truncate"),
+    ("os", "environ"), ("os", "getenv"),
     ("os", "system"),
     # 这些不是"起进程"，但能绕过 open() 闸门直接写盘
     ("os", "open"), ("os", "write"), ("os", "fdopen"), ("os", "mkdir"),
@@ -168,9 +180,12 @@ _BANNED_ATTR = {
     ("io", "open"),
 }
 # 按方法名拦（不依赖变量名/别名）：DataFrame.to_pickle 这类能执行任意代码。
+# 注意不要拦 str.replace / DataFrame.replace 这类正常计算；文件删除/改名由
+# 运行时 audit hook 按目标路径兜底。
 _BANNED_METHODS = {"to_pickle", "read_pickle", "read_hdf", "to_hdf"}
-# 连名字都不许出现的调用（内置函数层面）
-_BANNED_CALLS = {"eval", "exec", "compile", "__import__", "breakpoint", "exit", "quit"}
+# 连名字都不许出现的调用（内置函数层面）。getattr/vars 可以绕过 ctx 的静态检查。
+_BANNED_CALLS = {"eval", "exec", "compile", "__import__", "breakpoint", "exit", "quit",
+                 "getattr", "setattr", "delattr", "vars", "globals", "locals"}
 # 名字里出现这些词就已经很可疑：宁可误拒，也不让"写文件顺手把人家目录搬走"过去
 _SUSPICIOUS = re.compile(r"(?i)(rmtree|shutil|subprocess|ctypes|winreg|socket|requests|urllib|ftplib|telnet|smtplib|pickle|marshal|自启|注册表)")
 
@@ -193,9 +208,14 @@ def _slug(name: str) -> str:
 
 
 def _inside(child: Path, parent: Path) -> bool:
-    c = os.path.normcase(str(child))
-    p = os.path.normcase(str(parent))
-    return c == p or c.startswith(p + os.sep)
+    # 与 sandbox 同一口径：盘符根 D:\ 不能拼成 D:\\ 前缀，D:\data 也不能
+    # 误匹配 D:\data2。失败关闭。
+    try:
+        c = os.path.normcase(os.path.realpath(os.fspath(child)))
+        p = os.path.normcase(os.path.realpath(os.fspath(parent)))
+        return os.path.commonpath([c, p]) == p
+    except (OSError, ValueError, TypeError):
+        return False
 
 
 # ── 静态检查 ────────────────────────────────────────────────────────
@@ -232,28 +252,29 @@ def check_code(code: str) -> list[str]:
             if root not in _ALLOWED_IMPORTS:
                 problems.append(f"不能 from {node.module} import …（只允许纯计算/办公格式的库）")
             for a in node.names:
+                if root == "io" and a.name == "open":
+                    problems.append("不能 from io import open（会绕过文件写入闸门）")
+                if root == "os" and a.name.split(".")[0] in _BANNED_OS_SYMBOLS:
+                    problems.append(f"不能 from os import {a.name}（会绕过沙箱/读取环境）")
                 aliases[a.asname or a.name] = f"{node.module}.{a.name}"
         elif isinstance(node, ast.Call):
             if isinstance(node.func, ast.Name) and node.func.id in _BANNED_CALLS:
                 problems.append(f"不能调用 {node.func.id}()")
-            # getattr(os, "system") 这种绕过方式也挡一下：第二个参数是
-            # 字符串常量时，直接在静态检查里判定。
-            if (isinstance(node.func, ast.Name) and node.func.id == "getattr"
-                    and len(node.args) >= 2 and isinstance(node.args[1], ast.Constant)
-                    and isinstance(node.args[1].value, str)
-                    and node.args[1].value.split(".")[-1] in
-                    {a for _, a in _BANNED_ATTR} | _BANNED_METHODS):
-                problems.append(f"不能通过 getattr 调用 {node.args[1].value}()")
         elif isinstance(node, ast.Name):
             if node.id in ("__builtins__", "__loader__", "__spec__"):
                 problems.append(f"不能使用 {node.id}")
         elif isinstance(node, ast.Attribute):
             if node.attr in _BANNED_METHODS:
                 problems.append(f"不能调用 {node.attr}()")
+            if (node.attr.startswith("__") and node.attr.endswith("__")
+                    and node.attr != "__name__"):
+                problems.append(f"不能访问内部属性 {node.attr}")
             if isinstance(node.value, ast.Name):
                 base = aliases.get(node.value.id, node.value.id)
                 if (base.split(".")[0], node.attr) in _BANNED_ATTR:
                     problems.append(f"不能调用 {base}.{node.attr}()")
+                if node.value.id == "ctx" and node.attr in _BANNED_CTX_ATTRS:
+                    problems.append(f"生成工具不能访问 ctx.{node.attr}")
     # 必须有一个 run(args, ctx) 入口 —— 否则存下来也只是个摆设
     has_run = any(isinstance(n, ast.FunctionDef) and n.name == "run" for n in tree.body)
     if not has_run:
@@ -380,6 +401,45 @@ def save_tool(cfg, name: str, purpose: str, params: dict, code: str,
     return folder
 
 
+class _SandboxView:
+    """生成工具能用的沙箱入口：只保留 resolve/rel 这类正常方法。
+
+    根目录列表不暴露，避免生成代码据此拼出程序目录；即使能拼，open 闸门
+    和 audit hook 仍会按实际路径再拦一次。
+    """
+
+    def __init__(self, sandbox):
+        object.__setattr__(self, "_sb", sandbox)
+
+    def __getattr__(self, name):
+        if name.startswith("_") or name in {"read_roots", "write_roots", "runs_root"}:
+            raise AttributeError(f"生成工具不能访问 sandbox.{name}")
+        return getattr(object.__getattribute__(self, "_sb"), name)
+
+
+class _GeneratedCtx:
+    """给生成工具的窄上下文：保留 out_path/sandbox.resolve，挡住宿主字段。
+
+    静态检查只认 `ctx.cfg` 这种直写；`getattr(ctx, "cfg")` 能绕过它，所以
+    运行时再包一层。cfg 里有 API Key，confirm 能跳过用户确认，emit 能伪造
+    进度事件 —— 这些都不该让一段模型生成的代码拿到。
+    """
+
+    def __init__(self, ctx):
+        object.__setattr__(self, "_ctx", ctx)
+        object.__setattr__(self, "_sandbox", _SandboxView(getattr(ctx, "sandbox", None)))
+
+    def __getattribute__(self, name):
+        if name.startswith("_") or name in _BANNED_CTX_ATTRS:
+            raise AttributeError(f"生成工具不能访问 ctx.{name}")
+        if name == "sandbox":
+            return object.__getattribute__(self, "_sandbox")
+        return getattr(object.__getattribute__(self, "_ctx"), name)
+
+    def __setattr__(self, name, value):
+        raise AttributeError("生成工具不能修改宿主上下文")
+
+
 def run_tool(cfg, name: str, args: dict, ctx, timeout: int = 120) -> dict:
     """跑一次生成的工具，返回 {ok, summary, data, error}。
 
@@ -407,7 +467,7 @@ def run_tool(cfg, name: str, args: dict, ctx, timeout: int = 120) -> dict:
                 box["error"] = "这个工具没有 run(args, ctx) 入口"
                 return
             with contextlib.redirect_stdout(buf):
-                box["value"] = fn(dict(args or {}), ctx)
+                box["value"] = fn(dict(args or {}), _GeneratedCtx(ctx))
         except Exception as e:  # noqa: BLE001  生成代码抛什么都得兜住
             # 报错文本里必须留**标准 traceback 形式**的 `File "...", line N`：
             # 修错助手（app/fixer.py）就是靠这个正则找到"第一现场"再贴代码片段的。

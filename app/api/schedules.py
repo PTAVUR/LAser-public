@@ -8,6 +8,7 @@ from __future__ import annotations
 from fastapi import APIRouter, HTTPException
 
 from .. import scheduler, state
+from ..remote_policy import LEASE
 
 router = APIRouter()
 
@@ -69,11 +70,19 @@ def run_schedule_now(sid: str):
     item = next((x for x in scheduler.load() if x["id"] == sid), None)
     if item is None:
         raise HTTPException(404, "没有这条定时任务")
+    remote = bool(item.get("remote"))
+    if remote and not LEASE.active():
+        raise HTTPException(
+            403, "这是远程创建的定时任务；手动触发它也需要电脑开启 30 分钟临时写入。")
     try:
-        info = start_task(item["task"], source="schedule-now")
+        info = start_task(item["task"], source="schedule-now", remote=remote)
+    except HTTPException:
+        scheduler.record_run(item, "failed")
+        raise
     except RuntimeError as e:
         scheduler.record_run(item, "failed")
         raise HTTPException(409, str(e)) from e
+    scheduler.register_open(str(info.get("conversation_id") or ""), item["id"])
     # "立刻跑一次"也该出现在执行记录里 —— 否则用户点了、跑了，
     # 记录里却只有到点触发的那几次，对不上。
     scheduler.record_run(item, "started", str(info.get("conversation_id") or ""))

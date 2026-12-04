@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 from collections import deque
@@ -37,7 +38,9 @@ _writes = 0
 
 
 def path() -> Path:
-    return Path(CONFIG.workspace) / "usage.jsonl"
+    """用量文件位置；自测用 LASER_USAGE_PATH 隔离，别把 mock 运行算进用户账。"""
+    override = (os.getenv("LASER_USAGE_PATH") or "").strip()
+    return Path(override) if override else Path(CONFIG.workspace) / "usage.jsonl"
 
 
 def record(run_id: str, model: str, usage: dict | None, *,
@@ -109,9 +112,8 @@ def trim(keep: int = MAX_LINES) -> None:
             if len(tail) <= keep:
                 return
             tail.popleft()
-            tmp = p.with_name(p.name + ".tmp")
-            tmp.write_text("".join(tail), encoding="utf-8")
-            tmp.replace(p)
+            from .atomic import atomic_write_text
+            atomic_write_text(p, "".join(tail))
     except OSError:
         return
 

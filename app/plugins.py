@@ -99,6 +99,7 @@ class Plugin:
     contributes: dict = field(default_factory=dict)
     # 第三方来源（和 skill 的 credit 同一套形状；界面只显示 label）
     credit: dict = field(default_factory=dict)
+    source: dict = field(default_factory=dict)
     by_default: bool = True
     # 运行时状态
     enabled: bool = True
@@ -120,6 +121,7 @@ class Plugin:
             "kind": self.kind,
             "contributes": dict(self.contributes or {}),
             "credit": dict(self.credit or {}),
+            "source": dict(self.source or {}),
             "enabled": self.enabled,
             "available": self.available,
             "reason": self.reason,
@@ -151,7 +153,7 @@ class PluginAPI:
     def register_tool(self, name: str, description: str, fn: Callable,
                       params: dict | None = None, args_model: Any = None,
                       category: str = "compute", network: bool = False,
-                      interactive: bool = False):
+                      interactive: bool = False, write: bool = True):
         """给模型加一个工具。
 
         `fn(ctx, **kwargs)` 的写法与内置工具一致（`ctx` 是 ToolContext）。
@@ -173,7 +175,7 @@ class PluginAPI:
         tool = Tool(
             name=name, description=description, category=category,
             args_model=model, fn=_adapt_fn(self.plugin, name, fn),
-            network=network, interactive=interactive,
+            network=network, interactive=interactive, write=write,
         )
         self._host.add_tool(self.plugin, tool)
         return tool
@@ -381,18 +383,10 @@ class PluginHost:
         return len(self._routes)
 
     def stop_all(self) -> None:
-        """退出前把每个插件的 Node 宿主收掉。
-
-        不收的话，用户关掉窗口之后 node.exe 还留在任务管理器里（每个内核模式插件一个），
-        下次启动又要重新抢端口。失败只吞掉 —— 退出路径上不值得再报错。
-        """
-        for plugin in list(self.plugins):
-            stop = getattr(getattr(plugin, "module", None), "stop", None)
-            if callable(stop):
-                try:
-                    stop()
-                except Exception:  # noqa: BLE001
-                    pass
+        """停掉所有插件的子进程/模块，供更新/卸载替换目录前调用。"""
+        with self._lock:
+            self._reset()
+            self._loaded = False
 
     def _sync_routes(self) -> None:
         if getattr(self, "_app", None) is not None:
@@ -764,6 +758,7 @@ def _read_manifest(path: Path) -> Plugin | None:
         entry=str(data.get("entry") or DEFAULT_ENTRY),
         contributes=data.get("contributes") if isinstance(data.get("contributes"), dict) else {},
         credit=data.get("credit") if isinstance(data.get("credit"), dict) else {},
+        source=data.get("source") if isinstance(data.get("source"), dict) else {},
         by_default=bool(data.get("default", True)),
         enabled=bool(data.get("default", True)),
     )

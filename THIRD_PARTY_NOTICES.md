@@ -1,0 +1,51 @@
+# 第三方组件与许可证说明
+
+LAser 自身代码见 `LICENSE`。下面列出随程序分发的第三方组件；完整许可证文本以各项目
+仓库/发布页为准，若你重新分发本程序，请保留本文件并遵守对应许可证。
+
+| 组件 | 用途 | 许可证 | 来源 |
+|---|---|---|---|
+| FastAPI / Starlette | HTTP API | MIT / BSD-3-Clause | https://github.com/fastapi/fastapi |
+| uvicorn | ASGI 服务器 | BSD-3-Clause | https://github.com/encode/uvicorn |
+| pydantic | 数据结构校验 | MIT | https://github.com/pydantic/pydantic |
+| pandas / numpy | 表格与数值计算 | BSD-3-Clause | https://pandas.pydata.org / https://numpy.org |
+| python-dotenv | 读取 .env | BSD-3-Clause | https://github.com/theskumar/python-dotenv |
+| pythonnet / clr-loader | pywebview 的 .NET 桥 | MIT | https://github.com/pythonnet/pythonnet |
+| aiohttp | edge-tts 的 HTTP 客户端 | Apache-2.0 | https://github.com/aio-libs/aiohttp |
+| pefile | PE/EXE 格式识别（可选） | MIT | https://github.com/erocarrera/pefile |
+| pywebview | 桌面窗口 | BSD-3-Clause | https://github.com/r0x0r/pywebview |
+| openai-python | 模型客户端 | Apache-2.0 | https://github.com/openai/openai-python |
+| cryptography | TLS 证书生成 | Apache-2.0 OR BSD-3-Clause | https://github.com/pyca/cryptography |
+| **fpdf2** | PDF 导出 | **LGPL-3.0** | https://github.com/py-pdf/fpdf2 |
+| **edge-tts** | 语音合成 | **LGPL-3.0** | https://github.com/rany2/edge-tts |
+| python-docx | Word 导出 | MIT | https://github.com/python-openxml/python-docx |
+| openpyxl | Excel 导出 | MIT | https://foss.heptapod.net/openpyxl/openpyxl |
+| xlrd | 旧版 Excel 读取 | BSD-3-Clause | https://github.com/python-excel/xlrd |
+| Pillow | 图片处理 | HPND | https://github.com/python-pillow/Pillow |
+| pycryptodome | AES 解密（NCM 等） | BSD-2-Clause AND Unlicense AND MIT | https://github.com/Legrandin/pycryptodome |
+| qrcode | 配对二维码 | BSD-3-Clause | https://github.com/lincolnloop/python-qrcode |
+| zxing-android-embedded | Android 扫码 | Apache-2.0 | https://github.com/journeyapps/zxing-android-embedded |
+| AndroidX Core | Android 兼容层 | Apache-2.0 | https://developer.android.com/jetpack/androidx |
+| marked | 手机端 Markdown 渲染 | MIT | https://github.com/markedjs/marked |
+| DOMPurify | 手机端 HTML 清洗 | Apache-2.0 OR MPL-2.0 | https://github.com/cure53/DOMPurify |
+| mpv | 音视频播放（外部程序） | GPL-2.0+ / LGPL-2.1+ | https://mpv.io |
+| foobar2000 | 音频试听（外部程序） | 专有免费软件 | https://www.foobar2000.org |
+| FlyingMouse Format | 格式转换（外部程序） | 见其自带许可 | 随 `skills/convert` 说明 |
+
+## LGPL 组件（fpdf2 / edge-tts）说明
+
+这两个组件以 **LGPL-3.0** 分发。LAser 以独立 Python 包方式调用它们，没有修改其源码。
+按 LGPL 要求，接收者可以替换为修改后的版本；本程序分发时保留组件名称与来源链接，
+源码可从上面的仓库获取。若你对外分发修改后的 LAser，请同时提供这些组件的许可证文本
+和源码获取方式（或允许替换它们的等价方式）。
+
+## 不包含在本项目 MIT 许可内的素材
+
+- `web/splash/audio/`：第三方真人语音片段，`web/splash/NOTICE.md` 已注明权利不清晰；
+  本项目不声称拥有其版权。对外分发前请替换为自有/已授权素材，或删除该目录。
+- `data/splash/ref-original.wav`、`data/splash/takes/`：声音克隆参考音频，文档写明
+  “仅本地演示、不再分发”。源码包已排除这些文件。
+- `ext/route/cache/web/station_name.js`、`ext/route/data/schedule/`：路线程序抓取数据，
+  `ext/route/NOTICE.md` 明确不得再分发。源码包已排除这些文件。
+- `demo-550c-boot/`：UEG 标识与示例脚本，已从工作区删除；历史提交中的副本不在本项目
+  MIT 许可范围内。

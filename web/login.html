@@ -60,13 +60,34 @@
 <script>
 (function(){
   var msg = document.getElementById("msg");
+  var busy = false;
+  // 只接受站内绝对路径，防止开放重定向；默认回首页。
+  var nextUrl = "/";
+  try{
+    var n = new URLSearchParams(location.search).get("next") || "";
+    // 只允许回首页并恢复 ?c=<会话>；禁止 //、反斜杠、点段归一化和任何 hash。
+    // 这样既挡住开放重定向，也挡住 next=/#run=<任务> 的自动执行。
+    if(n.charAt(0) === "/" && n.charAt(1) !== "/" && n.indexOf("\\") < 0){
+      var u = new URL(n, location.origin);
+      if(u.origin === location.origin && u.pathname === "/" && !u.hash){
+        var c = u.searchParams.get("c") || "";
+        if(/^[A-Za-z0-9_-]{1,80}$/.test(c)){
+          nextUrl = "/?c=" + encodeURIComponent(c);
+        }else if(!c){
+          nextUrl = "/";
+        }
+      }
+    }
+  }catch(e){}
   function say(text, err){
     msg.textContent = text || "";
     msg.className = "msg" + (err ? " err" : " ok");
   }
   function go(){
+    if(busy){ return; }
     var t = document.getElementById("token").value.trim();
     if(!t){ say("先填配对码。", true); return; }
+    busy = true;
     var btn = document.getElementById("go");
     btn.disabled = true; say("正在连接…");
     fetch("/auth/login",{
@@ -79,8 +100,9 @@
       say("已连接，正在进入…");
       try{ sessionStorage.removeItem("laser.authRedirect"); }catch(e){}
       // replace：别把登录页留在历史里，否则手机返回键会回到登录表单
-      location.replace("/");
+      location.replace(nextUrl);
     }).catch(function(e){
+      busy = false;
       btn.disabled = false;
       say(e.message, true);
     });
@@ -110,9 +132,9 @@
     setTimeout(go, 150);
   };
 
-  // 配对链接直达：优先 URL fragment（#t=，不会发给服务器/反代日志），
-  // 兼容旧的 ?t=；读完就抹掉地址栏里的 token。
-  var m = /[?&]t=([^&]+)/.exec(location.search) || /[#&]t=([^&]+)/.exec(location.hash);
+  // 配对链接直达：只认 URL fragment（#t=），token 不会进入服务器/反代日志。
+  // 不再兼容 ?t= —— 旧链接先被日志记一遍，等于把配对码写进磁盘。
+  var m = /[#&]t=([^&]+)/.exec(location.hash);
   if(m){
     var t = "";
     try{ t = decodeURIComponent(m[1]); }catch(e){ t = m[1]; }   // 坏 %xx 不能让整页脚本停住

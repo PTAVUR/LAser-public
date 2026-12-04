@@ -114,9 +114,8 @@ def _write(data: dict) -> None:
     root = _root()
     root.mkdir(parents=True, exist_ok=True)
     f = _path(data["fp"])
-    tmp = f.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(f)                       # 先写临时文件再原子替换，断电不会留半个 json
+    from .atomic import atomic_write_json
+    atomic_write_json(f, data, indent=2)                       # 先写临时文件再原子替换，断电不会留半个 json
 
 
 def _trim_files() -> None:

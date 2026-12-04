@@ -1,4 +1,4 @@
-"""执行器：项目的心脏 —— 规划 → 执行 → 校验 → 重规划 的主循环。
+﻿"""执行器：项目的心脏 —— 规划 → 执行 → 校验 → 重规划 的主循环。
 
 任务书红线要求「规划→执行主循环必须自己实现」，这个文件就是那段代码：
 没有用任何 Agent 框架，循环、状态机、重规划触发条件、步数上限全在这里手写。
@@ -244,7 +244,7 @@ def _ensure_network(session: RunSession, cfg: Config, registry: ToolRegistry,
     if not registry.is_network(step.tool):
         return True
     if cfg.net_consent == "never":
-        emit({"type": "notice", "level": "err",
+        emit({"type": "notice", "level": "warn",
               "message": "联网已被关闭（.env 里 NET_CONSENT=never），这一步不会执行"})
         return False
     if cfg.net_consent == "always" or session.net_ok:
@@ -469,6 +469,9 @@ class _Run:
             cfg=self.cfg,
             # 长耗时工具（路线规划要连几十次 12306）用它感知"停止"
             cancelled=self.session.cancelled.is_set,
+            # 远程运行 + 没有写入租约：write_file 等直接落盘工具在工具层拒绝。
+            allow_write=getattr(self.session, "remote_write_allowed", True),
+            remote=getattr(self.session, "remote_run", False),
         )
         self.planner = Planner(self.cfg, self.registry, self.ctx)
 
@@ -1270,6 +1273,9 @@ class _Run:
 
         def one(j: int, agent: str) -> tuple[int, SubResult | None]:
             st = self.steps[j]
+            if getattr(self.session, "remote_run", False):
+                from .remote_policy import LEASE
+                self.ctx.allow_write = LEASE.active()
             try:
                 return j, run_sub_step(
                     self.new_sub_llm(), st, self.ctx, self.registry, self.cfg, agent,
@@ -1308,6 +1314,10 @@ class _Run:
                 self.ctx.data_store[st.id] = res.frame
             st.status = "done" if res.ok else "failed"
             self.executed += 1
+            # 与串行自救一致：实际换过的工具/参数写回 Step，供 plan/manifest/
+            # board 和后续重规划使用。
+            if r.fixed:
+                st.tool, st.args = r.tool, dict(r.args)
             self.emit({
                 "type": "step_end", "step_id": st.id, "status": st.status,
                 "duration_ms": r.duration_ms, "summary": res.summary,
@@ -1406,6 +1416,14 @@ class _Run:
                 self.emit({"type": "notice", "level": "warn", "message": self.message})
                 break
 
+            # 墙钟 / 金额闸门（0 = 不限）；和 orchestrator 保持同一套语义。
+            over = self._over_budget()
+            if over:
+                self.status = "aborted"
+                self.message = over
+                self.emit({"type": "notice", "level": "warn", "message": self.message})
+                break
+
             # ── 多智能体：能同时跑的步骤交给多个从 AI 并行做（2026-10-31）──
             # 只在"这一批 ≥2 步、且每一步都标了 parallel、依赖都已就绪"时才走这条路。
             # 批里有任何一步失败，就把失败的步骤**交回单步路径重跑** —— 重规划、
@@ -1464,6 +1482,12 @@ class _Run:
                     break
                 self.ctx.network_allowed = True
 
+            # 远程租约可能在这轮跑到一半时过期：每一步都重新看一次，
+            # 不能沿用运行开始时的快照（否则开一次 30 分钟能写一整晚）。
+            if getattr(self.session, "remote_run", False):
+                from .remote_policy import LEASE
+
+                self.ctx.allow_write = LEASE.active()
             t0 = time.time()
             files_before = attempts.snapshot(self.out_dir)
             result = self.registry.call(step.tool, step.args, self.ctx)
@@ -1697,6 +1721,25 @@ class _Run:
             out["cost"] = round((prompt * pin + comp * pout) / 1_000_000, 4)
         return out
 
+    def _over_budget(self) -> str:
+        """墙钟 / 金额闸门；0 = 不限。返回停止原因，没超就空串。"""
+        wall = float(getattr(self.cfg, "max_wall_s", 0) or 0)
+        if wall > 0:
+            spent = time.time() - self.started
+            if spent >= wall:
+                return (f"这一轮已经跑了 {spent:.0f} 秒，达到上限 "
+                        f"MAX_WALL_S={wall:.0f} 秒，已停在当前进度；说「继续」可以接着做。")
+        cap = float(getattr(self.cfg, "max_cost", 0) or 0)
+        if cap > 0:
+            try:
+                cost = float((self._usage_report() or {}).get("cost") or 0.0)
+            except Exception:  # noqa: BLE001
+                cost = 0.0
+            if cost >= cap:
+                return (f"这一轮已经花掉约 ¥{cost:.2f}，达到上限 "
+                        f"MAX_COST={cap:.2f}，已停在当前进度；说「继续」可以接着做。")
+        return ""
+
     def _finish(self) -> None:
         # 只有这三个要跨阶段带出去：收尾会改判状态、补一句 message、标"已回复"。
         # 其余（a/b/r/text/node_id）都是这个函数自己的临时变量，别污染外层。
@@ -1742,18 +1785,28 @@ class _Run:
         # 现在交付物还多了 Word/PDF/Excel，所以"有没有成品"按这几种算。
         has_report = any(x["kind"] in DELIVERABLE_KINDS for x in artifacts)
 
-        # 结论自检：拿 pandas 再算一遍"数对不对"。结果走独立事件、不进 warnings ——
-        # 存疑不是失败，重规划也补不出源数据里本来就缺的行。
-        sanity: dict = {}
-        try:
-            from . import sanity as _sanity
-
-            sanity = _sanity.check(self)
-            if sanity.get("checks"):
-                self.emit({"type": "sanity", "data": sanity})
-        except Exception as exc:  # noqa: BLE001 —— 自检挂了不能把一轮任务带下水
-            log.exc("[sanity]", exc)
-            sanity = {}
+        # 结论自检：sanity（数字/结构）+ accept（交付验收）合并成一份；
+        # 前端只有一张“自检”卡片，分两次发会互相覆盖。
+        from . import accept as _accept
+        from . import sanity as _sanity
+        sanity: dict = {"ok": True, "checks": [], "text": ""}
+        for _name, _fn in (("sanity", lambda: _sanity.check(self)),
+                           ("accept", lambda: _accept.check(self))):
+            try:
+                got = _fn() or {}
+            except Exception as exc:  # noqa: BLE001 — 检查挂了不能把一轮任务带下水
+                log.exc(f"[{_name}]", exc)
+                continue
+            checks = list(got.get("checks") or [])
+            if not checks:
+                continue
+            sanity["checks"] += checks
+            sanity["ok"] = bool(sanity["ok"] and got.get("ok"))
+            text = str(got.get("text") or "")
+            if text:
+                sanity["text"] = (f"{sanity['text']}；{text}" if sanity["text"] else text)
+        if sanity.get("checks"):
+            self.emit({"type": "sanity", "data": sanity})
 
         # 脱敏这层用户看不见，不说一声就等于没做
         try:
@@ -1859,8 +1912,9 @@ class _Run:
             self.replied = True
             self.message = self.message or "任务完成"
 
-        if self.status == "done" and self.degraded and not self.message:
-            self.message = f"任务完成，但有 {len(self.degraded)} 个网页没能打开，已用其余资料作答"
+        if self.status == "done" and self.degraded:
+            self.message = ((self.message or "任务完成")
+                            + f"；有 {len(self.degraded)} 个网页没能打开，已用其余资料作答")
 
         # 跳过的那几步必须说出来：否则界面上一片"任务完成"，用户以为全都做完了
         if self.status == "done" and self.skipped:
@@ -1999,7 +2053,7 @@ class _Run:
             self.message = (getattr(self, "message", "")
                             or f"运行中断：{type(e).__name__}: {e}")
             try:
-                self.emit({"type": "notice", "level": "error", "message": self.message})
+                self.emit({"type": "notice", "level": "err", "message": self.message})
             except Exception:  # noqa: BLE001
                 pass
         finally:

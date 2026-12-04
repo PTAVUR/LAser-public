@@ -17,6 +17,7 @@ from __future__ import annotations
 import csv
 import html
 import json
+import struct
 import zipfile
 from pathlib import Path
 
@@ -29,20 +30,52 @@ _MAX_OFFICE_UNPACKED = 128 * 1024 * 1024   # 解压后总大小上限（防 zip 
 _MAX_OFFICE_ENTRIES = 20000
 
 
+def zip_entry_count(path: Path) -> int | None:
+    """不打开 zip、只看 EOCD，先拿到条目总数。
+
+    `zipfile.ZipFile(...)` 在构造时就会把整个中央目录读进内存；一个刻意做成
+    几万条目的文件，哪怕在 `_office_guard` 里马上判断"条目太多"，也已经分配过了。
+    这里直接读文件尾 64KB 的 EOCD，在物化前先挡掉异常包。zip64（计数 0xFFFF）
+    一律按"超过上限"处理 —— 预览本来就不需要那么大的包。
+    """
+    try:
+        with path.open("rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            if size < 22:
+                return 0
+            f.seek(max(0, size - 65557))
+            tail = f.read()
+    except OSError:
+        return None
+    pos = tail.rfind(b"PK\x05\x06")
+    if pos < 0 or pos + 22 > len(tail):
+        return None
+    count = struct.unpack_from("<H", tail, pos + 10)[0]
+    return 0x10000 if count == 0xFFFF else int(count)
+
+
 def _office_guard(path: Path) -> str:
-    """docx/xlsx 是 zip：先看压缩包大小、解压总量和条目数，再交给解析库。"""
+    """docx/xlsx 是 zip：先看压缩包大小、条目数、解压总量，再交给解析库。"""
     try:
         size = path.stat().st_size
     except OSError:
         return "文件读不到"
     if size > _MAX_OFFICE_BYTES:
         return f"文件有 {size / 1048576:.0f}MB，超过预览上限"
+    entries = zip_entry_count(path)
+    if entries is not None and entries > _MAX_OFFICE_ENTRIES:
+        return "压缩包里的条目太多，已跳过预览"
     try:
         with zipfile.ZipFile(path) as z:
             infos = z.infolist()
             if len(infos) > _MAX_OFFICE_ENTRIES:
                 return "压缩包里的条目太多，已跳过预览"
-            total = sum(max(0, int(i.file_size)) for i in infos)
+            total = 0
+            for info in infos:
+                total += max(0, int(info.file_size))
+                if total > _MAX_OFFICE_UNPACKED:
+                    break
     except (OSError, zipfile.BadZipFile):
         return "这不是有效的 Office 文件"
     if total > _MAX_OFFICE_UNPACKED:
@@ -143,10 +176,16 @@ def _preview_docx(path: Path) -> str:
         return _page("DOCX", path.name, "预览已跳过", f"<p>{_esc(bad)}</p>")
     doc = Document(str(path))
     parts: list[str] = []
-    for p in doc.paragraphs:
+    chars = 0
+    truncated = False
+    for i, p in enumerate(doc.paragraphs):
+        if i >= 2000 or chars >= 200_000:
+            truncated = True
+            break
         text = (p.text or "").strip()
         if not text:
             continue
+        chars += len(text)
         style = (p.style.name or "").lower()
         if "heading" in style or "title" in style:
             parts.append(f"<h2>{_esc(text)}</h2>")
@@ -167,12 +206,26 @@ def _preview_docx(path: Path) -> str:
     if buf:
         merged.append("<ul>" + "".join(buf) + "</ul>")
 
-    for t in doc.tables:
-        rows = [[cell.text.strip() for cell in row.cells] for row in t.rows]
+    for ti, t in enumerate(doc.tables):
+        if ti >= 50 or chars >= 200_000:
+            truncated = True
+            break
+        rows = []
+        for row in t.rows:
+            cells = [cell.text.strip() for cell in row.cells]
+            chars += sum(len(x) for x in cells)
+            rows.append(cells)
+            if chars >= 200_000:
+                truncated = True
+                break
         merged.append(_table_html(rows))
 
     body = "".join(merged) or "<p>（空文档）</p>"
-    return _page("DOCX", path.name, f"{len(doc.paragraphs)} 段 · {len(doc.tables)} 张表 · 只读预览",
+    if truncated:
+        body += "<p class=\"muted\">文档过大，预览只显示前 2000 段 / 50 张表 / 20 万字符。</p>"
+    return _page("DOCX", path.name,
+                 f"{len(doc.paragraphs)} 段 · {len(doc.tables)} 张表 · 只读预览"
+                 + ("（已截断）" if truncated else ""),
                  body)
 
 
@@ -193,7 +246,7 @@ def _preview_xlsx(path: Path) -> str:
     total = max(ws.max_row or 0, len(rows))
     wb.close()
 
-    note = f"共 {total} 行 · 预览前 {min(len(rows) - 1, PREVIEW_ROWS)} 行"
+    note = f"共 {total} 行 · 预览前 {max(len(rows) - 1, 0)} 行"
     if len(sheets) > 1:
         note += f" · 工作簿共 {len(sheets)} 个 sheet：{'、'.join(sheets[:8])}"
     return _page("XLSX", path.name, f"工作表 {sheets[0]} · {note}", _table_html(rows, note))
@@ -265,16 +318,27 @@ def _preview_unknown(path: Path) -> str:
     Content-Disposition 会直接弹下载 —— 用户看到预览区一片空白，以为坏了。
     宁可明说"这个类型预览不了"，并告诉他去哪下载。
     """
-    size = path.stat().st_size
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return _page("FILE", path.name, "文件信息读不到",
+                     "<p>这个文件可能已经被移动或删除，刷新列表后再试。</p>")
     label = path.suffix.lower().lstrip(".") or "无后缀"
     return _page("FILE", path.name, f"{max(1, round(size / 1024))} KB · {label}",
                  "<p>这个类型在应用里没有预览器。可以直接看的格式有："
-                 "HTML、SVG、PDF、图片、Word、Excel、CSV、Markdown、文本、JSON。</p>"
+                 "HTML、SVG、PDF、图片（PNG/JPG/GIF/WebP/BMP/ICO/AVIF）、"
+                 "Word（.docx）、Excel（.xlsx/.xlsm）、CSV/TSV、Markdown、"
+                 "文本、JSON/YAML；音视频用专门播放器。</p>"
                  "<p>点右上角「下载」保存到本地再打开。</p>")
 
 
 def preview_html(path: Path) -> str | None:
-    """支持预览的类型返回整页 HTML；PDF 返回 None（交给浏览器自己的阅读器）。"""
+    """支持预览的类型返回整页 HTML；浏览器自己渲染的格式返回 None。
+
+    HTML/HTM/SVG 由前端直接走 `/api/file?download=0`，这里若再生成一页说明
+    反而会与「支持列表」自相矛盾（用户明明能看，却被告诉"没有预览器"）。
+    PDF 同理交给浏览器阅读器。
+    """
     suffix = path.suffix.lower()
     try:
         if suffix == ".docx":
@@ -292,6 +356,6 @@ def preview_html(path: Path) -> str | None:
             return _preview_image(path)
         except Exception as e:  # noqa: BLE001
             return _page("IMAGE", path.name, "预览失败", f"<p>这张图读不出来：{_esc(type(e).__name__)}</p>")
-    if suffix == ".pdf":
+    if suffix in (".pdf", ".html", ".htm", ".svg"):
         return None
     return _preview_unknown(path)

@@ -26,15 +26,17 @@ import argparse
 import json
 import os
 import socket
+import ssl
 import sys
 import threading
 import time
 import urllib.request
 from pathlib import Path
+from urllib.parse import quote
 
 import uvicorn
 
-from . import log
+from . import log, state
 from .config import CONFIG
 
 WINDOW_TITLE = "LAser · 本地智能体"
@@ -46,12 +48,16 @@ MIN_SIZE = (1080, 680)
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
-def pick_port(preferred: int) -> int:
-    """端口被占就临时要一个空闲端口，不要让用户看到地址冲突报错。"""
+def pick_port(preferred: int, host: str = "127.0.0.1") -> int:
+    """端口被占就临时要一个空闲端口，不要让用户看到地址冲突报错。
+
+    `host` 要跟实际监听地址一致：LAN HTTPS 绑 0.0.0.0，只在 127.0.0.1
+    上试端口会漏掉“别的网卡已占用”的情况。
+    """
     for port in (preferred, 0):
         sock = socket.socket()
         try:
-            sock.bind(("127.0.0.1", port))
+            sock.bind((host, port))
             chosen = sock.getsockname()[1]
             return chosen
         except OSError:
@@ -92,42 +98,166 @@ class NativeApi:
 
 
 class ServerThread(threading.Thread):
-    def __init__(self, port: int):
+    """一个进程里跑两个 uvicorn listener，但共享同一个事件循环。
+
+    - `127.0.0.1:<port>`：桌面窗口、Tailscale Serve 的后端，始终只绑回环；
+    - `0.0.0.0:<remote_port>`：LAN 直连，只在远程访问 + 证书都就绪时启动。
+
+    两个 Server 的 lifespan 不能都开：主 HTTP 负责 FastAPI startup/shutdown，
+    HTTPS 用 `lifespan="off"`。这样 scheduler/插件/本地 AI 只会初始化一次，
+    而 SSE、RunSession、取消标记仍然在同一个 loop 上。
+    """
+
+    def __init__(self, port: int, remote_port: int | None = None,
+                 tls_cert: str = "", tls_key: str = "", tls_auto: bool = False):
         super().__init__(daemon=True, name="laser-http")
         self.port = port
+        self.remote_port = remote_port
+        self.tls_cert = tls_cert
+        self.tls_key = tls_key
+        self.tls_auto = tls_auto
+        self.tls_context: ssl.SSLContext | None = None
         self.server: uvicorn.Server | None = None
+        self.servers: list[uvicorn.Server] = []
+        self._lock = threading.Lock()
 
     def run(self) -> None:
         from .server import app as fastapi_app
 
-        # 远程访问开着才绑所有网卡（REMOTE_ACCESS=1，重启生效）；
-        # 默认仍然只绑回环 —— 绑定面就是攻击面，不用的网卡一寸都不多开。
-        host = "0.0.0.0" if getattr(CONFIG, "remote_access", False) else "127.0.0.1"
-        # 记住"这次进程实际绑到了所有网卡"：用户运行中关掉远程开关时，
-        # 监听不会立刻收回来，但鉴权不能跟着关 —— 否则局域网用 Host: localhost
-        # 就能冒充本机。server.py 的中间件同时看 remote_access 和这个值。
-        object.__setattr__(CONFIG, "remote_bound", host == "0.0.0.0")
-        cfg = uvicorn.Config(
+        import asyncio
+
+        http_cfg = uvicorn.Config(
             fastapi_app,
-            host=host,
+            host="127.0.0.1",
             port=self.port,
             log_level="warning",
             access_log=False,
             # 只信任本机反代（Tailscale Serve / 本机 nginx）写来的 X-Forwarded-For。
             # 不跟 FORWARDED_ALLOW_IPS 环境变量走：否则局域网客户端伪造
             # `X-Forwarded-For: 127.0.0.1` 就会被当成本机来源，绕过远程鉴权。
-            proxy_headers=True,
-            forwarded_allow_ips="127.0.0.1,::1",
+            # 不交给 uvicorn 的 ProxyHeadersMiddleware：它会在应用看到之前
+            # 改写 request.client，导致我们无法再判断“真实 TCP 来源是不是
+            # 本机反代”。这里保留原始 peer，由 server.py 自己解析受信代理头。
+            proxy_headers=False,
+            lifespan="on",
         )
-        self.server = uvicorn.Server(cfg)
+        http = uvicorn.Server(http_cfg)
+
+        https: uvicorn.Server | None = None
+        if self.remote_port and self.tls_cert and self.tls_key:
+            if Path(self.tls_cert).is_file() and Path(self.tls_key).is_file():
+                # 自己建 SSLContext 并在后台续签时原地重载证书：uvicorn 只在
+                # 启动时读一次 ssl_certfile，程序连续跑过 leaf 有效期后
+                # 新连接会全部握手失败。这里把 context 留在手里，
+                # `load_cert_chain` 对后续握手生效，不用重启/断开会话。
+                ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+                ctx.load_cert_chain(self.tls_cert, self.tls_key)
+                self.tls_context = ctx
+                https_cfg = uvicorn.Config(
+                    fastapi_app,
+                    host="0.0.0.0",
+                    port=self.remote_port,
+                    log_level="warning",
+                    access_log=False,
+                    proxy_headers=False,
+                    lifespan="off",       # 关键：startup/shutdown 只跑一次
+                    ssl_context_factory=lambda cfg, default: ctx,
+                )
+                https = uvicorn.Server(https_cfg)
+                if self.tls_auto:
+                    threading.Thread(target=self._renew_tls_loop, daemon=True,
+                                     name="laser-tls-renew").start()
+            else:
+                print("[LAser] 远程证书文件不存在，LAN HTTPS 未启动；"
+                      "跨网络仍可走 Tailscale。", file=sys.stderr)
+
+        with self._lock:
+            self.server = http
+            self.servers = [s for s in (http, https) if s is not None]
+
+        # 默认按“没绑定所有网卡”处理；HTTPS 真正起来后再置 True。
+        object.__setattr__(CONFIG, "remote_bound", False)
         try:
-            self.server.run()
+            asyncio.run(self._serve(http, https))
         except Exception as e:  # noqa: BLE001
             print(f"[LAser] 服务异常退出：{type(e).__name__}: {e}", file=sys.stderr)
+        finally:
+            object.__setattr__(CONFIG, "remote_bound", False)
+
+    def _renew_tls_loop(self) -> None:
+        """每 6 小时检查一次自动证书；到期前 30 天原地续签并重载。
+
+        手动证书不碰：用户自己的续签流程（certbot 等）可能正在替换文件，
+        程序擅自调用 load_cert_chain 反而会读到写了一半的文件。
+        """
+        from .security.tls import default_home, ensure_tls_material
+
+        while True:
+            time.sleep(6 * 3600)
+            try:
+                ensure_tls_material(default_home())
+                ctx = self.tls_context
+                if ctx is not None:
+                    ctx.load_cert_chain(self.tls_cert, self.tls_key)
+            except Exception as e:  # noqa: BLE001 —— 续签失败不能让进程退出
+                print(f"[LAser] 自动 HTTPS 证书续签失败：{type(e).__name__}: {e}",
+                      file=sys.stderr)
+
+    async def _serve(self, http: uvicorn.Server,
+                     https: uvicorn.Server | None) -> None:
+        import asyncio
+
+        http_task = asyncio.create_task(http.serve())
+        # 先等主 HTTP 完成 lifespan.startup，再开 HTTPS：
+        # 否则远程请求可能在 state.MAIN_LOOP 设置前到达。
+        while not http.started and not http.should_exit:
+            if http_task.done():
+                break
+            await asyncio.sleep(0.02)
+        if http_task.done() or http.should_exit:
+            await asyncio.gather(http_task, return_exceptions=True)
+            return
+
+        tasks: list[asyncio.Task] = [http_task]
+        if https is not None:
+            https_task = asyncio.create_task(https.serve())
+            tasks.append(https_task)
+            while not https.started and not https.should_exit:
+                if https_task.done():
+                    break
+                await asyncio.sleep(0.02)
+            if https.started:
+                object.__setattr__(CONFIG, "remote_bound", True)
+            else:
+                # HTTPS 绑定/证书失败只关闭远程 listener，不能拖死本地桌面。
+                print("[LAser] LAN HTTPS 启动失败；本地桌面继续运行。",
+                      file=sys.stderr)
+                https.should_exit = True
+                await asyncio.gather(https_task, return_exceptions=True)
+                tasks = [http_task]
+                https = None
+                object.__setattr__(CONFIG, "remote_bound", False)
+
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        if http_task in done:
+            for server in (http, https):
+                if server is not None:
+                    server.should_exit = True
+            await asyncio.gather(*tasks, return_exceptions=True)
+        else:
+            # HTTPS 中途失败只收掉远程 listener，本地桌面 HTTP 继续跑。
+            if https is not None:
+                https.should_exit = True
+            await asyncio.gather(https_task, return_exceptions=True)
+            object.__setattr__(CONFIG, "remote_bound", False)
+            await http_task
 
     def stop(self) -> None:
-        if self.server is not None:
-            self.server.should_exit = True
+        with self._lock:
+            servers = list(self.servers)
+        for server in servers:
+            server.should_exit = True
 
 
 def wait_ready(url: str, timeout: float = 30.0) -> bool:
@@ -335,8 +465,11 @@ def splash_html(target: str) -> str:
     默认用 `web/splash/` 那套动画（来自 dsh 插件 dsh-startup-screen），
     它要演十几秒，所以揭幕时机交给它自己判断（见 _boot_window）。
     `SPLASH=none` 时只留一片纯色；`SPLASH=off` 或资源缺失时退回原来那张极简图。
+
+    `SPLASH_MODE=daily` 的“今天演过了”**不在这里记**：生成页面就记账会让
+    _boot_window 里再判 `available()` 时翻假，动画页刚出来就被主界面顶掉。
     """
-    from .splash import available, mark_shown, render, screen
+    from .splash import available, render, screen
 
     if screen() == "none":
         return (_blank_html().replace("__LOGO__", _logo_img())
@@ -345,11 +478,18 @@ def splash_html(target: str) -> str:
     if available():
         html = render(target)
         if html:
-            # `SPLASH_MODE=daily` 时记一笔"今天演过了"。其它模式这个函数是空操作 ——
-            # 默认不该在 data/ 里留状态文件。
-            mark_shown()
             return html
     return _SPLASH_TEMPLATE.replace("__LOGO__", _logo_img()).replace("__TARGET__", target)
+
+
+def _release_blocked_handlers() -> None:
+    """叫醒正在等电脑确认的远程请求，否则 HTTP 优雅退出会卡满 60 秒。"""
+    try:
+        from . import remote_confirm
+
+        remote_confirm.cancel_all()
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _shutdown() -> None:
@@ -358,6 +498,7 @@ def _shutdown() -> None:
     这些原本只在进程被强杀时才结束 —— 表现是"窗口关了，任务管理器里还有 node.exe"，
     而巡检线程一直活到进程退出。
     """
+    _release_blocked_handlers()
     try:
         from . import scheduler
 
@@ -376,9 +517,16 @@ def _shutdown() -> None:
         dsh_web.stop()
     except Exception:  # noqa: BLE001
         pass
+    try:
+        from . import remote_confirm
+
+        remote_confirm.cancel_all()
+    except Exception:  # noqa: BLE001
+        pass
 
 
-def _boot_window(window, server: ServerThread, url: str, timeout: float = 90.0) -> None:
+def _boot_window(window, server: ServerThread, url: str,
+                 entry_url: str = "", timeout: float = 90.0) -> None:
     """在 pywebview 的线程里跑：先让启动画面画出来，再启动服务，就绪后切页面。
 
     为什么要留那 150ms：pandas / fastapi 这一串导入会猛吃 GIL，
@@ -391,9 +539,13 @@ def _boot_window(window, server: ServerThread, url: str, timeout: float = 90.0) 
         print("[LAser] 后端启动超时；启动画面会在约 50 秒后提示查看 laser.log")
         return
     print(f"[LAser] 服务已就绪 {url}，正在加载界面")
-    from .splash import available
+    from .splash import available, mark_shown
 
     if available():
+        # `SPLASH_MODE=daily` 在这里才记“今天演过了”。不能提前到 splash_html()
+        # 里：那会让上面这句 available() 翻假，动画页会被下面的 load_url 顶掉
+        # （2026-12-03 实机故障：splash.json 刚写，日志同一秒就“界面已加载”）。
+        mark_shown()
         # 动画版启动画面自己负责跳转：它等的是"动画演完 + 后端就绪"两个条件。
         # 这里直接 load_url 会把动画从中间掐断（它要演十几秒，后端两秒就好了）。
         try:
@@ -404,7 +556,7 @@ def _boot_window(window, server: ServerThread, url: str, timeout: float = 90.0) 
             print(f"[LAser] 通知启动画面失败（退回直接加载）：{type(e).__name__}: {e}")
 
     try:
-        window.load_url(url)
+        window.load_url(entry_url or url)
         print("[LAser] 界面已加载")
     except Exception as e:  # noqa: BLE001
         # 切不过去也不要静默：启动画面 20 秒后会自己跳过去
@@ -451,10 +603,8 @@ def _save_geom(window) -> None:
         return
     try:
         p = _geom_path()
-        p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_name(p.name + ".tmp")
-        tmp.write_text(json.dumps(data), encoding="utf-8")
-        os.replace(tmp, p)
+        from .atomic import atomic_write_json
+        atomic_write_json(p, data, indent=0)
     except OSError:
         pass
 
@@ -490,14 +640,82 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[LAser] 内置技能释放跳过：{type(e).__name__}: {e}")
 
     port = pick_port(args.port)
+    state.SERVER_PORT = port
     url = f"http://127.0.0.1:{port}"
-    server = ServerThread(port)
+    entry_url = f"{url}/__desktop?t={quote(state.DESKTOP_TOKEN)}"
+
+    # 同一用户只允许一个窗口实例：必须在生成 TLS 证书之前。
+    # 两个实例同时写同一份 ca/key/cert 会交错，最后得到不配对的证书。
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            handle = k32.CreateMutexW(None, False, "Local\\LAserDesktop")
+            if ctypes.get_last_error() == 183:      # ERROR_ALREADY_EXISTS
+                return _fatal("LAser 已经在运行了。请切到已有窗口；如需重开，先完全退出它。")
+            globals()["_SINGLE_INSTANCE_HANDLE"] = handle
+        except Exception:  # noqa: BLE001 —— 锁失败不该拦住启动
+            pass
+
+    # 远程 LAN 直连：有手动证书就用手动；否则自动生成本机 CA + leaf。
+    # 证书失败不阻止程序启动；只是 LAN HTTPS 不可用，Tailscale 仍可走内部 HTTP。
+    tls_cert = str(getattr(CONFIG, "remote_tls_cert", "") or "").strip()
+    tls_key = str(getattr(CONFIG, "remote_tls_key", "") or "").strip()
+    tls_auto = False
+    remote_port: int | None = None
+    # tailscale 模式是严格“只走 Tailscale”：不生成 LAN 证书、不绑 0.0.0.0。
+    if CONFIG.remote_access and str(getattr(CONFIG, "remote_mode", "auto")) != "tailscale":
+        manual_ok = bool(tls_cert and tls_key
+                         and Path(tls_cert).is_file() and Path(tls_key).is_file())
+        if manual_ok:
+            try:
+                from .security.tls import validate_material
+
+                ok_cert, why = validate_material(Path(tls_cert), Path(tls_key))
+                if not ok_cert:
+                    raise ValueError(why)
+            except Exception as e:  # noqa: BLE001
+                print(f"[LAser] 手动 TLS 证书/私钥无法加载：{type(e).__name__}: {e}；"
+                      "将尝试自动证书。", file=sys.stderr)
+                manual_ok = False
+        if not manual_ok and CONFIG.remote_tls_auto:
+            try:
+                from .security.tls import default_home, ensure_tls_material
+
+                material = ensure_tls_material(default_home())
+                tls_cert = str(material.cert_path)
+                tls_key = str(material.key_path)
+                tls_auto = True
+                object.__setattr__(CONFIG, "remote_tls_cert", tls_cert)
+                object.__setattr__(CONFIG, "remote_tls_key", tls_key)
+                print(f"[LAser] 已生成本机 HTTPS 证书：{material.cert_path}")
+            except Exception as e:  # noqa: BLE001
+                print(f"[LAser] 自动 HTTPS 证书失败：{type(e).__name__}: {e}；"
+                      "LAN 直连将不可用，跨网络仍可走 Tailscale。", file=sys.stderr)
+                tls_cert = tls_key = ""
+        elif not manual_ok:
+            # 手动证书加载失败、自动证书又关着：别拿那对坏文件去起 HTTPS。
+            tls_cert = tls_key = ""
+        if tls_cert and tls_key and Path(tls_cert).is_file() and Path(tls_key).is_file():
+            configured_lan = int(getattr(CONFIG, "remote_lan_port", 8443) or 8443)
+            remote_port = pick_port(configured_lan, host="0.0.0.0")
+            # 临时冲突只改本次运行，不写回 .env：否则 8443 空出来后程序
+            # 仍会一直用随机端口。下次启动会重新优先尝试用户保存的端口。
+            object.__setattr__(CONFIG, "remote_lan_port", remote_port)
+        else:
+            print("[LAser] 远程访问已开启，但没有可用的 HTTPS 证书；"
+                  "LAN 直连未启动。", file=sys.stderr)
+    server = ServerThread(port, remote_port, tls_cert, tls_key, tls_auto=tls_auto)
 
     # ── 无界面模式（仅调试） ──────────────────────────────
     if args.selftest or args.headless:
         server.start()
         if not wait_ready(url + "/api/status"):
+            _release_blocked_handlers()
             server.stop()
+            server.join(timeout=5)
+            _shutdown()
             return _fatal("后端启动超时，请检查依赖是否装全（pip install -r requirements.txt）")
         print(f"[LAser] 服务已就绪 {url}")
 
@@ -524,7 +742,10 @@ def main(argv: list[str] | None = None) -> int:
                         print(f"[LAser] 技能不可用：{s['name']} —— {s['reason']}")
             except Exception as e:  # noqa: BLE001
                 print(f"[LAser] 技能清单读取失败：{type(e).__name__}: {e}")
+            _release_blocked_handlers()
             server.stop()
+            server.join(timeout=5)
+            _shutdown()
             print("[LAser] 自检通过")
             return 0
 
@@ -533,23 +754,12 @@ def main(argv: list[str] | None = None) -> int:
                 time.sleep(0.5)
         except KeyboardInterrupt:
             pass
+        _release_blocked_handlers()
         server.stop()
+        server.join(timeout=5)
+        _shutdown()
         return 0
 
-    # ── 桌面模式：先开窗（启动画面），服务在后台线程起 ──────────
-    # 同一用户只允许一个窗口实例：两个实例会各自读改写 .env/models/schedules，
-    # 后保存的旧值会覆盖先保存的新值（进程内锁管不到另一个进程）。
-    if os.name == "nt":
-        try:
-            import ctypes
-
-            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            handle = k32.CreateMutexW(None, False, "Local\\LAserDesktop")
-            if ctypes.get_last_error() == 183:      # ERROR_ALREADY_EXISTS
-                return _fatal("LAser 已经在运行了。请切到已有窗口；如需重开，先完全退出它。")
-            globals()["_SINGLE_INSTANCE_HANDLE"] = handle
-        except Exception:  # noqa: BLE001 —— 锁失败不该拦住启动
-            pass
     try:
         import webview
     except ImportError:
@@ -582,7 +792,7 @@ def main(argv: list[str] | None = None) -> int:
         native = NativeApi()
         window = webview.create_window(
             WINDOW_TITLE,
-            html=splash_html(url),  # 立刻有画面，而不是让用户盯着黑屏
+            html=splash_html(entry_url),  # 立刻有画面，而不是让用户盯着黑屏
             width=geom.get("width", WINDOW_SIZE[0]),
             height=geom.get("height", WINDOW_SIZE[1]),
             # 上次关窗的位置。第一次打开没有记录时 pywebview 自己居中。
@@ -602,7 +812,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[LAser] 窗口就位 {time.strftime('%H:%M:%S')}")
         # start(func) 在 GUI 起来之后于后台线程调用 func；
         # 服务**在这里**才启动 —— 先让启动画面画出来，再让 pandas 去抢 CPU。
-        webview.start(_boot_window, (window, server, url))
+        webview.start(_boot_window, (window, server, url, entry_url))
     except Exception as e:  # noqa: BLE001
         return _fatal(
             f"窗口启动失败：{type(e).__name__}: {e}\n\n"

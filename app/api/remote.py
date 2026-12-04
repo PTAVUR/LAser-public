@@ -1,4 +1,4 @@
-"""远程访问（2026-11-26 M0）：手机 / 局域网浏览器连电脑上的 LAser。
+﻿"""远程访问（2026-11-26 M0）：手机 / 局域网浏览器连电脑上的 LAser。
 
 设计三句话：
 1. **默认一切与本机无异** —— `REMOTE_ACCESS` 没开时这个模块就是死的，
@@ -22,11 +22,14 @@ import re
 import socket
 import threading
 import time
+from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Request, Response
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
+from .. import remote_confirm, state, tailscale
 from ..config import CONFIG, apply_remote_settings, mask_secret
+from ..remote_policy import LEASE, audit
 
 router = APIRouter()
 
@@ -73,6 +76,11 @@ def proxy_host(request: Request) -> str:
     """浏览器看到的 Host（含端口）；代理没给 X-Forwarded-Host 就用 Host。"""
     if peer_loopback(request):
         fh = _first_header(request.headers.get("x-forwarded-host"))
+        if not fh:
+            fwd = request.headers.get("forwarded") or ""
+            m = re.search(r"(?i)(?:^|;)\s*host=\"?([^;\",]+)", fwd)
+            if m:
+                fh = m.group(1).strip()
         if fh:
             return fh
     return request.headers.get("host") or request.url.netloc
@@ -85,6 +93,10 @@ def peer_local(request: Request) -> bool:
     请求转到 127.0.0.1 时，TCP 来源看起来就是本机；如果只看 client.host，
     手机请求会被当成桌面窗，直接绕过会话 Cookie。代理头是"这请求经过转发"
     的明确信号，一律按远程处理（失败关闭）。
+
+    这个函数**只回答“来源是否回环、是否可信代理”**，不能拿来当授权判断：
+    本机 nginx 不写 `X-Forwarded-*` 时，远程请求也是 127.0.0.1。桌面权限
+    一律走 `desktop_ok()`。
     """
     try:
         for name in ("x-forwarded-for", "x-forwarded-host", "x-forwarded-proto",
@@ -94,6 +106,25 @@ def peer_local(request: Request) -> bool:
     except Exception:  # noqa: BLE001 —— client 元组残缺时按"来源不明"处理
         return False
     return peer_loopback(request)
+
+
+def desktop_ok(request: Request) -> bool:
+    """请求是否拥有桌面权限：TestClient，或桌面入口种下的 HttpOnly Cookie。
+
+    不能只看 TCP 来源是不是回环 —— 本机反向代理（nginx / Tailscale Serve）
+    默认不改写完的转发头时，手机请求的 client.host 也是 127.0.0.1。桌面权限
+    只认启动入口 `/__desktop?t=...` 发下的进程级 Cookie；这个 Cookie 不是
+    普通远程会话，不能由登录配对码换出来。
+    """
+    try:
+        peer = (request.client.host or "") if request.client else ""
+    except Exception:  # noqa: BLE001
+        peer = ""
+    if peer == "testclient":
+        return True
+    got = (request.cookies.get(state.DESKTOP_COOKIE) or "").strip()
+    want = (state.DESKTOP_COOKIE_VALUE or "").strip()
+    return bool(got and want and hmac.compare_digest(got.encode("utf-8"), want.encode("utf-8")))
 
 
 # ── 会话：exp 时间戳 + HMAC（密钥=配对码），无状态 ──────────────────
@@ -115,12 +146,17 @@ def session_ok(request: Request) -> bool:
         return False
     val = (request.cookies.get(COOKIE) or "").strip()
     exp, _, mac = val.partition(".")
-    if not exp.isdigit() or not mac:
+    # 先限长再 int：Python 3.11 对超长数字串会抛 ValueError，不能变成 500。
+    if not exp.isdigit() or len(exp) > 12 or not mac:
         return False
-    if int(exp) < time.time():
+    try:
+        expires = int(exp)
+    except ValueError:
+        return False
+    if expires < time.time():
         return False
     # 常量时间比较：会话值是可伪造输入，不许走短路比较
-    return hmac.compare_digest(mac, _mac(exp))
+    return hmac.compare_digest(mac.encode("utf-8"), _mac(exp).encode("utf-8"))
 
 
 # ── 登录失败限速：按来源 IP 记账，窗口 5 分钟 5 次 ──────────────────
@@ -151,7 +187,14 @@ def _note_ok(peer: str) -> None:
 
 
 def _peer(request: Request) -> str:
+    # Tailscale Serve/nginx 转到回环时，真实设备在 X-Forwarded-For；
+    # 不取它会让所有手机共用一个限速桶，一台输错锁死全部。
     try:
+        if peer_loopback(request):
+            for name in ("x-forwarded-for", "x-real-ip"):
+                value = _first_header(request.headers.get(name) or "")
+                if value:
+                    return value
         return (request.client.host or "?") if request.client else "?"
     except Exception:  # noqa: BLE001
         return "?"
@@ -196,7 +239,7 @@ def auth_login(payload: dict, request: Request, response: Response):
         raise HTTPException(429, "尝试次数太多，请 5 分钟后再试。")
     token = str((payload or {}).get("token") or "").strip()
     want = (CONFIG.remote_token or "").strip()
-    if not want or not token or not hmac.compare_digest(token, want):
+    if not want or not token or not hmac.compare_digest(token.encode("utf-8"), want.encode("utf-8")):
         _note_fail(peer)
         raise HTTPException(401, "配对码不对。到电脑的「设置 → 远程」里查看或重新生成。")
     _note_ok(peer)
@@ -228,13 +271,21 @@ def _lan_ip() -> str:
     优先 RFC1918 网段；198.18/15 是代理/测试网段，Radmin 这类虚拟网卡
     排在后面。返回空串表示没找到。
     """
+    infos = []
     try:
         infos = socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)
     except OSError:
-        return ""
+        pass
+    # Windows 上 getaddrinfo(主机名) 有时只返回一个地址；补一次
+    # gethostbyname_ex，和 security/tls.local_ipv4_addresses 的口径一致。
+    extra: list[str] = []
+    try:
+        _, _, extra = socket.gethostbyname_ex(socket.gethostname())
+    except OSError:
+        pass
     best: tuple[int, str] | None = None
-    for info in infos:
-        ip = str(info[4][0]).split("%")[0]
+    candidates = [str(info[4][0]).split("%")[0] for info in infos] + list(extra)
+    for ip in candidates:
         try:
             addr = ipaddress.ip_address(ip)
         except ValueError:
@@ -258,25 +309,225 @@ def _lan_ip() -> str:
     return best[1] if best else ""
 
 
+def _auto_tls_active() -> bool:
+    """当前 leaf 是否就是自动证书；手动证书时不能发旧 CA。"""
+    try:
+        from ..security.tls import LEAF_CERT_FILE, default_home
+
+        active = Path(CONFIG.remote_tls_cert).resolve()
+        auto = (default_home() / LEAF_CERT_FILE).resolve()
+        return active == auto and active.is_file()
+    except Exception:  # noqa: BLE001
+        return False
+
+
 @router.get("/api/remote/status")
-def remote_status():
+def remote_status(request: Request):
     """远程访问的当前状态（中间件已保证：本机来源或已登录才能到这）。"""
-    return {
+    lan_ip = _lan_ip()
+    lan_port = int(getattr(CONFIG, "remote_lan_port", 8443) or 8443)
+    ts = tailscale.status()
+    ts_port = int(getattr(CONFIG, "remote_tailscale_port", 0) or 0)
+    ts_url = (tailscale.url_for(ts.dns_name, ts_port)
+              if ts.dns_name and ts_port else "")
+    mode = str(getattr(CONFIG, "remote_mode", "auto") or "auto")
+    tls_ready = False
+    tls_error = ""
+    if (getattr(CONFIG, "remote_tls_cert", "")
+            and getattr(CONFIG, "remote_tls_key", "")):
+        try:
+            from ..security.tls import validate_material
+
+            tls_ready, tls_error = validate_material(
+                Path(CONFIG.remote_tls_cert), Path(CONFIG.remote_tls_key))
+        except Exception as e:  # noqa: BLE001
+            tls_error = f"{type(e).__name__}: {e}"
+    resp = {
         "enabled": bool(CONFIG.remote_access),
+        # 前端用它决定要不要显示管理按钮：桌面 Cookie 才是真的本机窗口。
+        "local": desktop_ok(request),
         "token_masked": mask_secret(CONFIG.remote_token),
-        "lan_ip": _lan_ip(),
-        # 绑定要重启才生效 —— 状态里如实说，别让界面显示一个假象。
-        "bind": "0.0.0.0（需重启生效）" if CONFIG.remote_access else "127.0.0.1",
+        "lan_ip": lan_ip,
+        "lan_url": (f"https://{lan_ip}:{lan_port}"
+                    if lan_ip and mode != "tailscale" and tls_ready else ""),
+        "lan_port": lan_port,
+        "mode": mode,
+        "tls_auto": bool(getattr(CONFIG, "remote_tls_auto", True)),
+        "tls_ready": tls_ready,
+        "tls_error": tls_error,
+        "tailscale": {
+            "installed": ts.installed,
+            "logged_in": ts.logged_in,
+            "online": ts.online,
+            "dns_name": ts.dns_name,
+            "tailnet": ts.tailnet,
+            "error": ts.error,
+        },
+        "tailscale_url": ts_url,
+        "tailscale_port": ts_port,
+        "write": LEASE.status(),
+        "bound": bool(getattr(CONFIG, "remote_bound", False)),
+        # 真实监听状态；配置开启但 HTTPS 绑定失败时不能显示成“已绑定”。
+        "bind": (f"0.0.0.0:{lan_port}"
+                 if getattr(CONFIG, "remote_bound", False) else "127.0.0.1"),
     }
+    return JSONResponse(content=resp, headers={
+        "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+    })
+
+
+@router.get("/api/remote/ca.crt")
+def remote_ca_cert():
+    """下载本机 CA 证书（公开材料，不含私钥）。
+
+    浏览器首次访问 LAN 地址时需要安装它；LAser App 用配对 payload 里的
+    CA 指纹/公钥，不需要用户手动装。允许未登录取，因为登录前就要用。
+    """
+    from ..security.tls import CA_CERT_FILE, default_home
+
+    if not _auto_tls_active():
+        raise HTTPException(404, "当前使用的是手动证书，没有可下载的自动 CA")
+    path = default_home() / CA_CERT_FILE
+    if not path.is_file():
+        raise HTTPException(404, "当前没有自动生成的本地 CA 证书")
+    return Response(
+        path.read_bytes(),
+        media_type="application/x-x509-ca-cert",
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+            "Content-Disposition": 'attachment; filename="laser-local-ca.crt"',
+            "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "no-referrer",
+        },
+    )
+
+
+@router.get("/api/remote/lease")
+def remote_lease_get():
+    """当前临时写入租约（登录后的远程也能看倒计时）。"""
+    return {"ok": True, **LEASE.status()}
+
+
+@router.post("/api/remote/lease")
+def remote_lease_set(payload: dict, request: Request):
+    """开启/关闭远程写入租约。只能桌面窗口操作。"""
+    if not desktop_ok(request):
+        audit("remote.lease", False, peer=_peer(request), path="/api/remote/lease",
+              detail="非本机尝试修改租约")
+        raise HTTPException(403, "远程写入只能在电脑本机上开启/关闭")
+    enabled = (payload or {}).get("enabled")
+    if not isinstance(enabled, bool):
+        raise HTTPException(400, "enabled 必须是布尔值")
+    seconds = (payload or {}).get("seconds", 1800)
+    try:
+        seconds = int(seconds)
+    except (TypeError, ValueError):
+        raise HTTPException(400, "seconds 必须是整数") from None
+    state = LEASE.enable(seconds) if enabled else LEASE.disable()
+    audit("remote.lease", True, peer=_peer(request), path="/api/remote/lease",
+          detail=f"enabled={enabled} seconds={seconds}")
+    return {"ok": True, **state}
+
+
+@router.get("/api/remote/actions")
+def remote_actions(request: Request):
+    """电脑端轮询：有哪些远程高风险动作在等确认。"""
+    if not desktop_ok(request):
+        raise HTTPException(403, "远程动作确认只能在电脑本机查看")
+    return {"items": remote_confirm.pending()}
+
+
+@router.post("/api/remote/actions/{action_id}")
+def remote_action_resolve(action_id: str, payload: dict, request: Request):
+    if not desktop_ok(request):
+        raise HTTPException(403, "远程动作确认只能在电脑本机操作")
+    approve = (payload or {}).get("approve")
+    if not isinstance(approve, bool):
+        raise HTTPException(400, "approve 必须是布尔值")
+    ok = remote_confirm.resolve(action_id, approve)
+    if not ok:
+        raise HTTPException(404, "这个动作已经结束或不存在")
+    audit("remote.action", approve, peer=_peer(request),
+          path="/api/remote/actions", detail=f"{action_id} approve={approve}")
+    return {"ok": True, "approved": approve}
+
+
+@router.post("/api/remote/tailscale")
+def remote_tailscale_set(payload: dict, request: Request):
+    """检测/启用/关闭 Tailscale Serve。只能电脑本机操作。
+
+    `enable` 使用当前请求所在的内部 HTTP 端口（桌面本机调用就是
+    uvicorn 的 loopback 端口），不会把 LAN 的 8443 当成后端。
+    """
+    if not desktop_ok(request):
+        audit("remote.tailscale", False, peer=_peer(request),
+              path="/api/remote/tailscale", detail="非本机尝试修改 Tailscale")
+        raise HTTPException(403, "Tailscale 设置只能在电脑本机上修改")
+    action = str((payload or {}).get("action") or "status").strip().lower()
+    if (action == "enable"
+            and str(getattr(CONFIG, "remote_mode", "auto")) == "lan"):
+        raise HTTPException(400, "当前访问模式是「只用 LAN」，不会启用 Tailscale。")
+    if action == "status":
+        st = tailscale.status()
+        return {
+            "ok": True,
+            "installed": st.installed,
+            "logged_in": st.logged_in,
+            "online": st.online,
+            "dns_name": st.dns_name,
+            "tailnet": st.tailnet,
+            "error": st.error,
+            "serve": tailscale.serve_status_text(),
+        }
+    internal_port = int(getattr(state, "SERVER_PORT", 0) or request.url.port or CONFIG.port or 0)
+    if action == "enable":
+        # 上次内部端口与这次不同（8000 被占时会临时换端口）：先把旧 target
+        # 的映射摘掉，避免 Serve 里留下一条指向死端口的记录。
+        saved_port = int(getattr(CONFIG, "remote_tailscale_port", 0) or 0)
+        saved_internal = int(getattr(CONFIG, "remote_tailscale_internal_port", 0) or 0)
+        if saved_port and saved_internal and saved_internal != internal_port:
+            try:
+                tailscale.disable_serve(saved_port, saved_internal)
+            except Exception:  # noqa: BLE001 —— 清理失败不挡新映射
+                pass
+        got = tailscale.ensure_serve(internal_port)
+        if got.get("ok"):
+            try:
+                apply_remote_settings(
+                    tailscale_port=int(got.get("port") or 443),
+                    tailscale_internal_port=internal_port,
+                )
+            except (OSError, ValueError):
+                object.__setattr__(CONFIG, "remote_tailscale_port",
+                                   int(got.get("port") or 443))
+                object.__setattr__(CONFIG, "remote_tailscale_internal_port",
+                                   internal_port)
+        audit("remote.tailscale.enable", bool(got.get("ok")), peer=_peer(request),
+              path="/api/remote/tailscale", detail=str(got.get("error") or ""))
+        return {"ok": bool(got.get("ok")), **got}
+    if action == "disable":
+        port = int(getattr(CONFIG, "remote_tailscale_port", 0) or 0)
+        saved_internal = int(getattr(CONFIG, "remote_tailscale_internal_port", 0) or 0)
+        got = tailscale.disable_serve(port, saved_internal or internal_port)
+        if got.get("ok"):
+            try:
+                apply_remote_settings(tailscale_port=0, tailscale_internal_port=0)
+            except (OSError, ValueError):
+                object.__setattr__(CONFIG, "remote_tailscale_port", 0)
+                object.__setattr__(CONFIG, "remote_tailscale_internal_port", 0)
+        audit("remote.tailscale.disable", bool(got.get("ok")), peer=_peer(request),
+              path="/api/remote/tailscale", detail=str(got.get("error") or ""))
+        return {"ok": bool(got.get("ok")), **got}
+    raise HTTPException(400, "action 只能是 status / enable / disable")
 
 
 @router.post("/api/remote/pair")
 def remote_pair(payload: dict, request: Request):
-    """返回配对码明文，用于拼「配对链接」。**仅本机来源**：
+    """返回配对码明文，用于拼「配对链接」。**仅桌面窗口**：
     已登录的手机也不行 —— 拿到明文就等于拿到钥匙，这扇门只在电脑上开。
     `regenerate=true` 顺手换新码（旧会话全部失效）。
     """
-    if not peer_local(request):
+    if not desktop_ok(request):
         raise HTTPException(403, "配对码只在电脑本机上查看/生成")
     if (payload or {}).get("regenerate"):
         apply_remote_settings(regenerate=True)
@@ -285,26 +536,77 @@ def remote_pair(payload: dict, request: Request):
         # 没码就现生成一把（开了远程却没锁的情况在这里兜住）
         apply_remote_settings(regenerate=True)
         token = (CONFIG.remote_token or "").strip()
-    return {"ok": True, "token": token}
+    lan_ip = _lan_ip()
+    lan_port = int(getattr(CONFIG, "remote_lan_port", 8443) or 8443)
+    mode = str(getattr(CONFIG, "remote_mode", "auto") or "auto")
+    ts = tailscale.status()
+    ts_port = int(getattr(CONFIG, "remote_tailscale_port", 0) or 0)
+    ca_fp = ""
+    tls_fp = ""
+    if _auto_tls_active():
+        try:
+            from ..security.tls import CA_CERT_FILE, default_home, fingerprint_file
+
+            ca_fp = fingerprint_file(default_home() / CA_CERT_FILE)
+        except Exception:  # noqa: BLE001 —— 手动证书/旧配置没有本地 CA
+            ca_fp = ""
+    try:
+        from ..security.tls import fingerprint_file
+
+        if getattr(CONFIG, "remote_tls_cert", ""):
+            tls_fp = fingerprint_file(Path(CONFIG.remote_tls_cert))
+    except Exception:  # noqa: BLE001
+        tls_fp = ""
+    return {
+        "ok": True,
+        "token": token,
+        "lan_url": (f"https://{lan_ip}:{lan_port}"
+                    if lan_ip and mode != "tailscale" else ""),
+        "tailscale_url": (tailscale.url_for(ts.dns_name, ts_port)
+                          if ts.dns_name and ts_port else ""),
+        "ca_fingerprint": ca_fp,
+        "tls_fingerprint": tls_fp,
+        "mode": mode,
+    }
 
 
 @router.post("/api/settings/remote")
 def save_remote_settings(payload: dict, request: Request):
-    """设置页「远程」分组的保存口。仅本机：远程访问的开关不该被手机改。"""
-    if not peer_local(request):
+    """设置页「远程」分组的保存口。仅桌面窗口：远程访问的开关不该被手机改。"""
+    if not desktop_ok(request):
         raise HTTPException(403, "远程访问的设置只在电脑本机上改")
     enabled = payload.get("enabled")
     if enabled is not None and not isinstance(enabled, bool):
         raise HTTPException(400, "enabled 必须是布尔值")
-    apply_remote_settings(
-        enabled=None if enabled is None else bool(enabled),
-        regenerate=bool((payload or {}).get("regenerate")),
-    )
+    if enabled is False:
+        # 关闭时立即撤销租约/待确认，并换码让所有旧会话失效；
+        # HTTPS listener 会拒绝新请求，进程重启后连监听也收回。
+        LEASE.disable()
+        remote_confirm.cancel_all()
+        # 只关本程序自己的 Serve 映射，避免远程开关关了、tailnet 仍能打进来。
+        port = int(getattr(CONFIG, "remote_tailscale_port", 0) or 0)
+        inner = int(getattr(CONFIG, "remote_tailscale_internal_port", 0)
+                    or getattr(state, "SERVER_PORT", 0) or 0)
+        if port:
+            try:
+                tailscale.disable_serve(port, inner)
+            except Exception:  # noqa: BLE001
+                pass
+    try:
+        apply_remote_settings(
+            enabled=None if enabled is None else bool(enabled),
+            regenerate=bool((payload or {}).get("regenerate")) or (enabled is False),
+            mode=(payload or {}).get("mode"),
+            tailscale_port=0 if enabled is False else None,
+            tailscale_internal_port=0 if enabled is False else None,
+        )
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
     return {"ok": True, **CONFIG.public()}
 
 
 def _qr_response(link: str, request: Request | None) -> Response:
-    if request is not None and not peer_local(request):
+    if request is not None and not desktop_ok(request):
         raise HTTPException(403, "配对二维码只在电脑本机上生成")
     link = (link or "").strip()
     if (not link or len(link) > 512
