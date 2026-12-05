@@ -95,7 +95,7 @@ class ToolResult(BaseModel):
 # schemas 是契约层，executor / orchestrator / api 三方本来就都 import 它。
 KIND_MAP = {
     ".html": "html", ".htm": "html", ".svg": "svg", ".pdf": "pdf",
-    ".docx": "docx", ".xlsx": "xlsx", ".xlsm": "xlsx", ".csv": "csv",
+    ".docx": "docx", ".pptx": "pptx", ".xlsx": "xlsx", ".xlsm": "xlsx", ".csv": "csv",
     ".md": "md", ".markdown": "md", ".txt": "txt", ".json": "json",
     # 图片单独归一类，前端据此显示"图片"标签，预览时走 <img>
     ".png": "image", ".jpg": "image", ".jpeg": "image", ".gif": "image",

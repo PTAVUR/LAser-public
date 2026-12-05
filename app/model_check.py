@@ -186,16 +186,20 @@ def _brief(cfg, mid: str, pubs: dict) -> dict:
 
 
 def validate_orchestrator(cfg, planner_id: str, worker_id: str,
-                          *, probe: bool = True) -> dict:
+                          *, probe: bool = True,
+                          planner_enabled: bool = True) -> dict:
     """检查规划/执行模型组合，返回 {ok, errors, warnings, planner, worker}。
 
     `probe=False` 只做静态检查（模型存在、Key、窗口），不发网络请求；
     保存和真正起跑时用 True，确保"同模型 + 串行网关"当场被拦下。
+    `planner_enabled=False` 时只验证执行模型：规划器关闭是合法配置，
+    不能再因为旧 planner_id 失效而拒绝保存/起跑。
     """
     errors: list[dict] = []
     warnings: list[dict] = []
-    planner_id = str(planner_id or "").strip()
+    planner_id = str(planner_id or "").strip() if planner_enabled else ""
     worker_id = str(worker_id or "").strip()
+    planner_cfg = None
 
     try:
         data = load_models(cfg)
@@ -208,7 +212,9 @@ def validate_orchestrator(cfg, planner_id: str, worker_id: str,
                 "planner": None, "worker": None}
 
     try:
-        if planner_id:
+        if not planner_enabled:
+            planner_cfg = None
+        elif planner_id:
             if planner_id not in ids:
                 errors.append(_issue("PLANNER_MISSING",
                                      f"规划模型不在模型库里（id={planner_id}）。",

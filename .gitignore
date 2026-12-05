@@ -61,6 +61,7 @@ ext/route/__pycache__/
 plugins/dsh-our-free-model/
 data/voice/
 workspace/cache/
+workspace/preview_cache/
 workspace/data/
 workspace/usage.jsonl
 workspace/window.json

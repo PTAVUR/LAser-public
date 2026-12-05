@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -70,8 +71,18 @@ def _tool_list(ctx: ToolContext, keyword: str = "") -> ToolResult:
             summary="工具箱里没有现成的工具，需要的话用 tool_make 写一个")
     lines = []
     for x in items:
-        ps = "、".join(f"{k}" for k in (x["params"] or {})) or "无参数"
-        lines.append(f"- {x['name']}：{x['summary']}（参数：{ps}；用过 {x['runs']} 次）")
+        parts = []
+        for key, spec in (x["params"] or {}).items():
+            spec = spec if isinstance(spec, dict) else {}
+            typ = str(spec.get("type") or "str")
+            need = "必填" if spec.get("required") else "可选"
+            desc = str(spec.get("description") or spec.get("desc") or "").strip()
+            if len(desc) > 36:
+                desc = desc[:34] + "…"
+            parts.append(f"{key}:{typ}({need})" + (f" {desc}" if desc else ""))
+        ps = "；".join(parts) or "无参数"
+        lines.append(f"- {x['name']}：{x['summary']}"
+                     f"（参数：{ps}；用过 {x['runs']} 次）")
     return ToolResult(ok=True, data=items,
                       summary=f"工具箱里有 {len(items)} 个工具：\n" + "\n".join(lines))
 
@@ -135,8 +146,38 @@ def _tool_make(ctx: ToolContext, name: str, purpose: str, code: str,
 
 def _tool_run(ctx: ToolContext, name: str, args: dict[str, Any] | None = None) -> ToolResult:
     cfg = _cfg(ctx)
+    raw = dict(args or {})
+    folder = toolsmith.skill_dir(cfg) / toolsmith._slug(name)
+    meta = toolsmith.read_meta(folder) if folder.is_dir() else {}
+    raw = toolsmith.normalize_args(meta, raw)
+    params = meta.get("params") if isinstance(meta.get("params"), dict) else {}
+    missing = []
+    for key, spec in params.items():
+        spec = spec if isinstance(spec, dict) else {}
+        if not spec.get("required"):
+            continue
+        value = raw.get(key)
+        if value is None or (isinstance(value, str) and not value.strip()):
+            missing.append(key)
+    if missing:
+        detail = []
+        example = {}
+        for key, spec in params.items():
+            spec = spec if isinstance(spec, dict) else {}
+            typ = str(spec.get("type") or "str")
+            need = "必填" if spec.get("required") else "可选"
+            desc = str(spec.get("description") or spec.get("desc") or "").strip()
+            detail.append(f"{key}（{need}，{typ}）" + (f"：{desc}" if desc else ""))
+            example[key] = "..." if spec.get("required") else ""
+        return ToolResult(
+            ok=False, error_code="BAD_ARGS",
+            error=(f"工具 {name} 缺少必填参数：{', '.join(missing)}。"
+                   f"它需要：{'；'.join(detail)}。"
+                   f"调用示例：tool_run(name=\"{name}\", "
+                   f"args={json.dumps(example, ensure_ascii=False)})"),
+        )
     try:
-        res = toolsmith.run_tool(cfg, name, args or {}, ctx)
+        res = toolsmith.run_tool(cfg, name, raw, ctx)
     except toolsmith.ToolCodeError as e:
         return ToolResult(ok=False, error_code="NO_SUCH_TOOL", error=str(e))
     if not res.get("ok"):

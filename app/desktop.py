@@ -32,7 +32,7 @@ import threading
 import time
 import urllib.request
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import uvicorn
 
@@ -67,12 +67,26 @@ def pick_port(preferred: int, host: str = "127.0.0.1") -> int:
     raise RuntimeError("找不到可用端口")
 
 
+class PreviewWindowApi:
+    """独立预览窗口自己的最小 JS API：只负责关闭自己。"""
+
+    def __init__(self) -> None:
+        self._window = None
+
+    def close_window(self) -> bool:
+        try:
+            if self._window is not None:
+                self._window.destroy()
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+
+
 class NativeApi:
-    """暴露给前端的原生能力（目前只有一个：弹系统文件夹选择框）。
+    """暴露给前端的原生能力：选目录 + 打开独立预览窗口。
 
     pywebview 会把这里的公开方法挂到页面的 `window.pywebview.api` 上；
-    用浏览器打开时没有这个对象，前端会自动退化成"手动粘贴路径"。
-    选目录必须走原生对话框：让用户手打 `D:\\数据\\2026` 很容易多一个空格。
+    用浏览器打开时没有这个对象，前端会自动退化成应用内弹窗。
     """
 
     def __init__(self) -> None:
@@ -82,6 +96,58 @@ class NativeApi:
         # 于是启动时刷几千条 COM 异常、日志涨到几 MB、界面直接"未响应"。
         # 私有属性会被跳过（util.get_functions 里 `name.startswith('_')` 就 continue）。
         self._window = None
+        # 独立预览窗要留住引用，否则被 GC 后窗口会莫名其妙消失。
+        self._previews: list = []
+
+    def open_preview_window(self, url: str, title: str = "预览") -> bool:
+        """打开一个真正的桌面窗口，可以拖到主程序窗口外面。
+
+        只允许打开同源的 `/preview-window` 页面，避免 JS 侧把任意地址
+        （包括 file://、外部网站或内网接口）交给原生窗口。
+        """
+        import webview
+
+        try:
+            base = urlsplit(str(self._window.get_current_url() or ""))
+            target = urlsplit(str(url or ""))
+        except Exception:  # noqa: BLE001
+            return False
+        if (target.scheme, target.netloc) != (base.scheme, base.netloc):
+            return False
+        if target.path.rstrip("/") != "/preview-window":
+            return False
+        name = " ".join(str(title or "预览").split())[:80] or "预览"
+        try:
+            api = PreviewWindowApi()
+            win = webview.create_window(
+                name,
+                url=target.geturl(),
+                width=1100,
+                height=800,
+                min_size=(420, 300),
+                resizable=True,
+                confirm_close=False,
+                text_select=True,
+                js_api=api,
+            )
+            if win is None:
+                return False
+            api._window = win
+            self._previews.append(win)
+            try:
+                win.events.closed += lambda: self._forget_preview(win)
+            except Exception:  # noqa: BLE001
+                pass
+            return True
+        except Exception as e:  # noqa: BLE001
+            print(f"[LAser] 打开独立预览窗口失败：{type(e).__name__}: {e}")
+            return False
+
+    def _forget_preview(self, win) -> None:
+        try:
+            self._previews.remove(win)
+        except ValueError:
+            pass
 
     def pick_folder(self, current: str = "") -> str:
         import webview
@@ -730,6 +796,16 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"[LAser] 导出 {label} 依赖可用")
                 except Exception as e:  # noqa: BLE001
                     print(f"[LAser] 导出 {label} 依赖缺失：{type(e).__name__}: {e}")
+            try:
+                from .libreoffice import status as lo_status
+
+                st = lo_status()
+                engine = st.get("engine") or "none"
+                print(f"[LAser] 文档引擎："
+                      f"{'可用 ' + st.get('version', '') if st.get('available') else '不可用'}"
+                      f"[{engine}]（{st.get('exe') or st.get('hint')}）")
+            except Exception as e:  # noqa: BLE001
+                print(f"[LAser] 文档引擎检测失败：{type(e).__name__}: {e}")
             # 技能是外置目录：打包后最容易漏拷 skills/ 或 ext/route，
             # 自检里把"加载到了哪几个、哪些不可用"直接说出来，比进界面才发现好
             try:

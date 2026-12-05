@@ -8,11 +8,31 @@ from __future__ import annotations
 import sys
 import time
 
-from .config import CONFIG
+from .config import BASE_DIR, CONFIG, RESOURCE_DIR
 from .executor import run_agent
 from .runtime import RunSession
 from .sandbox import Sandbox
 from .skills import build_registry, seed_default_skills
+
+
+def _fmt_duration(ms) -> str:
+    """耗时统一显示成秒 / 分 / 时，命令行和界面同一套口径。"""
+    try:
+        raw = float(ms)
+    except (TypeError, ValueError):
+        return ""
+    if raw < 0:
+        return ""
+    sec = raw / 1000
+    total = int(round(sec))
+    if total < 60:
+        return f"{sec:.1f} 秒" if sec < 10 else f"{total} 秒"
+    hours = total // 3600
+    minutes = (total % 3600) // 60
+    seconds = total % 60
+    if hours:
+        return f"{hours} 小时 {minutes} 分" if minutes else f"{hours} 小时"
+    return f"{minutes} 分 {seconds} 秒" if seconds else f"{minutes} 分"
 
 
 class _NullLoop:
@@ -45,7 +65,7 @@ class CLISession(RunSession):
             print(f"\n[{ev['index'] + 1}/{ev['total']}] {ev['title']}  ({ev['tool']}){par}{who}")
         elif t == "step_end":
             mark = "OK  " if ev["status"] == "done" else "FAIL"
-            print(f"      {mark} {ev['duration_ms']}ms  {ev['summary']}")
+            print(f"      {mark} {_fmt_duration(ev['duration_ms'])}  {ev['summary']}")
             for w in ev["result"].get("warnings", []):
                 print(f"      ! {w}")
             if ev["result"].get("error"):
@@ -62,13 +82,17 @@ class CLISession(RunSession):
         elif t == "replan":
             print(f"  ↻ 重规划：{ev['reason']}（新增 {ev['added']} 步）")
         elif t == "confirm_request":
-            print(f"  ? 需要确认覆盖 {ev.get('path')}，命令行自动拒绝")
-            self.answer(False)
+            if ev.get("kind") == "ask_user":
+                print(f"  ? 需要你选择：{ev.get('question', '')}，命令行自动跳过")
+                self.answer("deny")
+            else:
+                print(f"  ? 需要确认覆盖 {ev.get('path')}，命令行自动拒绝")
+                self.answer(False)
         elif t == "run_finished":
             # 错误路径的 run_finished 没有 steps/replans/artifacts（规划就失败了），
             # 一律 .get —— 否则"模型出错"会变成"CLI 自己 KeyError 崩掉"，
             # 用户看到的是另一种更莫名其妙的报错（2026-10-31 实测踩到）。
-            print(f"\n=== {ev.get('status', '?')} · {ev.get('duration_ms', 0) / 1000:.1f}s "
+            print(f"\n=== {ev.get('status', '?')} · {_fmt_duration(ev.get('duration_ms', 0))} "
                   f"· {ev.get('steps', 0)} 步 · {ev.get('replans', 0)} 次重规划 ===")
             for a in ev.get("artifacts") or []:
                 print(f"  成品: {a['path']}  ({a['bytes']} 字节)")
@@ -101,7 +125,8 @@ def main() -> int:
     task = " ".join(args)
     run_id = "cli-" + time.strftime("%H%M%S")
     session = CLISession(run_id, task)
-    sandbox = Sandbox(CONFIG.read_dirs, CONFIG.write_dirs, CONFIG.runs_dir)
+    sandbox = Sandbox(CONFIG.read_dirs, CONFIG.write_dirs, CONFIG.runs_dir,
+                      own_roots=(BASE_DIR, RESOURCE_DIR))
     # 多机器人（2026-11-22）：与 api/runs.py 同一条分流规则 —— 命令行自测
     # 也得能跑新架构（AGENT_ARCH=orchestrator），否则 README 里的验证命令是假的。
     if getattr(CONFIG, "agent_arch", "classic") == "orchestrator":

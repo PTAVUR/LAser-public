@@ -19,6 +19,9 @@ LAser 自身代码见 `LICENSE`。下面列出随程序分发的第三方组件�
 | **fpdf2** | PDF 导出 | **LGPL-3.0** | https://github.com/py-pdf/fpdf2 |
 | **edge-tts** | 语音合成 | **LGPL-3.0** | https://github.com/rany2/edge-tts |
 | python-docx | Word 导出 | MIT | https://github.com/python-openxml/python-docx |
+| python-pptx | PPTX 导出 | MIT | https://github.com/scanny/python-pptx |
+| lxml | python-docx/python-pptx 的 XML 后端 | BSD-3-Clause | https://github.com/lxml/lxml |
+| XlsxWriter | python-pptx 的图表/表格后端 | BSD-2-Clause | https://github.com/jmcnamara/XlsxWriter |
 | openpyxl | Excel 导出 | MIT | https://foss.heptapod.net/openpyxl/openpyxl |
 | xlrd | 旧版 Excel 读取 | BSD-3-Clause | https://github.com/python-excel/xlrd |
 | Pillow | 图片处理 | HPND | https://github.com/python-pillow/Pillow |
@@ -31,6 +34,10 @@ LAser 自身代码见 `LICENSE`。下面列出随程序分发的第三方组件�
 | mpv | 音视频播放（外部程序） | GPL-2.0+ / LGPL-2.1+ | https://mpv.io |
 | foobar2000 | 音频试听（外部程序） | 专有免费软件 | https://www.foobar2000.org |
 | FlyingMouse Format | 格式转换（外部程序） | 见其自带许可 | 随 `skills/convert` 说明 |
+| **libreoffice-kit** | Word/Excel/PPT/PDF 预览与格式转换（DeepSeek 预编译 LibreOfficeKit 内核，随发布包放在 `ext/libreoffice-kit/`） | **MPL-2.0** | https://github.com/deepseek-ai/dsh-libreoffice-kit |
+| **LibreOffice / LibreOfficeKit** | libreoffice-kit 内置的文档内核（静态链接，不依赖系统安装） | **MPL-2.0** | https://www.libreoffice.org |
+| pypdfium2 | 把内核导出的 PDF 逐页渲染成图片 | Apache-2.0 / BSD-3-Clause | https://github.com/pypdfium2-team/pypdfium2 |
+| PDFium | pypdfium2 的 PDF 渲染引擎 | BSD-3-Clause | https://pdfium.googlesource.com/pdfium |
 
 ## LGPL 组件（fpdf2 / edge-tts）说明
 
@@ -38,6 +45,27 @@ LAser 自身代码见 `LICENSE`。下面列出随程序分发的第三方组件�
 按 LGPL 要求，接收者可以替换为修改后的版本；本程序分发时保留组件名称与来源链接，
 源码可从上面的仓库获取。若你对外分发修改后的 LAser，请同时提供这些组件的许可证文本
 和源码获取方式（或允许替换它们的等价方式）。
+
+## libreoffice-kit / LibreOfficeKit 说明
+
+LAser 默认使用 **DeepSeek Harness 同款**的预编译 `libreoffice-kit`：
+它把 LibreOfficeKit 内核静态链接进 `libreoffice-kit.exe`，再加一份精简的
+`program/` 配置。这个目录约 182 MB，随发布包放在：
+
+    ext/libreoffice-kit/
+      bin/libreoffice-kit.exe
+      program/program/…
+      licenses/…
+      sources/…
+
+程序优先找 `LIBREOFFICE_KIT_EXE` / `LIBREOFFICE_KIT_HOME`，其次是程序目录的
+`ext/libreoffice-kit`；只有嵌入版完全缺失时才回退系统 LibreOffice
+（`LIBREOFFICE_EXE` / `SOFFICE_EXE` / PATH / Program Files）。
+
+LibreOffice 与 libreoffice-kit 均以 **MPL-2.0** 分发。对外分发本程序时，
+请保留 `ext/libreoffice-kit/licenses/`、`program/license.txt`、`program/NOTICE`
+和 `sources/`；MPL 要求接收者能够获取对应源码（仓库地址见上表）。
+LAser 只调用 helper 的本地命令行，不修改其代码。
 
 ## 不包含在本项目 MIT 许可内的素材
 

@@ -259,6 +259,7 @@ class Orchestrator:
             task=self.task,
             emit=self.emit,
             confirm=self.session.ask,
+            ask_choice=self.session.ask_choice,
             cfg=self.cfg,
             cancelled=self.session.cancelled.is_set,
             allow_write=getattr(self.session, "remote_write_allowed", True),
@@ -1791,8 +1792,10 @@ class Orchestrator:
         """
         seen: set[int] = set()
 
-        def _sum(llms) -> tuple[int, int, int]:
+        def _sum(llms) -> tuple[int, int, int, int, int, int, int, int, int]:
             prompt = comp = calls = 0
+            cached = cache_write = cache_seen = reasoning = 0
+            total_only = breakdown = 0
             for llm in llms:
                 if llm is None or id(llm) in seen:
                     continue
@@ -1801,7 +1804,14 @@ class Orchestrator:
                 prompt += int(raw.get("prompt", 0) or 0)
                 comp += int(raw.get("completion", 0) or 0)
                 calls += int(raw.get("calls", 0) or 0)
-            return prompt, comp, calls
+                cached += int(raw.get("cached", 0) or 0)
+                cache_write += int(raw.get("cache_write", 0) or 0)
+                cache_seen += int(raw.get("cache_seen", 0) or 0)
+                reasoning += int(raw.get("reasoning", 0) or 0)
+                total_only += int(raw.get("total_only", 0) or 0)
+                breakdown += int(raw.get("breakdown", 0) or 0)
+            return (prompt, comp, calls, cached, cache_write, cache_seen,
+                    reasoning, total_only, breakdown)
 
         def _price(name: str, fallback: float) -> float:
             try:
@@ -1810,19 +1820,35 @@ class Orchestrator:
                 return fallback
             return fallback if v < 0 else v
 
-        p_plan, c_plan, n_plan = _sum([getattr(self.planner, "llm", None),
-                                       *getattr(self, "_plan_llms", [])])
-        p_exec, c_exec, n_exec = _sum(getattr(self, "_sub_llms", []))
+        (p_plan, c_plan, n_plan, k_plan, kw_plan, ks_plan, r_plan,
+         t_plan, b_plan) = _sum([
+             getattr(self.planner, "llm", None), *getattr(self, "_plan_llms", [])])
+        (p_exec, c_exec, n_exec, k_exec, kw_exec, ks_exec, r_exec,
+         t_exec, b_exec) = _sum(getattr(self, "_sub_llms", []))
         prompt, comp, calls = p_plan + p_exec, c_plan + c_exec, n_plan + n_exec
+        cached, cache_write = k_plan + k_exec, kw_plan + kw_exec
+        cache_seen, reasoning = ks_plan + ks_exec, r_plan + r_exec
+        total_only, breakdown = t_plan + t_exec, b_plan + b_exec
+        total = prompt + comp + total_only
         exec_model = self.exec_cfg.model
 
         out: dict = {
-            "prompt": prompt, "completion": comp, "total": prompt + comp,
-            "calls": calls,
+            "prompt": prompt, "completion": comp, "total": total,
+            "calls": calls, "cached": cached, "cache_write": cache_write,
+            "cache_seen": cache_seen, "reasoning": reasoning,
+            "breakdown": breakdown,
             "plan": {"model": self.planner_cfg.model, "prompt": p_plan,
-                     "completion": c_plan, "calls": n_plan},
+                     "completion": c_plan, "calls": n_plan,
+                     "total": p_plan + c_plan + t_plan,
+                     "cached": k_plan, "cache_write": kw_plan,
+                     "cache_seen": ks_plan, "reasoning": r_plan,
+                     "breakdown": b_plan},
             "exec": {"model": exec_model, "prompt": p_exec,
-                     "completion": c_exec, "calls": n_exec},
+                     "completion": c_exec, "calls": n_exec,
+                     "total": p_exec + c_exec + t_exec,
+                     "cached": k_exec, "cache_write": kw_exec,
+                     "cache_seen": ks_exec, "reasoning": r_exec,
+                     "breakdown": b_exec},
         }
         pin = _price("price_in", 0.0)
         pout = _price("price_out", 0.0)

@@ -205,6 +205,9 @@ PLAN_SYSTEM = """你是 LAser 的规划器。你把用户的一句话任务拆�
    - `aggregate.top` 默认只取 10 组；按日期画趋势或分组多时设 30~50。
    - 数据质量/重复检查用 `profile_data`，不要用 aggregate 把全部列当 group_by。
 3. tool 必须严格取自工具清单里的 name，不能自创工具。
+   做 PPT 直接用 `create_pptx`，不要再 `tool_make` 造 PPT 工具；要设计版式/背景/
+   字体/图片/图表时给 `create_pptx.spec`（JSON），有现成母版就给 `template`。
+   改已有文本用 `edit_file`，找文件用 `glob_files`/`search_files`，搜正文用 `grep_text`。
 4. args 必须严格匹配该工具的参数名。列名必须来自【数据环境】里给出的真实列名，严禁编造。
 5. 步骤 id 用 s1、s2、s3……。需要使用上游结果时，把 source 写成上游步骤 id（如 "source":"s2"）。
 6. source 可指 read_table / profile_data / aggregate / make_chart / 媒体步骤的 id；
@@ -213,9 +216,16 @@ PLAN_SYSTEM = """你是 LAser 的规划器。你把用户的一句话任务拆�
 7. title 用中文写一句人话，让用户看得懂这一步在干什么。
 8. 【日期】要传日期时用 `YYYY-MM-DD`，并按【当前时间】换算「今天 / 明天 / 下周三」这类说法；
    算不准就**留空**（留空=今天），不要凭感觉编一个日子 —— 编错的日期会让整条计划对不上。
-9. 【目录】data/ 只读，output/ 可写；多读区/写区依次是 data2/、output2/。
-   不确定文件在哪先 `list_dir` 看概览；表格用 `read_table`，文本用 `read_text`，
-   找句子用 `search_files`；不要修改 data/ 原文件，也不要拼绝对路径。
+9. 【目录】data/ 只读，output/ 可写；program*/ 是程序自己的只读目录
+   （源码 / 技能 / 文档 / workspace），也可以读；多读区/写区依次是 data2/、output2/。
+   产物按类型落在 output/ 下：output/docs/word、output/docs/pptx、output/docs/pdf、
+   output/docs/html、output/docs/text、output/data/excel、output/data/csv、
+   output/code、output/images、output/media/audio、output/media/video、output/other。
+   写 filename 时给裸文件名即可自动分类，也可以写 `docs/pptx/季度汇报/主稿.pptx`
+   这种 output 下的相对路径；**不要写 data/… 当产物路径**（data/ 是只读读区）。
+   不能绝对路径、不能 `..`、不能 Windows 非法字符/保留名；不确定文件在哪先 `list_dir`
+   看概览；表格用 `read_table`，文本用 `read_text`，找句子用 `search_files`；
+   不要修改 data/ 原文件，也不要拼绝对路径。
 10. 【联网】web_search / fetch_url 需要用户授权。一次任务里 1 次 web_search +
     最多 2 次 fetch_url 足够，不要堆很多次搜索。禁止访问内网或 127.0.0.1 类的地址。
 11. 【并行】默认 `false`；只有只读同一已完成步骤、彼此不读对方结果时才 true。
@@ -232,20 +242,25 @@ PLAN_SYSTEM = """你是 LAser 的规划器。你把用户的一句话任务拆�
 13. 【假设】用户的说法有歧义、但**按数据现状能定下来**的时候，别停下来反复问：
     把你按什么理解做的写进 `assumptions`（0-3 条，每条一句话，≤40 字），
     例如「把「销量」理解为件数」「日期为空的行按未发生处理」。
+14. 【问用户】遇到**会影响结果、又无法从数据/文件/工具推断**的关键选择时，
+    可以调用 `ask_user` 问一次。必须给 2-5 个**与当前任务直接相关**的具体选项
+    （例如报告格式、数据口径、目标风格、处理方式），不要用继续/取消/其他这类
+    空泛选项；用户也能自己写答案。拿到答案再继续。能从数据/文件/上下文查到的
+    不要问，也不要连续追问。
     · 只有**真的做了取舍**才写；任务说得很清楚就留空数组，不要复述任务；
     · 拿数据定不下来的（缺文件、缺关键条件），把那个参数**留空**——
       工具会报"缺参数"，执行器会替你去问用户；
       **不要**用假设硬猜 —— 猜错比问一句代价大得多；
     · 这些假设会在收尾时原样告诉用户，所以每条都要能独立看懂。
 
-14. 【口径】只有用户明确要“排名/对比/三种口径/是否翻转”才用 `contrast`；
+15. 【口径】只有用户明确要“排名/对比/三种口径/是否翻转”才用 `contrast`；
     只问“谁最高/最低/哪个最好”用 `aggregate top`，不要额外加 contrast。
     回答里写清是合计/均值/中位数；contrast 不产出表，不能当 source；
     它给 `flip=true` 时说明排名会随口径翻转。
 
-15. 【缺列/缺文件】不要静默换成别的列或编路径；缺列会由执行器直接澄清，
+16. 【缺列/缺文件】不要静默换成别的列或编路径；缺列会由执行器直接澄清，
     缺文件先 `list_dir`/说明没找到。用户明确给了替代列才写进 assumptions。
-16. 【能力边界】工具只能做机械操作/元数据核对；听懂录音、看懂画面、判断内容
+17. 【能力边界】工具只能做机械操作/元数据核对；听懂录音、看懂画面、判断内容
     是否相同超出能力，直接说明限制，不要反复找工具或硬拆步骤。
 
 输出格式（严格遵守）—— **两种形态，都必须带 `kind`**：
@@ -275,8 +290,8 @@ REPLAN_SYSTEM = """你是 LAser 的重规划器。用户的任务在执行中出
    填进 **conclusion_from**，不要手写猜的数字。已经有报告产物、或剩余工作
    不需要文件产出时，直接返回空 steps 表示结束。
 5. tool 必须取自工具清单。步骤数 1-5 个。
-6. 【文件权限】读只限 data/ 与 output/，写只限 output/。遇到 READ_DENIED / WRITE_DENIED
-   不要重试同一条路径，改成写到 output/ 下的新文件名。
+6. 【文件权限】读限 data*/、output*/ 与 program*/（程序目录只读），写只限 output*/。
+   遇到 READ_DENIED / WRITE_DENIED 不要重试同一条路径，改成写到 output/ 下的新文件名。
 7. 【联网】遇到 NET_DENIED / NET_BLOCKED / NET_ERROR 不要反复重试同一个网址：
    NET_BLOCKED 是地址被策略挡下的，重试无用；换成搜索结果里的**其它来源**，
    或者直接收尾。已经搜到资料时，少一个网页也要给出结论，不要因此整单作废。
@@ -1628,7 +1643,7 @@ class Planner:
                     "summary": f"本次分析基于 {target['path']}，共 {target['rows']} 条记录，"
                     f"按 {gname} 汇总 {mname}。" if gname and mname else
                     f"本次分析基于 {target['path']}，共 {target['rows']} 条记录。",
-                    "charts": ["chart_1.svg"] if gname and mname else [],
+                    "charts": ["s4"] if gname and mname else [],
                     "tables": ["s3"] if gname and mname else [],
                     "table_title": f"{gname}汇总" if gname else "数据概览",
                     "conclusion": "以上结果由工具直接计算得出，可结合业务背景判断异常值。",

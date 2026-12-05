@@ -16,6 +16,7 @@ from typing import Any, Callable
 import pandas as pd
 from pydantic import BaseModel, ValidationError
 
+from .output_layout import OutputNameError, output_path
 from .sandbox import Sandbox, SandboxError
 from .schemas import ToolResult
 
@@ -129,6 +130,9 @@ class ToolContext:
     step_results: dict[str, Any] = field(default_factory=dict)
     emit: Callable[[dict], None] = lambda ev: None
     confirm: Callable[[dict], bool] = lambda req: False
+    # 模型主动问用户时的通道：request 里有 question/header/options，
+    # choices 是 [{value,label}]；返回 optN / custom:... / deny。
+    ask_choice: Callable[[dict, list[dict]], str] = lambda req, choices: "deny"
 
     # 联网开关：只有用户在同一次运行里点过"允许"，执行器才会把它置 True。
     # 工具自己会再查一次，避免绕开确认直接调用 —— 这是权限模型的最后一道门。
@@ -153,6 +157,9 @@ class ToolContext:
     # 运行期进度护栏（2026-12-04）：同一 tool+args 反复调用 / 连续无新结果时拦截。
     # None = 不启用；老调用方与单元测试不受影响。
     progress: Any = None
+    # 本轮运行里由 `output_path()` 新建的文件。步骤失败时据此清理半成品，
+    # 不再依赖“扫描输出目录第一层文件”的旧办法（分类目录会有多层）。
+    written: list[Path] = field(default_factory=list)
 
     def out_path(self, name: str) -> Path:
         """成品路径：把"文件名"落到写区（output/）里，返回绝对路径。
@@ -166,12 +173,12 @@ class ToolContext:
             raise PermissionError(
                 "远程写入租约已过期；请让电脑端重新开启 30 分钟临时写入后再试。")
         raw = str(name).strip() or "result.txt"
-        # 统一走沙箱写路径：支持 output/output2 多写区，并且会触发
-        # 读写区重叠时的原件备份/拒绝逻辑。以前这里只认第一个写区，
-        # 也不会走 _protect_original。
-        target = self.sandbox.resolve_write(raw)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        return target
+        # 统一走沙箱写路径，并按扩展名落到 output/docs/pptx、output/data/excel
+        # 等分类目录；output2/ 仍写第二个写区。绝对路径保留原行为。
+        try:
+            return output_path(self, raw)
+        except OutputNameError as e:
+            raise ValueError(str(e)) from e
 
     def step_artifact(self, step_id: str) -> str | None:
         """上一步产出的第一个文件路径；没有就返回 None。

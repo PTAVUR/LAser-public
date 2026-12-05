@@ -1,4 +1,4 @@
-﻿"""HTTP 层：一次运行 = 一个 worker 线程 + 一条 SSE 事件流。
+"""HTTP 层：一次运行 = 一个 worker 线程 + 一条 SSE 事件流。
 
 为什么用 SSE 而不是 WebSocket：事件是单向的（后端 → 前端），SSE 浏览器原生支持、
 断线自动重连、服务端就一个 async generator，比 WS 少一半代码。
@@ -106,7 +106,7 @@ def _bootstrap_nav(request: Request) -> bool:
 # 这些本机无 Cookie 也能访问：页面壳、探活、登录页、客户端报错、公开 CA。
 # 其余本机请求必须有桌面启动 Cookie，否则按远程处理/拒绝。
 _LOCAL_OPEN = {
-    "/", "/login", "/splash", "/__desktop", "/logo.png",
+    "/", "/login", "/splash", "/__desktop", "/logo.png", "/preview-window",
     "/manifest.json", "/sw.js", "/icon-180.png", "/icon-192.png",
     "/icon-512.png", "/api/ping.gif", "/api/status", "/api/client-error",
     "/api/remote/ca.crt",
@@ -600,6 +600,26 @@ def index():
     )
 
 
+@app.get("/preview-window")
+def preview_window():
+    """独立桌面预览窗的壳页面。
+
+    主界面通过 pywebview.create_window 打开它；这是真正的 OS 窗口，
+    可以拖到主程序外面。页面本身只负责 iframe/媒体播放器和工具栏。
+    """
+    path = CONFIG.web_dir / "preview.html"
+    try:
+        html = path.read_text(encoding="utf-8")
+    except OSError:
+        raise HTTPException(500, "web/preview.html 缺失") from None
+    return HTMLResponse(html, headers={
+        "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+        "Pragma": "no-cache",
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "no-referrer",
+    })
+
+
 @app.get("/logo.png")
 def logo():
     """界面上的品牌标识（exe 图标同一张母版缩小）。
@@ -687,7 +707,18 @@ def status():
         "default_paths": CONFIG.default_paths,
         "skills": [s.public() for s in getattr(state.REGISTRY, "skills", [])],
         "skills_root": str(CONFIG.skills_root),
+        "doc_engine": _doc_engine_status(),
     }
+
+
+def _doc_engine_status() -> dict:
+    try:
+        from .libreoffice import status as lo_status
+
+        return lo_status()
+    except Exception as e:  # noqa: BLE001
+        return {"available": False, "engine": "", "exe": "", "version": "",
+                "hint": f"文档内核状态读取失败：{type(e).__name__}"}
 
 # 路由挂载：具体路径在前，带 {id} 的在后，静态壳最后。
 app.include_router(api_data.router)

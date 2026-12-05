@@ -525,23 +525,39 @@ class LLM:
         self.last_finish_reason: str | None = None
         # 这一次运行用掉多少 token（累加）。界面在结论下面显示一行用量，
         # 长任务跑到一半大家心里才有数 —— 以前跑一小时也不知道烧了多少。
-        self.usage: dict[str, int] = {"prompt": 0, "completion": 0, "calls": 0}
+        self.usage: dict[str, int] = {
+            "prompt": 0, "completion": 0, "calls": 0,
+            "cached": 0, "cache_write": 0, "cache_seen": 0, "reasoning": 0,
+            # 只返回 total、不拆分输入/输出的网关：把 total 单独记账，
+            # 不要硬塞成 prompt/completion。
+            "total_only": 0, "breakdown": 0,
+        }
         self._usage_lock = threading.Lock()
         # 有的网关不认 `stream_options`，一次失败后就永久关掉，别每次都先撞一遍。
         self._usage_off = False
 
     def _add_usage(self, u) -> None:
         """把一次响应的 usage 累加进来。字段缺了就当 0 —— 用量是附加信息，
-        绝不能因为它把一次正常调用搞失败。"""
-        try:
-            prompt = int(getattr(u, "prompt_tokens", 0) or 0)
-            comp = int(getattr(u, "completion_tokens", 0) or 0)
-        except (TypeError, ValueError):
-            return
+        绝不能因为它把一次正常调用搞失败。
+
+        具体字段兼容放在 `usage_parse.normalize_usage()`：那里同时认 OpenAI、
+        Anthropic、DeepSeek，以及把 usage 再套一层、数字写成字符串、
+        只给 total 或只给缓存命中率的非标准网关。
+        """
+        from .usage_parse import normalize_usage
+
+        got = normalize_usage(u)
         with self._usage_lock:
-            self.usage["prompt"] += prompt
-            self.usage["completion"] += comp
+            for key in ("prompt", "completion", "cached",
+                        "cache_write", "reasoning"):
+                self.usage[key] += int(got.get(key, 0) or 0)
             self.usage["calls"] += 1
+            if got.get("cache_seen"):
+                self.usage["cache_seen"] += 1
+            if got.get("breakdown"):
+                self.usage["breakdown"] += 1
+            else:
+                self.usage["total_only"] += int(got.get("total", 0) or 0)
 
     # 超时语义（三档，调用方按需选）：
     #   None → 用配置里的 LLM_TIMEOUT（普通对话、收尾这类"该有个上限"的调用）
@@ -587,7 +603,7 @@ class LLM:
                 time.sleep(_RETRY_DELAY * (2 ** attempt))
         raise LLMError("调用大模型失败：重试后仍未成功")  # pragma: no cover
 
-    def ping(self, timeout: float = 15.0) -> str:
+    def ping(self, timeout: float = 15.0, allow_empty: bool = False) -> str:
         """最小代价探活：发一条极短的请求，用来验证 Key / 地址 / 模型是否可用。
 
         不重试：这是"现在到底通不通"的即时判断，等两轮反而让人以为界面卡住。
@@ -609,6 +625,10 @@ class LLM:
             raise LLMError("模型返回了空结果（连得上，但没有 choices）")
         text = (resp.choices[0].message.content or "").strip()
         if not text:
+            if allow_empty:
+                # 手动添加模型时只验证“地址/Key/模型名能通”。推理模型可能把
+                # 64 token 全花在思考上，正文为空但接口是正常的；不能因此拒绝。
+                return ""
             finish = getattr(resp.choices[0], "finish_reason", None)
             raise LLMError(
                 f"连得上，但模型没有返回任何内容（finish_reason={finish}）。"

@@ -1,11 +1,11 @@
 from __future__ import annotations
 
 from ..registry import ToolRegistry
-from . import chart, export, fs, report, spawn, stats, web
+from . import ask, chart, code, export, fs, pptx, report, shell, spawn, stats, web
 
 # 基础工具：不依赖外部程序，任何场景都在。技能（skills/ 下各目录）在
 # app/skills.py 里另外加载，见 build_registry 的说明。
-BASE_MODULES = (fs, stats, chart, report, export, web, spawn)
+BASE_MODULES = (fs, stats, chart, report, export, pptx, code, web, spawn, ask, shell)
 
 
 def build_registry() -> ToolRegistry:

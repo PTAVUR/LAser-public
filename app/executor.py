@@ -122,7 +122,7 @@ def _remember_turn(conversation, run_id: str, task: str, kind: str, status: str,
 
 
 # 这些算"交付物"：有它们就不用再让模型写一段收尾总结了
-DELIVERABLE_KINDS = {"html", "pdf", "docx", "xlsx"}
+DELIVERABLE_KINDS = {"html", "pdf", "docx", "pptx", "xlsx"}
 # 这些错误说明"缺一句用户输入"，重规划帮不上忙，直接把问题抛回给用户
 # 失败归因的类别名。类别本身是闭集（args/file/perm/net/dep/timeout/output），
 # 这里只负责翻成人话，不让模型自由发挥措辞。
@@ -467,6 +467,7 @@ class _Run:
             task=self.task,
             emit=self.emit,
             confirm=self.session.ask,
+            ask_choice=self.session.ask_choice,
             cfg=self.cfg,
             # 长耗时工具（路线规划要连几十次 12306）用它感知"停止"
             cancelled=self.session.cancelled.is_set,
@@ -1245,6 +1246,25 @@ class _Run:
         # 每步都落一份断点：用户随时可能按停止，程序也可能被杀
         self._save_resume()
 
+    def _drop_new_written(self, before: int, protected: set[str]) -> list[str]:
+        """删掉这一步新写、又没有成功步骤认领的产物。
+
+        分类目录有多层，旧版“只扫产物目录第一层”的 `attempts` 看不到
+        `output/docs/pptx/x.pptx`；这里直接按 `ToolContext.written` 记账，
+        更准，也不会误删用户原有文件（`output_path` 只记新建文件）。
+        """
+        dropped: list[str] = []
+        for p in self.ctx.written[before:]:
+            try:
+                if p.name in protected:
+                    continue
+                if p.is_file():
+                    p.unlink()
+                    dropped.append(p.name)
+            except OSError:
+                continue
+        return dropped
+
     def run_batch(self, idxs: list[int]) -> int | None:
         """并行跑一批步骤。返回 None = 全部成功；否则返回第一个失败步的下标。
 
@@ -1272,6 +1292,7 @@ class _Run:
         out: dict[int, SubResult | None] = {}
         batch_t0 = time.time()
         files_before = attempts.snapshot(self.out_dir)
+        written_before = len(self.ctx.written)
 
         def one(j: int, agent: str) -> tuple[int, SubResult | None]:
             st = self.steps[j]
@@ -1339,6 +1360,7 @@ class _Run:
             touched = attempts.touched(files_before, attempts.snapshot(self.out_dir))
             dropped = attempts.discard(
                 self.out_dir, [n for n in touched if n not in claimed])
+            dropped += self._drop_new_written(written_before, claimed)
             if dropped:
                 attempts.purge(self.session.artifacts, self.ctx.step_artifacts, dropped)
                 self.emit({"type": "notice", "level": "info",
@@ -1492,6 +1514,7 @@ class _Run:
                 self.ctx.allow_write = LEASE.active()
             t0 = time.time()
             files_before = attempts.snapshot(self.out_dir)
+            written_before = len(self.ctx.written)
             result = self.registry.call(step.tool, step.args, self.ctx)
             cost = int((time.time() - t0) * 1000)
             self.executed += 1
@@ -1501,6 +1524,10 @@ class _Run:
             if not result.ok:
                 touched = attempts.touched(files_before, attempts.snapshot(self.out_dir))
                 dropped = attempts.discard(self.out_dir, touched)
+                protected = attempts.basenames(
+                    [a.get("path", "") for a in self.session.artifacts]
+                    + list(result.artifacts or []))
+                dropped += self._drop_new_written(written_before, protected)
                 if dropped:
                     # 文件删了，产物清单也得跟着清：失败步可能先上报过它
                     result.artifacts = attempts.without(result.artifacts, dropped)
@@ -1707,6 +1734,8 @@ class _Run:
         llms = [getattr(self.planner, "llm", None), *getattr(self, "_sub_llms", [])]
         seen: set[int] = set()
         prompt = comp = calls = 0
+        cached = cache_write = cache_seen = reasoning = 0
+        total_only = breakdown = 0
         for llm in llms:
             if llm is None or id(llm) in seen:
                 continue
@@ -1715,8 +1744,17 @@ class _Run:
             prompt += int(raw.get("prompt", 0) or 0)
             comp += int(raw.get("completion", 0) or 0)
             calls += int(raw.get("calls", 0) or 0)
-        out = {"prompt": prompt, "completion": comp, "total": prompt + comp,
-               "calls": calls}
+            cached += int(raw.get("cached", 0) or 0)
+            cache_write += int(raw.get("cache_write", 0) or 0)
+            cache_seen += int(raw.get("cache_seen", 0) or 0)
+            reasoning += int(raw.get("reasoning", 0) or 0)
+            total_only += int(raw.get("total_only", 0) or 0)
+            breakdown += int(raw.get("breakdown", 0) or 0)
+        total = prompt + comp + total_only
+        out = {"prompt": prompt, "completion": comp, "total": total,
+               "calls": calls, "cached": cached, "cache_write": cache_write,
+               "cache_seen": cache_seen, "reasoning": reasoning,
+               "breakdown": breakdown}
         pin = float(getattr(self.cfg, "price_in", 0.0) or 0.0)
         pout = float(getattr(self.cfg, "price_out", 0.0) or 0.0)
         if pin or pout:

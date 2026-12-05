@@ -68,6 +68,8 @@ def _tool_guard_roots(ctx) -> dict[str, list[Path]]:
     if not write_roots:
         write_roots = [Path(getattr(ctx, "artifacts_dir", "."))]
     read_roots += write_roots
+    # 程序自己的目录默认只读开放：生成的工具也要能读 program/ 里的模板/数据。
+    read_roots += list(getattr(sb, "own_roots", []) or [])
     temp = Path(os.environ.get("TEMP", os.environ.get("TMP", ".")))
     # 临时文件是 pandas/openpyxl 正常需要的；允许写 TEMP，但不允许写程序目录。
     write_roots.append(temp)
@@ -97,7 +99,8 @@ def _tool_guard_roots(ctx) -> dict[str, list[Path]]:
                 path_map[name] = Path(path)
     except Exception:  # noqa: BLE001
         path_map = {}
-    return {"read": read_roots + runtime, "write": write_roots, "map": path_map}
+    return {"read": read_roots + runtime, "write": write_roots, "map": path_map,
+            "deny": getattr(sb, "sensitive_reason", None)}
 
 
 def _under_any(path, roots: list[Path]) -> bool:
@@ -183,6 +186,15 @@ def _install_tool_audit() -> None:
                     target = base.joinpath(*parts[1:])
                 elif guard.get("read"):
                     target = Path(guard["read"][0]) / target
+        deny = guard.get("deny")
+        if callable(deny):
+            try:
+                reason = deny(target)
+            except Exception:  # noqa: BLE001 — 校验失败就失败关闭
+                reason = "路径安全校验失败"
+            if reason:
+                raise PermissionError(
+                    f"生成的工具不能访问敏感路径：{reason}")
         if not _under_any(target, roots):
             raise PermissionError(
                 f"生成的工具{'写' if writing else '读'}不了沙箱外的路径：{path}")
@@ -210,7 +222,7 @@ _BANNED_OS_SYMBOLS = {
     "mkdir", "makedirs", "link", "symlink", "utime",
 }
 # 生成工具只拿到 args 和受限 ctx；这些宿主属性会泄漏 Key/沙箱/确认回调。
-_BANNED_CTX_ATTRS = {"cfg", "confirm", "emit", "cancelled",
+_BANNED_CTX_ATTRS = {"cfg", "confirm", "ask_choice", "emit", "cancelled",
                      "run_id", "step_results", "web_notes", "spawn",
                      "artifacts_dir"}
 
@@ -531,13 +543,48 @@ _READ_PATH_KEYS = {
     "pdf", "pdfs", "image", "images", "docx", "xlsx", "audio", "video",
 }
 
+# 模型经常把参数名写成近义词（path 写成 input/file/source，output 写成
+# filename/out）。生成工具已经按自己的 run(args) 写死了键名，这里在调用前
+# 做一次**只补缺、不覆盖**的归一化，免得一个 KeyError 让整轮任务重规划。
+_PARAM_ALIASES = {
+    "path": ("input", "inputs", "file", "files", "source", "src", "filepath",
+             "file_path", "txt", "text_file", "document", "doc"),
+    "output": ("out", "dest", "destination", "output_path", "out_path",
+               "filename", "save_as"),
+}
 
-def _real_input_paths(args: dict, ctx) -> dict:
-    """把生成工具参数里的沙箱虚拟路径换成真实绝对路径。
 
-    生成工具经常直接 `pd.read_csv(args["path"])`；pandas 不经过模块级 `open`，
-    拿到 `"data/x.csv"` 时仍会按进程 cwd 找，文件明明在却报 FileNotFoundError。
-    这里在调用前统一换成真实路径，只动输入键，不动 `output` 这类产物名。
+def normalize_args(meta: dict, args: dict) -> dict:
+    """把常见同义参数名映射到生成工具声明的参数名。
+
+    只在目标参数缺失、且工具确实声明了这个目标参数、没有声明这个别名时
+    才搬。工具自己声明了 input 就不要替它改成 path。
+    """
+    out = dict(args or {})
+    params = meta.get("params") if isinstance(meta.get("params"), dict) else {}
+    for target, aliases in _PARAM_ALIASES.items():
+        if target in out:
+            continue
+        if params and target not in params:
+            continue
+        for alias in aliases:
+            if alias in out and alias not in params:
+                value = out.pop(alias)
+                if value is not None and str(value).strip():
+                    out[target] = value
+                break
+    return out
+
+
+def _real_input_paths(args: dict, ctx, portable: bool = False) -> dict:
+    """把生成工具参数里的沙箱虚拟路径/步骤 id 换成可用路径。
+
+    两种模式：
+    - 普通生成工具：换成真实绝对路径。pandas 等库不走模块级 `open`，
+      相对路径会按进程 cwd 找，文件明明在却报 FileNotFoundError。
+    - 工具代码自己用了 `ctx.sandbox.resolve/rel`：保持 `data/...`、`output/...`
+      这类虚拟相对路径，运行时由沙箱解析。这样生成工具源码/对话里不会出现
+      `F:\\LAser\\...`，别人从 GitHub 拉下来也能用。
     """
     sb = getattr(ctx, "sandbox", None)
     if sb is None:
@@ -546,6 +593,31 @@ def _real_input_paths(args: dict, ctx) -> dict:
     def one(value):
         if not isinstance(value, str) or not value.strip():
             return value
+        # 模型在生成工具参数里也会写步骤 id（`{"input":"s2"}`）。先让步
+        # 产物解析器把它换成路径，再走沙箱；否则会被当成 data/s2。
+        try:
+            step_art = getattr(ctx, "step_artifact", None)
+            got = step_art(value) if callable(step_art) else None
+        except Exception:  # noqa: BLE001
+            got = None
+        if got:
+            if portable:
+                try:
+                    return str(sb.rel(sb.resolve(got, must_exist=False)))
+                except Exception:  # noqa: BLE001
+                    return got
+            try:
+                return str(sb.resolve(got, must_exist=False))
+            except Exception:  # noqa: BLE001
+                return got
+        if portable:
+            try:
+                # 先让沙箱按 data/、output/ 解析成真实路径，再 rel 回虚拟路径。
+                # 直接 sb.rel(Path("data/x")) 会按进程 CWD 解析，生成工具拿到的
+                # 就是 F:\LAser\data\x，与沙箱根不一致。
+                return str(sb.rel(sb.resolve(value, must_exist=False)))
+            except Exception:  # noqa: BLE001
+                return value
         p = Path(value)
         if p.is_absolute():
             return value
@@ -575,7 +647,17 @@ def run_tool(cfg, name: str, args: dict, ctx, timeout: int = 120) -> dict:
     folder = skill_dir(cfg) / slug
     if not (folder / CODE_FILE).is_file():
         raise ToolCodeError(f"没有叫 {slug} 的工具。先用 tool_list 看看有哪些")
+    # 调用前按工具声明的参数名补同义词：模型把 path 写成 input/file 很常见，
+    # 不该让生成工具里的 args["path"] 直接 KeyError。
+    args = normalize_args(read_meta(folder), dict(args or {}))
     write_roots = list(getattr(ctx.sandbox, "write_roots", []) or [ctx.artifacts_dir])
+    try:
+        code_text = (folder / CODE_FILE).read_text(encoding="utf-8")
+    except OSError:
+        code_text = ""
+    # 代码自己会走沙箱解析时，传虚拟相对路径，避免把本机绝对路径带进
+    # 工具源码/对话；用 pandas 直读的旧工具仍传绝对路径保持兼容。
+    portable = ("sandbox.resolve" in code_text or "sandbox.rel" in code_text)
     box: dict[str, Any] = {}
 
     def _work():
@@ -593,8 +675,9 @@ def run_tool(cfg, name: str, args: dict, ctx, timeout: int = 120) -> dict:
                 box["error"] = "这个工具没有 run(args, ctx) 入口"
                 return
             with contextlib.redirect_stdout(buf):
-                box["value"] = fn(_real_input_paths(dict(args or {}), ctx),
-                                  _GeneratedCtx(ctx))
+                box["value"] = fn(
+                    _real_input_paths(dict(args or {}), ctx, portable=portable),
+                    _GeneratedCtx(ctx))
         except Exception as e:  # noqa: BLE001  生成代码抛什么都得兜住
             # 报错文本里必须留**标准 traceback 形式**的 `File "...", line N`：
             # 修错助手（app/fixer.py）就是靠这个正则找到"第一现场"再贴代码片段的。

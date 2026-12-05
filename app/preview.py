@@ -229,6 +229,198 @@ def _preview_docx(path: Path) -> str:
                  body)
 
 
+def _preview_office_rendered(path: Path, virtual: str, kind: str) -> str | None:
+    """内置 LibreOfficeKit → PDF → 逐页 JPG；不可用时返回 None 交给结构预览。"""
+    # .doc/.xls/.ppt 是 OLE 复合文档，不是 zip；_office_guard 只适用于
+    # docx/xlsx/pptx/odt 这类 OOXML/ODF 压缩包。
+    if path.suffix.lower() not in (".doc", ".xls", ".ppt") and _office_guard(path):
+        return None
+    try:
+        from .libreoffice import render_office_pages
+
+        result = render_office_pages(path)
+    except Exception:  # noqa: BLE001
+        return None
+    if not result:
+        return None
+    key, images = result
+    from urllib.parse import quote
+
+    cards = []
+    for i in range(1, len(images) + 1):
+        src = (f"/api/preview/office-slide?path={quote(virtual, safe='')}"
+               f"&amp;i={i}&amp;v={key[:12]}")
+        cards.append(
+            f'<figure class="slide"><img loading="lazy" src="{src}" '
+            f'alt="第 {i} 页"><figcaption><span>第 {i} 页</span>'
+            f'<span class="hint">LibreOfficeKit 渲染</span></figcaption></figure>'
+        )
+    body = """<style>
+    .slides{display:flex;flex-direction:column;gap:18px;align-items:center;
+      padding-bottom:8px}
+    .slide{margin:0;width:100%;max-width:1180px}
+    .slide img{display:block;width:100%;height:auto;background:#fff;
+      border:1px solid #E2E4E8;border-radius:8px;
+      box-shadow:0 2px 12px rgba(0,0,0,.09)}
+    .slide figcaption{display:flex;justify-content:space-between;align-items:center;
+      padding:5px 2px 0;color:#8A8A85;font-size:11.5px}
+    .slide .hint{color:#B0B5BC}
+    </style><div class="slides">""" + "".join(cards) + "</div>"
+    return _page(kind, path.name,
+                 f"{len(images)} 页 · 内置 LibreOfficeKit 原样渲染",
+                 body)
+
+
+def _preview_pptx_rendered(path: Path, virtual: str) -> str | None:
+    """兼容旧调用：PPTX 也走内置 LibreOfficeKit。"""
+    return _preview_office_rendered(path, virtual, "PPTX")
+
+
+def _preview_pptx(path: Path, virtual: str = "") -> str:
+    """PPTX 预览：优先用内置 LibreOfficeKit 转 PDF 后逐页栅格化，和原文件一致。
+
+    导出失败（内核缺失 / 文件损坏）才回退到 **结构预览**：用 python-pptx
+    读取形状，按原始坐标摆成画布。结构预览只保证文字、表格、图片大致在位，
+    并明确标注“不是原样渲染”。
+    """
+    bad = _office_guard(path)
+    if bad:
+        return _page("PPTX", path.name, "预览已跳过", f"<p>{_esc(bad)}</p>")
+
+    rendered = _preview_pptx_rendered(path, virtual or str(path))
+    if rendered is not None:
+        return rendered
+
+    from pptx import Presentation
+    from pptx.enum.shapes import MSO_SHAPE_TYPE
+
+    prs = Presentation(str(path))
+    slide_w = int(prs.slide_width or 12192000)
+    slide_h = int(prs.slide_height or 6858000)
+    rendered: list[str] = []
+    chars = 0
+
+    def color_of(run) -> str:
+        try:
+            rgb = run.font.color.rgb
+            return f"#{rgb}" if rgb is not None else ""
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def text_html(shape) -> str:
+        nonlocal chars
+        tf = shape.text_frame
+        parts: list[str] = []
+        for para in tf.paragraphs[:24]:
+            text = "".join(run.text for run in para.runs) or para.text or ""
+            if text.strip():
+                chars += len(text)
+            if len(text) > 1200:
+                text = text[:1200] + "…"
+            size = 14
+            bold = False
+            color = "#222"
+            for run in para.runs:
+                try:
+                    if run.font.size and run.font.size.pt:
+                        size = max(7, min(30, float(run.font.size.pt)))
+                except Exception:  # noqa: BLE001
+                    pass
+                bold = bold or bool(run.font.bold)
+                color = color_of(run) or color
+            level = int(getattr(para, "level", 0) or 0)
+            parts.append(
+                f'<div class="pp" style="font-size:{size}px;'
+                f'font-weight:{600 if bold else 400};color:{color};'
+                f'padding-left:{min(level, 5) * 1.2:.1f}em">{_esc(text)}</div>'
+            )
+        return "".join(parts)
+
+    def box(shape) -> str:
+        try:
+            left = float(shape.left or 0) / slide_w * 100
+            top = float(shape.top or 0) / slide_h * 100
+            width = float(shape.width or 0) / slide_w * 100
+            height = float(shape.height or 0) / slide_h * 100
+        except (TypeError, ValueError, ZeroDivisionError):
+            return ""
+        return (f'left:{left:.3f}%;top:{top:.3f}%;'
+                f'width:{width:.3f}%;height:{height:.3f}%')
+
+    for index, slide in enumerate(prs.slides):
+        background = "#FFFFFF"
+        try:
+            fill = slide.background.fill
+            if fill.fore_color.rgb is not None:
+                background = f"#{fill.fore_color.rgb}"
+        except Exception:  # noqa: BLE001
+            pass
+        shapes: list[str] = []
+        for shape in slide.shapes:
+            style = box(shape)
+            if not style:
+                continue
+            try:
+                if getattr(shape, "has_table", False):
+                    rows = []
+                    for row in shape.table.rows:
+                        rows.append([cell.text.strip() for cell in row.cells])
+                    table = _table_html(rows)
+                    shapes.append(f'<div class="shape tbl" style="{style}">{table}</div>')
+                    continue
+                if getattr(shape, "has_text_frame", False):
+                    html = text_html(shape)
+                    if html:
+                        shapes.append(f'<div class="shape txt" style="{style}">{html}</div>')
+                    continue
+                if getattr(shape, "shape_type", None) == MSO_SHAPE_TYPE.PICTURE or hasattr(shape, "image"):
+                    image = shape.image
+                    if len(image.blob) > 2 * 1024 * 1024:
+                        shapes.append(f'<div class="shape txt" style="{style}">'
+                                      f'<span class="muted">图片超过 2MB，预览已跳过</span></div>')
+                    else:
+                        import base64
+                        b64 = base64.b64encode(image.blob).decode("ascii")
+                        shapes.append(f'<div class="shape pic" style="{style}">'
+                                      f'<img alt="" src="data:{image.content_type};base64,{b64}"></div>')
+            except Exception:  # noqa: BLE001
+                continue
+        notes = ""
+        try:
+            if slide.has_notes_slide:
+                notes = slide.notes_slide.notes_text_frame.text.strip()
+        except Exception:  # noqa: BLE001
+            pass
+        rendered.append(
+            f'<div class="slide" style="aspect-ratio:{slide_w}/{slide_h};'
+            f'background:{background}">{"".join(shapes)}'
+            f'<span class="slide-no">{index + 1}</span>'
+            + (f'<div class="notes">{_esc(notes[:500])}</div>' if notes else "")
+            + "</div>"
+        )
+
+    if not rendered:
+        return _page("PPTX", path.name, "空演示文稿", "<p>这份 PowerPoint 没有幻灯片。</p>")
+    body = """<style>
+    .slides{display:flex;flex-direction:column;gap:18px;align-items:center}
+    .slide{position:relative;width:100%;max-width:960px;overflow:hidden;
+      border:1px solid #E2E4E8;border-radius:8px;box-shadow:0 2px 10px rgba(0,0,0,.08)}
+    .slide .shape{position:absolute;box-sizing:border-box;overflow:hidden}
+    .slide .txt{padding:2px 4px;line-height:1.25}
+    .slide .pp{white-space:pre-wrap;word-break:break-word;margin:0}
+    .slide .tbl table{margin:0;width:100%;height:100%;font-size:10px}
+    .slide .tbl th,.slide .tbl td{padding:2px 4px;max-width:none;white-space:normal}
+    .slide .pic img{width:100%;height:100%;object-fit:contain;display:block}
+    .slide-no{position:absolute;right:8px;bottom:6px;font-size:11px;color:#8A8A85}
+    .notes{position:absolute;left:8px;right:8px;bottom:6px;color:#8A8A85;
+      font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    </style><div class="slides">""" + "".join(rendered) + "</div>"
+    return _page("PPTX", path.name,
+                 f"{len(prs.slides)} 页 · 结构预览（未检测到文档内核，"
+                 f"文字/表格/图片大致在位，不是原样渲染）",
+                 body)
+
+
 def _preview_xlsx(path: Path) -> str:
     from openpyxl import load_workbook
 
@@ -327,22 +519,41 @@ def _preview_unknown(path: Path) -> str:
     return _page("FILE", path.name, f"{max(1, round(size / 1024))} KB · {label}",
                  "<p>这个类型在应用里没有预览器。可以直接看的格式有："
                  "HTML、SVG、PDF、图片（PNG/JPG/GIF/WebP/BMP/ICO/AVIF）、"
-                 "Word（.docx）、Excel（.xlsx/.xlsm）、CSV/TSV、Markdown、"
-                 "文本、JSON/YAML；音视频用专门播放器。</p>"
+                 "Word（.docx）、PowerPoint（.pptx）、Excel（.xlsx/.xlsm）、"
+                 "CSV/TSV、Markdown、文本、JSON/YAML；音视频用专门播放器。</p>"
                  "<p>点右上角「下载」保存到本地再打开。</p>")
 
 
-def preview_html(path: Path) -> str | None:
+def preview_html(path: Path, virtual: str = "") -> str | None:
     """支持预览的类型返回整页 HTML；浏览器自己渲染的格式返回 None。
 
     HTML/HTM/SVG 由前端直接走 `/api/file?download=0`，这里若再生成一页说明
     反而会与「支持列表」自相矛盾（用户明明能看，却被告诉"没有预览器"）。
     PDF 同理交给浏览器阅读器。
+
+    `virtual` 是文件在沙箱里的虚拟路径（`output/docs/pptx/x.pptx`）。Office
+    高保真预览的每页图片要用它去请求 `/api/preview/office-slide`；不传时
+    退回真实路径（仅用于测试/本地调用）。
     """
     suffix = path.suffix.lower()
     try:
+        # 所有 Office 文档优先走内置 LibreOfficeKit 原样渲染（Word/Excel/PPT 同一链路）。
+        from .libreoffice import OFFICE_PREVIEW_SUFFIXES
+
+        if suffix in OFFICE_PREVIEW_SUFFIXES:
+            kind = {".doc": "DOCX", ".docx": "DOCX", ".docm": "DOCX",
+                    ".odt": "ODT", ".rtf": "RTF",
+                    ".xls": "XLSX", ".xlsx": "XLSX", ".xlsm": "XLSX",
+                    ".xlsb": "XLSX", ".ods": "ODS",
+                    ".ppt": "PPTX", ".pptx": "PPTX", ".pptm": "PPTX",
+                    ".odp": "ODP"}.get(suffix, "OFFICE")
+            page = _preview_office_rendered(path, virtual or str(path), kind)
+            if page is not None:
+                return page
         if suffix == ".docx":
             return _preview_docx(path)
+        if suffix == ".pptx":
+            return _preview_pptx(path, virtual)
         if suffix in (".xlsx", ".xlsm"):
             return _preview_xlsx(path)
         if suffix in (".csv", ".tsv"):

@@ -1162,13 +1162,20 @@
     max-width:96vw;max-height:92vh;
     background:var(--ds-bg);border:1px solid var(--ds-line-1);
     border-radius:var(--ds-r-lg);box-shadow:var(--ds-shadow-3);overflow:hidden;
+    /* 拖动位置：flex 仍然负责默认居中，transform 只叠加偏移。 */
+    transform:translate(var(--pv-x,0px),var(--pv-y,0px));
   }
   /* 全屏必须真的铺满：上面的 width/height 优先级比 .artifact.fs 高，得单独盖回来 */
   .modal.preview-modal .artifact.fs{
     width:100vw;max-width:none;height:100vh;height:100dvh;max-height:none;
-    min-width:0;min-height:0;border:0;border-radius:0;
+    min-width:0;min-height:0;border:0;border-radius:0;transform:none;
   }
-  .preview-modal .artifact-head{padding:10px 12px;gap:10px}
+  .preview-modal .artifact-head{padding:10px 12px;gap:10px;cursor:grab;
+    user-select:none;-webkit-user-select:none;touch-action:none}
+  .preview-modal .artifact.dragging .artifact-head{cursor:grabbing}
+  .preview-modal .tabs{cursor:grab;touch-action:auto}
+  .preview-modal .tabs .tab{cursor:pointer}
+  .preview-modal .preview-tools{cursor:default;touch-action:auto}
   .preview-modal .tabs{flex:1 1 auto;min-width:0;flex-wrap:nowrap;overflow-x:auto;scrollbar-width:thin}
   .preview-modal .preview{flex:1 1 auto;height:auto;min-height:0;background:var(--ds-bg-app)}
   .preview-tools{display:flex;align-items:center;gap:10px;flex:0 0 auto}
@@ -1398,6 +1405,10 @@
   .model-probe-item:hover{background:var(--ds-bg-hover)}
   .model-probe-item input{accent-color:var(--ds-brand);flex:0 0 auto}
   .model-form-act{display:flex;gap:8px;margin-top:8px;align-items:center;flex-wrap:wrap}
+  #sMManual.manual-attention{
+    outline:2px solid var(--ds-brand);outline-offset:1px;
+    background:var(--ds-brand-50);
+  }
   .mpp-grp+.mpp-grp{margin-top:6px;border-top:1px solid var(--ds-line-1);padding-top:6px}
   .mpp-hd{font-size:10.5px;color:var(--ds-ink-4);padding:3px 8px;
     overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -1510,7 +1521,13 @@
   .composer-note{display:flex;align-items:center;justify-content:center;gap:6px;
     font-size:var(--ds-fs-3);color:var(--ds-ink-4);max-width:760px;width:100%}
   .composer-note .ctx{display:inline-flex;align-items:center;gap:5px;
-    color:var(--ds-ink-3);cursor:default;font-variant-numeric:tabular-nums}
+    color:var(--ds-ink-3);cursor:pointer;font-variant-numeric:tabular-nums}
+  .composer-note .ctx:hover{color:var(--ds-ink-1)}
+  .composer-note .tok-in{color:var(--ds-brand)}
+  .composer-note .tok-out{color:var(--ds-ok)}
+  .composer-note .tok-cache{color:var(--ds-warn-ink)}
+  .composer-note .tok-conv{color:var(--ds-ink-3)}
+  .composer-note .tok-sep{color:var(--ds-ink-4);margin:0 1px}
   .composer-note .ctx svg{transform:rotate(-90deg);flex:0 0 auto}
   .composer-note .ctx circle{fill:none;stroke-width:4.4}
   .composer-note .ctx-bg{stroke:var(--ds-line-2)}
@@ -1523,6 +1540,46 @@
   .composer-note .ctx.bad{color:var(--ds-bad-ink)}
   .composer-note .ctx-dot{opacity:.45}
   .composer-note #ctxUsage{color:var(--ds-ink-4);font-variant-numeric:tabular-nums}
+  #usage .tok-in{color:var(--ds-brand)}
+  #usage .tok-out{color:var(--ds-ok)}
+  #usage .tok-cache{color:var(--ds-warn-ink)}
+  #usage .tok-conv{color:var(--ds-ink-3)}
+  #usage .tok-sep{color:var(--ds-ink-4);margin:0 1px}
+
+  /* 上下文/用量浮窗：复用分支树外壳，宽度收窄到 348px，面积和分支树接近。 */
+  .ctx-pop{width:348px;max-width:calc(100vw - 16px);
+    max-height:min(calc(100vh - 32px),500px)}
+  .ctx-body{padding:10px 12px 12px;overflow-y:auto;color:var(--ds-ink-2);
+    font-size:var(--ds-fs-3);line-height:1.55}
+  .ctx-sec + .ctx-sec{border-top:1px solid var(--ds-line-1);
+    margin-top:10px;padding-top:10px}
+  .ctx-sec h4{margin:0 0 7px;font-size:11px;font-weight:600;
+    color:var(--ds-ink-3);letter-spacing:.02em}
+  .ctx-big{display:flex;align-items:baseline;gap:6px;margin-bottom:7px}
+  .ctx-big b{font-size:17px;font-weight:600;color:var(--ds-ink-1);
+    font-variant-numeric:tabular-nums}
+  .ctx-big span{color:var(--ds-ink-4)}
+  .ctx-big em{margin-left:auto;font-style:normal;font-size:12px;
+    color:var(--ds-ink-3);font-variant-numeric:tabular-nums}
+  .ctx-bar{display:flex;height:9px;border-radius:99px;overflow:hidden;
+    background:var(--ds-bg-app);border:1px solid var(--ds-line-1)}
+  .ctx-bar i{display:block;height:100%}
+  .ctx-bar .in{background:var(--ds-brand)}
+  .ctx-bar .out{background:var(--ds-ok)}
+  .ctx-legend{display:flex;flex-wrap:wrap;gap:9px;margin:7px 0 9px;
+    color:var(--ds-ink-3);font-size:11px}
+  .ctx-legend span{display:inline-flex;align-items:center;gap:4px}
+  .ctx-legend i{width:7px;height:7px;border-radius:50%;display:inline-block}
+  .ctx-legend .in{background:var(--ds-brand)}
+  .ctx-legend .out{background:var(--ds-ok)}
+  .ctx-legend .cache{background:var(--ds-warn)}
+  .ctx-kv{display:grid;grid-template-columns:1fr auto;gap:5px 12px;
+    font-variant-numeric:tabular-nums}
+  .ctx-kv span{color:var(--ds-ink-3)}
+  .ctx-kv b{font-weight:500;color:var(--ds-ink-1);text-align:right}
+  .ctx-note{margin:8px 0 0;color:var(--ds-ink-4);font-size:11px;
+    line-height:1.5}
+  .ctx-empty{padding:6px 0;color:var(--ds-ink-4)}
 
   /* ── 弹窗 ─────────────────────────────────────────────── */
   .modal{
@@ -1556,6 +1613,13 @@
     background:var(--ds-bg-app);border:1px solid var(--ds-line-1);
     border-radius:var(--ds-r-xs);padding:9px 10px;
     font-size:11px;line-height:1.55;color:var(--ds-ink-2);
+  }
+  .shell-cmd{
+    margin:7px 0;max-height:180px;overflow:auto;white-space:pre-wrap;
+    word-break:break-all;background:var(--ds-bg-app);
+    border:1px solid var(--ds-line-1);border-radius:var(--ds-r-xs);
+    padding:9px 10px;font-size:11.5px;line-height:1.55;
+    color:var(--ds-ink-2);font-family:var(--ds-font-mono,Consolas,monospace);
   }
   .modal-act{display:flex;gap:9px;justify-content:flex-end;margin-top:18px;flex-wrap:wrap}
   /* 自定义回答：弹层里的一行输入。只在需要用户补一句话时出现
@@ -1798,7 +1862,7 @@
     line-height:1.6;margin-top:1px}
   /* 多机器人：规划 / 执行模型两行，右边是折叠选择器 */
   .orch-models{display:flex;flex-direction:column;gap:8px;margin-top:9px}
-  .orch-models.hidden{display:none}
+  .orch-models.hidden,.orch-row.hidden,.opt-row.hidden{display:none}
   .orch-row{display:flex;align-items:center;gap:10px}
   .orch-role{flex:0 0 64px;font-size:var(--ds-fs-2);color:var(--ds-ink-2)}
   .orch-pick{position:relative;flex:1 1 auto;min-width:0}
@@ -2541,6 +2605,46 @@
   }
   .confirm-banner.hidden{display:none}
   .confirm-banner .btn{padding:4px 10px;font-size:var(--ds-fs-3)}
+  /* 模型主动提问：底部选择条，不挡整页；选完自动收起。 */
+  .ask-bar{
+    position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);
+    z-index:170;width:min(720px,calc(100% - 32px));
+    max-height:calc(100% - 80px);overflow-y:auto;box-sizing:border-box;
+    background:var(--ds-bg);border:1px solid var(--ds-line-2);
+    border-radius:16px;box-shadow:0 18px 60px rgba(0,0,0,.22);
+    padding:13px 15px 12px;
+  }
+  .ask-bar.hidden{display:none}
+  .ask-head{display:flex;align-items:center;gap:10px;margin-bottom:5px}
+  .ask-title{flex:1 1 auto;font-size:var(--ds-fs-3);font-weight:600;
+    color:var(--ds-ink-3)}
+  .ask-close{flex:0 0 auto;width:26px;height:26px;border:0;background:none;
+    border-radius:var(--ds-r-xs);color:var(--ds-ink-4);font-size:18px;
+    line-height:1;cursor:pointer}
+  .ask-close:hover{background:var(--ds-bg-hover);color:var(--ds-ink-2)}
+  .ask-question{font-size:14px;line-height:1.6;color:var(--ds-ink);
+    margin-bottom:10px;white-space:pre-wrap;word-break:break-word}
+  .ask-task{font-size:11.5px;line-height:1.5;color:var(--ds-ink-4);
+    margin:-4px 0 9px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .ask-task.hidden{display:none}
+  .ask-options{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:10px}
+  .ask-options:empty{display:none}
+  .ask-option{max-width:100%;padding:8px 12px;border:1px solid var(--ds-line-2);
+    border-radius:10px;background:var(--ds-bg-subtle);color:var(--ds-ink-2);
+    font-size:var(--ds-fs-3);line-height:1.35;text-align:left;cursor:pointer;
+    word-break:break-word}
+  .ask-option:hover{border-color:var(--ds-brand-200);
+    background:var(--ds-brand-50);color:var(--ds-brand)}
+  .ask-option:disabled{opacity:.55;cursor:default}
+  .ask-custom{display:flex;gap:8px;align-items:center}
+  .ask-custom.hidden{display:none}
+  .ask-custom input{flex:1 1 auto;min-width:0}
+  @media (max-width:640px){
+    .ask-bar{width:calc(100% - 16px);max-height:calc(100% - 32px);
+      padding:11px 12px 10px}
+    .ask-options{gap:6px}
+    .ask-option{width:100%}
+  }
   /* 成品全屏开关：桌面隐藏，移动端显示 */
   .art-fs-btn{display:none}
   .artifact.fs{
@@ -3286,7 +3390,8 @@
     <div class="composer-note" id="composerNote">
       <!-- 先数字后圆环：数字是要读的，圆环是给个形状。以前圆环在左，
            视线每次都得先绕过图标才看到百分比。 -->
-      <span class="ctx" id="ctxMeter" title="上下文占用">
+      <span class="ctx" id="ctxMeter" title="点击查看上下文与 token 用量"
+            role="button" tabindex="0" aria-haspopup="dialog" aria-controls="ctxPop">
         <span id="ctxPct">0%</span>
         <svg viewBox="0 0 36 36" width="15" height="15" aria-hidden="true">
           <circle class="ctx-bg" cx="18" cy="18" r="15"></circle>
@@ -3307,6 +3412,8 @@
     <div class="artifact-head">
       <div id="tabs" class="tabs"></div>
       <div class="preview-tools">
+        <button id="pvDetach" class="link hidden" type="button"
+                title="在独立桌面窗口打开，可拖到程序外面">独立窗口</button>
         <a id="pvOpenNew" class="link hidden" target="_blank" rel="noopener">新窗口打开</a>
         <a id="pvDownload" class="link hidden">下载</a>
         <!-- M1：移动端全屏预览开关（桌面端隐藏） -->
@@ -3413,11 +3520,18 @@
                 <span class="ws-tag" style="width:72px">API Key</span>
                 <input id="sMKey" type="password" placeholder="sk-..." autocomplete="off" spellcheck="false">
               </div>
+              <p class="sub" style="margin:7px 0 0">有 <code>/models</code> 的网关可以点「探测模型」；没有模型列表的网关（例如千问兼容接口）直接在下方「模型名」里填写，保存前会自动验证。</p>
               <div class="model-probe-row">
                 <button id="sMProbe" class="btn" type="button">探测模型</button>
                 <span id="sMProbeMsg" class="sub"></span>
               </div>
               <div id="sMProbeList" class="model-probe-list hidden"></div>
+              <div class="ws-row">
+                <span class="ws-tag" style="width:72px">模型名</span>
+                <input id="sMManual"
+                       placeholder="网关没有模型列表时手填，例如 qwen3.8-max / qwen3.7-plus"
+                       spellcheck="false">
+              </div>
               <div class="model-form-act">
                 <button id="sMSave" class="btn primary2" type="button" disabled>添加提供商</button>
                 <button id="sMCancel" class="btn" type="button">取消</button>
@@ -3880,6 +3994,13 @@
                 </span>
               </label>
               <label class="opt-row">
+                <input type="checkbox" id="sOrchPlanner" checked>
+                <span class="opt-main">
+                  <b>启用规划器</b>
+                  <span class="sub">关闭后不调用规划模型，直接由执行模型完成任务</span>
+                </span>
+              </label>
+              <label class="opt-row" id="sOrchVerifyRow">
                 <input type="checkbox" id="sOrchVerify">
                 <span class="opt-main">
                   <b>跑完由规划模型复核</b>
@@ -3888,7 +4009,7 @@
             </div>
 
             <div id="sOrchModels" class="orch-models hidden">
-              <div class="orch-row">
+              <div class="orch-row" id="sOrchPlannerRow">
                 <span class="orch-role">规划模型</span>
                 <div class="orch-pick" data-orch-role="planner">
                   <button class="orch-pick-btn" id="sOrchPlannerBtn" type="button"
@@ -4523,6 +4644,24 @@
     </div>
   </div>
 </div>
+<!-- 模型主动提问：底部选择条。和危险操作确认不同，它不遮挡整页，
+     选项可以点，也可以在输入框里自己写。 -->
+<div id="askBar" class="ask-bar hidden" role="dialog" aria-modal="false"
+     aria-labelledby="askTitle">
+  <div class="ask-head">
+    <span id="askTitle" class="ask-title">需要你决定</span>
+    <button id="askClose" class="ask-close" type="button"
+            title="取消" aria-label="取消">&times;</button>
+  </div>
+  <div id="askQuestion" class="ask-question"></div>
+  <div id="askTask" class="ask-task hidden"></div>
+  <div id="askOptions" class="ask-options"></div>
+  <div id="askCustom" class="ask-custom">
+    <input id="askInput" type="text" placeholder="也可以直接写你的回答…"
+           autocomplete="off" spellcheck="false">
+    <button id="askSend" class="btn primary2" type="button" disabled>发送</button>
+  </div>
+</div>
 <!-- 远程插件操作确认：独立于本地 #confirmModal / #modal。
      远端请求只在本地没有其它对话框时弹出；忙时排队到下一轮轮询。 -->
 <div id="remoteConfirmModal" class="modal hidden" role="dialog" aria-modal="true"
@@ -4577,6 +4716,16 @@
   <div class="tree-note" id="treeNote">
     悬停看、点击跳过去 · 右键设主支 · 滚轮缩放、按住拖动
   </div>
+</div>
+<!-- 上下文 / token 用量详情：点输入框下面的圆环弹出，大小和分支树浮窗接近 -->
+<div id="ctxPop" class="tree-pop ctx-pop hidden" role="dialog"
+     aria-label="上下文与用量">
+  <div class="tree-hd">
+    <b>上下文与用量</b>
+    <span class="tree-sub" id="ctxPopSub"></span>
+    <button class="mp-x" id="ctxPopClose" type="button" title="关闭">×</button>
+  </div>
+  <div class="ctx-body" id="ctxPopBody"></div>
 </div>
 <div id="treeMenu" class="tree-menu hidden" role="menu" aria-label="主支"></div>
 
@@ -4660,10 +4809,12 @@ const state = { runId:null, steps:[], notices:[], expanded:new Set(), artifacts:
   // 用 null 原型：步骤 id 是模型给的字符串，`__proto__` 之类不能落到原型上。
   _stepStatus:Object.create(null),
   usage:null,             // 最近一轮的 token 用量
+  usageMs:0,
+  convTokens:0,           // 本次会话累计 tokens
   // 底部圆环的读数：{tokens, limit, source}。limit 跟着**当前模型**走
   // （loadModels 的 active_context_window），不是写死的 128000。
   ctx:{tokens:0, limit:128000, source:""},
-  usageText:"",           // 圆环右边那句话；空 = 显示窗口大小
+  usageText:"",           // 旧字段，保留兼容；新代码直接读 usage / convTokens
   artifactsRunId:"",      // 当前产物面板属于哪一轮（打包下载要用）
   // 跨支线跳转的动效开关（设置 → 动效）。boot 时从 /api/status 同步一次。
   fx:{ scroll:true, overshoot:true },
@@ -5109,7 +5260,10 @@ function applyConversation(data){
   restoreDraft();          // 每段会话各记各的草稿
   // 底部那两件事都跟着会话走：圆环是"这段占了多少窗口"，文字是"这段一共用了多少"。
   // 先写文字再画圆环：反过来的话 paintUsage 会拿上一段会话的用量闪一下。
-  renderUsageText(data.tokens ? "本会话 " + fmtTokens(data.tokens) + " tokens" : "");
+  state.usage = null;
+  state.usageMs = 0;
+  state.convTokens = Number(data.tokens) || 0;
+  paintUsage();
   renderCtxMeter(data.context);
   loadConversations();
 }
@@ -6221,11 +6375,89 @@ function showConfirmBanner(cid){
 function hideConfirmBanner(){
   if(_confirmBanner){ _confirmBanner.classList.add("hidden"); }
 }
+
+/* 模型主动提问（ask_user）：底部选择条。不占满屏、不拦着用户看上下文；
+   点选项立刻提交，也可以在输入框里写自定义回答。 */
+let _askBarChoices = [];
+function hideAskBar(){
+  const bar = $("#askBar");
+  if(bar){ bar.classList.add("hidden"); }
+  const opts = $("#askOptions");
+  if(opts){ opts.innerHTML = ""; }
+  const input = $("#askInput");
+  if(input){ input.value = ""; }
+  const send = $("#askSend");
+  if(send){ send.disabled = true; }
+  _askBarChoices = [];
+}
+function showAskBar(ev){
+  const bar = $("#askBar");
+  if(!bar){ return; }
+  // 让选择条以右侧主对话区为定位容器，而不是整个窗口。
+  const stage = document.querySelector(".stage");
+  if(stage && bar.parentElement !== stage){ stage.appendChild(bar); }
+  modalConfirmId = String(ev.confirm_id || "");
+  $("#askTitle").textContent = ev.header || "需要你决定";
+  $("#askQuestion").textContent = ev.question || ev.target || "请选择一个方向";
+  const task = String(ev.task || "").trim();
+  const taskEl = $("#askTask");
+  if(taskEl){
+    taskEl.textContent = task ? "当前任务：" + task : "";
+    taskEl.classList.toggle("hidden", !task);
+  }
+  const box = $("#askOptions");
+  box.innerHTML = "";
+  _askBarChoices = Array.isArray(ev.choices) ? ev.choices.slice() : [];
+  _askBarChoices.forEach(c=>{
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "ask-option";
+    btn.textContent = c.label || c.value || "";
+    if(c.description){ btn.title = c.description; }
+    btn.onclick = async ()=>{
+      if(!btn.disabled){ btn.disabled = true; }
+      if(await answerConfirm(c.value ?? c.label ?? "")){ hideAskBar(); }
+      else { btn.disabled = false; }
+    };
+    box.appendChild(btn);
+  });
+  const allowCustom = ev.allow_custom !== false;
+  $("#askCustom").classList.toggle("hidden", !allowCustom);
+  const input = $("#askInput");
+  input.value = "";
+  input.placeholder = ev.placeholder || "也可以直接写你的回答…";
+  input.oninput = ()=>{ $("#askSend").disabled = !input.value.trim(); };
+  input.onkeydown = e=>{
+    if(e.key === "Enter" && !e.shiftKey && !e.isComposing){
+      e.preventDefault();
+      $("#askSend").click();
+    }
+  };
+  $("#askSend").disabled = true;
+  $("#askSend").onclick = async ()=>{
+    const text = input.value.trim();
+    if(!text){ return; }
+    $("#askSend").disabled = true;
+    if(await answerConfirm("custom:" + text)){ hideAskBar(); }
+    else { $("#askSend").disabled = !input.value.trim(); }
+  };
+  $("#askClose").onclick = async ()=>{
+    if(await answerConfirm("deny")){ hideAskBar(); }
+  };
+  bar.classList.remove("hidden");
+  setTimeout(()=>{
+    try{
+      if(_askBarChoices.length){ box.querySelector(".ask-option")?.focus(); }
+      else if(allowCustom){ input.focus(); }
+    }catch(e){}
+  }, 30);
+}
+
 // 在 SSE handle() 的 confirm_request / confirm_resolved 里钩入
 const _origHandle = handle;
 handle = function(ev){
   if(ev.type === "confirm_request"){ showConfirmBanner(state.conversationId); }
-  if(ev.type === "confirm_resolved"){ hideConfirmBanner(); }
+  if(ev.type === "confirm_resolved"){ hideConfirmBanner(); hideAskBar(); }
   return _origHandle(ev);
 };
 
@@ -6335,7 +6567,7 @@ function thinkEnd(ms){
   $("#think").classList.add("collapsed");
   $("#think").classList.remove("active");
   $("#thinkLabel").textContent = "思考过程";
-  $("#thinkMs").textContent = ms ? (ms / 1000).toFixed(1) + "s" : "";
+  $("#thinkMs").textContent = ms ? fmtDuration(ms) : "";
 }
 
 // 思考头可能出现在实时区，也可能被克隆进历史快照；只绑 #thinkHd 的话，
@@ -7064,28 +7296,78 @@ function restoreDraft(){
 
 /* 结论下面那一行：这一轮到底花了多少。拿不到 usage（有的网关不返回）就整行不显示，
    不猜、不编。金额只有配了 PRICE_IN / PRICE_OUT 才出现。 */
-function renderUsage(u, ms){
-  const el = $("#usage");
-  if(!el){ return; }
-  if(!u || !u.total){
-    el.classList.add("hidden");
-    el.textContent = "";
-    return;
-  }
-  const bits = ["本次 " + fmtTokens(u.total) + " tokens"
-    + "（输入 " + fmtTokens(u.prompt) + " / 输出 " + fmtTokens(u.completion) + "）"];
-  if(u.calls){ bits.push(u.calls + " 次调用"); }
-  if(ms){ bits.push((ms / 1000).toFixed(1) + "s"); }
-  if(typeof u.cost === "number" && u.cost > 0){ bits.push("≈ ¥" + u.cost.toFixed(2)); }
-  el.textContent = bits.join(" · ");
-  el.classList.remove("hidden");
+function usageHasBreakdown(u){
+  if(!u){ return false; }
+  if(u.breakdown != null){ return Number(u.breakdown) > 0; }
+  return !!(Number(u.prompt) || Number(u.completion));
 }
 
-function fmtClock(ms){
-  const sec = Math.max(0, Math.round(ms / 1000));
-  const m = Math.floor(sec / 60);
-  return m ? m + ":" + String(sec % 60).padStart(2, "0") : sec + " 秒";
+function cacheHitRate(u){
+  const prompt = Number(u && u.prompt || 0);
+  const cached = Number(u && u.cached || 0);
+  if(!prompt || !u || (!u.cache_seen && !cached)){ return null; }
+  return Math.max(0, Math.min(100, cached / prompt * 100));
 }
+
+function fmtRate(v){
+  if(v == null || !Number.isFinite(Number(v))){ return ""; }
+  const n = Number(v);
+  return (n >= 10 ? Math.round(n) : n.toFixed(1)) + "%";
+}
+
+function renderUsage(u, ms){
+  const el = $("#usage");
+  state.usage = (u && u.total) ? u : null;
+  state.usageMs = Number(ms) || 0;
+  if(!el){ return; }
+  if(!state.usage){
+    el.classList.add("hidden");
+    el.textContent = "";
+    paintUsage();
+    return;
+  }
+  const bits = [];
+  if(usageHasBreakdown(u)){
+    bits.push(
+      `<span class="tok-in">输入 ${fmtTokens(u.prompt)}</span>`,
+      `<span class="tok-sep">·</span>`,
+      `<span class="tok-out">输出 ${fmtTokens(u.completion)}</span>`,
+      `<span class="tok-sep">·</span>`,
+      `<span class="tok-conv">共 ${fmtTokens(u.total)}</span>`);
+  }else{
+    bits.push(`<span class="tok-conv">共 ${fmtTokens(u.total)} tokens</span>`);
+  }
+  const rate = cacheHitRate(u);
+  if(rate != null){
+    bits.push(`<span class="tok-sep">·</span>`
+      + `<span class="tok-cache">缓存 ${fmtRate(rate)}</span>`);
+  }
+  if(u.calls){ bits.push(`<span class="tok-sep">·</span>${u.calls} 次调用`); }
+  if(ms){ bits.push(`<span class="tok-sep">·</span>${fmtDuration(ms)}`); }
+  if(typeof u.cost === "number" && u.cost > 0){ bits.push("≈ ¥" + u.cost.toFixed(2)); }
+  el.innerHTML = bits.join("");
+  el.classList.remove("hidden");
+  paintUsage();
+  if($("#ctxPop") && !$("#ctxPop").classList.contains("hidden")){ renderCtxPop(); }
+}
+
+function fmtDuration(ms){
+  const raw = Number(ms);
+  if(!Number.isFinite(raw) || raw < 0){ return ""; }
+  const sec = raw / 1000;
+  const total = Math.round(sec);
+  if(total < 60){
+    return (sec < 10 ? sec.toFixed(1) : String(total)) + " 秒";
+  }
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if(h > 0){ return m ? `${h} 小时 ${m} 分` : `${h} 小时`; }
+  return s ? `${m} 分 ${s} 秒` : `${m} 分`;
+}
+
+// 兼容旧调用（运行中的 ETA 也走同一套秒/分/时格式）。
+function fmtClock(ms){ return fmtDuration(ms); }
 
 /* 运行中每秒刷一次状态行：第几步、已经多久、按当前步速还要多久。
    估时很粗（历史步耗时差得远），所以永远带"约"字 —— 报个准数才是骗人。 */
@@ -7470,8 +7752,8 @@ function renderSteps(){
         <span class="dot"></span>
         <span class="no">${i+1}</span>
         <span class="ttl" title="${esc(s.title)}">${esc(s.title)}</span>
-        <span class="ms">${s.duration_ms!=null ? s.duration_ms+"ms"
-          : (s.status==="running" && s.startedAt ? ((Date.now()-s.startedAt)/1000).toFixed(1)+"s " : "")}</span>
+        <span class="ms">${s.duration_ms!=null ? fmtDuration(s.duration_ms)
+          : (s.status==="running" && s.startedAt ? fmtDuration(Date.now()-s.startedAt) : "")}</span>
       </div>
       ${cbox}
       <div class="step-sub"><code>${esc(s.tool)}</code>${
@@ -7509,7 +7791,7 @@ setInterval(()=>{
   // CSS.escape：id 是模型/事件流给的任意字符串，含引号或括号时裸拼会让
   // 这个 200ms 轮询每一拍都抛 SyntaxError（渲染处早就 esc 过，这里漏了）。
   const el = document.querySelector(`.step[data-id="${CSS.escape(s.id)}"] .ms`);
-  if(el) el.textContent = ((Date.now()-s.startedAt)/1000).toFixed(1)+"s ";
+  if(el) el.textContent = fmtDuration(Date.now()-s.startedAt);
 }, 200);
 
 /* ─────────────────────────────────────────────────────────────
@@ -8030,7 +8312,25 @@ function handle(ev){
       modalConfirmId = String(ev.confirm_id || "");
       // 左侧这一段立刻挂上黑底"待确认"（列表是从服务端读的，所以刷一次）
       loadConversations();
-      if(ev.kind === "network"){
+      if(ev.kind === "ask_user"){
+        showAskBar(ev);
+        break;
+      }
+      if(ev.kind === "shell"){
+        openModal({
+          title:"要执行本地命令，允许吗？",
+          msg:`助手准备运行：<pre class="shell-cmd">${esc(ev.command || ev.target || "")}</pre>`
+            + `工作目录：<code>${esc(ev.workdir || "output/")}</code>`
+            + (ev.description ? `<br>用途：${esc(ev.description)}` : ""),
+          note:"命令以当前用户身份运行，可能读写本机文件或联网；不确定就不要允许。",
+          remote:true,
+          roomy:true,
+          buttons:[
+            {label:"拒绝", onPick:()=>answerConfirm(false)},
+            {label:"允许执行", cls:"danger", onPick:()=>answerConfirm(true)}
+          ]
+        });
+      }else if(ev.kind === "network"){
         const what = ev.tool === "web_search" ? "联网搜索"
           : ev.tool === "fetch_url" ? "打开网页"
           : ev.tool === "route_plan" ? "查铁路 / 航班路线（会连 12306 与火车票网）"
@@ -8165,7 +8465,7 @@ function handle(ev){
       }else if(ev.status==="done"){
         // 现在不再有"降级跑出结果"这条路：失败就是 error，成功就是真跑完了。
         // 0 兜底：老记录重放时缺 steps/replans 字段会显示 "undefined"。
-        addNotice(`任务完成，用时 ${(ev.duration_ms/1000).toFixed(1)}s，共 ${ev.steps || 0} 步、${ev.replans || 0} 次重规划。`, "info");
+        addNotice(`任务完成，用时 ${fmtDuration(ev.duration_ms)}，共 ${ev.steps || 0} 步、${ev.replans || 0} 次重规划。`, "info");
       }else if(ev.status==="cancelled"){
         // 主动停止不是错误，别用红字吓人：已经跑完的步骤和成品都还在
         addNotice((ev.message || "已停止本次运行。") + resumeHint(ev), "warn");
@@ -8201,8 +8501,9 @@ function handle(ev){
       loadConversations();   // 轮次 +1、时间刷新
       // 底部：这一轮花了多少 + 上下文涨到哪了
       if(ev.usage && ev.usage.total){
-        renderUsageText("本次 " + fmtTokens(ev.usage.total) + " tokens"
-          + (ev.conv_tokens ? " · 本会话 " + fmtTokens(ev.conv_tokens) : ""));
+        state.convTokens = Number(ev.conv_tokens) || state.convTokens || 0;
+        paintUsage();
+        if($("#ctxPop") && !$("#ctxPop").classList.contains("hidden")){ renderCtxPop(); }
       }
       if(ev.context){ renderCtxMeter(ev.context); }
       // 排着队的话 400ms 后新一轮就起来了，这时摆出「改计划」只会闪一下
@@ -8240,16 +8541,16 @@ function setArtifacts(list){
     t.onclick = ()=>{
       $("#tabs").querySelectorAll(".tab").forEach(x=>x.classList.remove("active"));
       t.classList.add("active");
-      showArtifact(a);
+      showArtifact(a, {inline:true});
     };
     $("#tabs").appendChild(t);
   });
   // 不自动弹预览：任务一跑完就盖一层弹窗会打断用户。产物卡/预览按钮点开再开。
 }
 
-const KIND_LABEL = { html:"HTML", svg:"SVG", pdf:"PDF", docx:"DOCX", xlsx:"XLSX",
-                     csv:"CSV", md:"MD", txt:"TXT", json:"JSON", image:"图片",
-                     audio:"音频", video:"视频", file:"文件" };
+const KIND_LABEL = { html:"HTML", svg:"SVG", pdf:"PDF", docx:"DOCX", pptx:"PPTX",
+                     xlsx:"XLSX", csv:"CSV", md:"MD", txt:"TXT", json:"JSON",
+                     image:"图片", audio:"音频", video:"视频", file:"文件" };
 
 const MEDIA_NATIVE_AUDIO = new Set(["mp3","wav","m4a","aac","flac","ogg","oga","opus","weba"]);
 const MEDIA_NATIVE_VIDEO = new Set(["mp4","m4v","webm","ogv","mov","3gp"]);
@@ -8279,6 +8580,31 @@ function previewSrc(a){
     return "/api/file" + q + "&download=0";
   }
   return "/api/preview" + q;
+}
+
+/* 桌面版专用：pywebview 可以开真正的 OS 子窗口，能拖到主程序窗口外面。
+   浏览器/手机没有这个 API，自动落回应用内预览浮层。 */
+function nativePreviewAvailable(){
+  return !!(window.pywebview && window.pywebview.api
+    && typeof window.pywebview.api.open_preview_window === "function");
+}
+function openNativePreview(a, name, kind){
+  const q = new URLSearchParams();
+  q.set("path", a.path || "");
+  q.set("name", name || a.name || "");
+  q.set("kind", kind || "");
+  const url = new URL("/preview-window?" + q.toString(), location.href).href;
+  try{
+    return Promise.resolve(window.pywebview.api.open_preview_window(url, name || "预览"));
+  }catch(e){
+    return Promise.resolve(false);
+  }
+}
+function openNativePreviewFor(a, kind, name){
+  return openNativePreview(a, name, kind).then(ok=>{
+    if(!ok){ showArtifactInline(a); }
+    return !!ok;
+  }).catch(()=>{ showArtifactInline(a); return false; });
 }
 
 function mediaPreviewHtml(a, kind){
@@ -8478,7 +8804,8 @@ function ensurePreviewTab(a){
     tab.onclick = ()=>{
       tabs.querySelectorAll(".tab").forEach(x=>x.classList.remove("active"));
       tab.classList.add("active");
-      showArtifact({path, name: a.name || path, kind: kindOf(a.name || path)});
+      showArtifact({path, name: a.name || path, kind: kindOf(a.name || path)},
+                   {inline:true});
     };
     tabs.appendChild(tab);
   }
@@ -8488,6 +8815,44 @@ function ensurePreviewTab(a){
 /* 预览弹窗尺寸：默认居中大框，右下角手柄可拖；尺寸放 localStorage，
    下次打开沿用。双击手柄恢复默认大小。 */
 const PV_SIZE_KEY = "laser.previewSize";
+const PV_POS_KEY = "laser.previewPos";
+function currentPreviewPos(){
+  const art = document.querySelector("#previewModal .artifact");
+  if(!art){ return {x:0, y:0}; }
+  return {
+    x: parseFloat(art.style.getPropertyValue("--pv-x")) || 0,
+    y: parseFloat(art.style.getPropertyValue("--pv-y")) || 0,
+  };
+}
+function clampPreviewPos(x, y){
+  const art = document.querySelector("#previewModal .artifact");
+  if(!art){ return {x:0, y:0}; }
+  // offsetWidth/Height 不受 transform 影响，用它们算“居中位置还能挪多远”。
+  const w = art.offsetWidth || 0;
+  const h = art.offsetHeight || 0;
+  const maxX = Math.max(0, (window.innerWidth - w) / 2 - 8);
+  const maxY = Math.max(0, (window.innerHeight - h) / 2 - 8);
+  return {
+    x: Math.min(maxX, Math.max(-maxX, Math.round(Number(x) || 0))),
+    y: Math.min(maxY, Math.max(-maxY, Math.round(Number(y) || 0))),
+  };
+}
+function applyPreviewPos(x, y, persist){
+  const art = document.querySelector("#previewModal .artifact");
+  if(!art){ return null; }
+  const c = clampPreviewPos(x, y);
+  art.style.setProperty("--pv-x", c.x + "px");
+  art.style.setProperty("--pv-y", c.y + "px");
+  if(persist){ try{ localStorage.setItem(PV_POS_KEY, JSON.stringify(c)); }catch(e){} }
+  return c;
+}
+function loadPreviewPos(){
+  try{
+    const d = JSON.parse(localStorage.getItem(PV_POS_KEY) || "null");
+    if(d && (d.x || d.y)){ applyPreviewPos(d.x, d.y, false); }
+    else { applyPreviewPos(0, 0, false); }
+  }catch(e){ applyPreviewPos(0, 0, false); }
+}
 function clampPreviewSize(w, h){
   const maxW = Math.max(320, window.innerWidth - 24);
   const maxH = Math.max(240, window.innerHeight - 24);
@@ -8502,6 +8867,9 @@ function applyPreviewSize(w, h, persist){
   const c = clampPreviewSize(w, h);
   art.style.setProperty("--pv-w", c.w + "px");
   art.style.setProperty("--pv-h", c.h + "px");
+  // 尺寸变化后，原来的偏移可能把窗口推出屏幕；按新尺寸重新夹一下。
+  const pos = currentPreviewPos();
+  applyPreviewPos(pos.x, pos.y, false);
   if(persist){ try{ localStorage.setItem(PV_SIZE_KEY, JSON.stringify(c)); }catch(e){} }
   return c;
 }
@@ -8514,8 +8882,10 @@ function loadPreviewSize(){
 function openArtifactModal(){
   const m = $("#previewModal");
   if(!m){ return; }
-  loadPreviewSize();
   m.classList.remove("hidden");
+  // 先显示再量尺寸：隐藏时 offsetWidth 是 0，算不出可拖范围。
+  loadPreviewSize();
+  loadPreviewPos();
 }
 
 const _pvHandle = $("#previewResize");
@@ -8554,12 +8924,53 @@ if(_pvHandle){
     try{ localStorage.removeItem(PV_SIZE_KEY); }catch(e){}
   });
 }
+
+/* 预览窗口拖动：抓住标题栏空白处移动，位置记在 localStorage。
+   标签页/按钮/链接/输入框不参与拖动，避免点关闭时把窗口带跑。 */
+const _pvHead = document.querySelector("#previewModal .artifact-head");
+if(_pvHead){
+  let drag = null;
+  _pvHead.addEventListener("pointerdown", ev=>{
+    if(ev.button !== undefined && ev.button !== 0){ return; }
+    if(ev.target.closest("button,a,input,select,textarea,.tab")){ return; }
+    const art = document.querySelector("#previewModal .artifact");
+    if(!art || art.classList.contains("fs")){ return; }
+    ev.preventDefault();
+    const pos = currentPreviewPos();
+    drag = {x:ev.clientX, y:ev.clientY, ox:pos.x, oy:pos.y,
+            id:ev.pointerId, art};
+    art.classList.add("dragging");
+    try{ _pvHead.setPointerCapture(ev.pointerId); }catch(e){}
+  });
+  _pvHead.addEventListener("pointermove", ev=>{
+    if(!drag || ev.pointerId !== drag.id){ return; }
+    applyPreviewPos(drag.ox + ev.clientX - drag.x,
+                    drag.oy + ev.clientY - drag.y, false);
+  });
+  const end = ev=>{
+    if(!drag || ev.pointerId !== drag.id){ return; }
+    const pos = currentPreviewPos();
+    applyPreviewPos(pos.x, pos.y, true);
+    drag.art.classList.remove("dragging");
+    try{ _pvHead.releasePointerCapture(ev.pointerId); }catch(e){}
+    drag = null;
+  };
+  _pvHead.addEventListener("pointerup", end);
+  _pvHead.addEventListener("pointercancel", end);
+  _pvHead.addEventListener("dblclick", ev=>{
+    if(ev.target.closest("button,a,input,select,textarea,.tab")){ return; }
+    // 双击标题栏空白处 = 回到居中位置（和右下角双击复位尺寸互不影响）。
+    applyPreviewPos(0, 0, true);
+  });
+}
 window.addEventListener("resize", ()=>{
   const art = document.querySelector("#previewModal .artifact");
   if(!art){ return; }
   const w = parseFloat(art.style.getPropertyValue("--pv-w"));
   const h = parseFloat(art.style.getPropertyValue("--pv-h"));
   if(w && h){ applyPreviewSize(w, h, false); }
+  const pos = currentPreviewPos();
+  applyPreviewPos(pos.x, pos.y, false);
 });
 
 function closeArtifactModal(){
@@ -8576,11 +8987,28 @@ function closeArtifactModal(){
   });
 }
 
-function showArtifact(a){
+/* 默认优先开独立桌面窗口：它是真正的 OS 窗口，可以拖到主程序外面。
+   浏览器/手机、或在独立窗口里点标签页时，走应用内浮层。 */
+function showArtifact(a, opts){
+  const kind = mediaKindOf(a) || (a.kind || "").toLowerCase();
+  const name = a.name || String(a.path || "").split("/").pop() || a.path || "文件";
+  const forceInline = !!(opts && opts.inline);
+  const media = kind === "audio" || kind === "video";
+  if(!forceInline && nativePreviewAvailable() && (!media || mediaNative(a))){
+    openNativePreviewFor(a, kind, name);
+    return;
+  }
+  showArtifactInline(a);
+}
+
+function showArtifactInline(a){
   // 切文件前先收掉上一份：暂停播放、清 src、取消旧转码，并让旧轮询失效。
   cleanupMediaPreview();
   const kind = mediaKindOf(a) || (a.kind || "").toLowerCase();
   const name = a.name || String(a.path || "").split("/").pop() || a.path || "文件";
+  state.previewArtifact = a;
+  state.previewName = name;
+  state.previewKind = kind;
   const url = (kind === "audio" || kind === "video")
     ? "/api/file?path=" + encodeURIComponent(a.path) + "&download=0"
     : previewSrc(a);
@@ -8605,6 +9033,22 @@ function showArtifact(a){
   }
   const pvOp = $("#pvOpenNew");
   if(pvOp){ pvOp.href = url; pvOp.classList.remove("hidden"); }
+  const pvDetach = $("#pvDetach");
+  if(pvDetach){
+    // 浏览器/手机没有原生窗口；非原生可播的音视频（mkv 等）要靠应用内转码，
+    // 丢进独立窗口反而播不了，所以这两类不显示「独立窗口」。
+    const isMedia = kind === "audio" || kind === "video";
+    const canDetach = nativePreviewAvailable() && (!isMedia || mediaNative(a));
+    pvDetach.classList.toggle("hidden", !canDetach);
+    pvDetach.onclick = ()=>{
+      if(!state.previewArtifact){ return; }
+      openNativePreview(state.previewArtifact, state.previewName || name,
+                        state.previewKind || kind).then(ok=>{
+        if(ok){ closeArtifactModal(); }
+        else { addNotice("独立窗口没打开，已保留内嵌预览", "warn"); }
+      });
+    };
+  }
   // 卡片高亮：同一个产物在对话里被点中时要看得出来
   document.querySelectorAll("#artifacts .art").forEach(el=>{
     el.classList.toggle("active", el.dataset.path === a.path);
@@ -8876,7 +9320,33 @@ const CTX_C = 2 * Math.PI * 15;      // r=15 的周长，和 SVG 里的 r 必须
 function paintUsage(){
   const el = $("#ctxUsage");
   if(!el){ return; }
-  if(state.usageText){ el.textContent = state.usageText; return; }
+  const u = state.usage;
+  if(u && u.total){
+    const bits = [];
+    if(usageHasBreakdown(u)){
+      bits.push(
+        `<span class="tok-in" title="本轮输入 tokens">输入 ${fmtTokens(u.prompt)}</span>`,
+        `<span class="tok-sep">·</span>`,
+        `<span class="tok-out" title="本轮输出 tokens">输出 ${fmtTokens(u.completion)}</span>`);
+    }else{
+      bits.push(`<span class="tok-conv" title="网关只返回了总 tokens">共 ${fmtTokens(u.total)}</span>`);
+    }
+    const rate = cacheHitRate(u);
+    if(rate != null){
+      bits.push(`<span class="tok-sep">·</span>`
+        + `<span class="tok-cache" title="缓存命中率">缓存 ${fmtRate(rate)}</span>`);
+    }
+    if(state.convTokens){
+      bits.push(`<span class="tok-sep">·</span>`
+        + `<span class="tok-conv" title="本次会话累计">会话 ${fmtTokens(state.convTokens)}</span>`);
+    }
+    el.innerHTML = bits.join("");
+    return;
+  }
+  if(state.convTokens){
+    el.innerHTML = `<span class="tok-conv">本会话 ${fmtTokens(state.convTokens)} tokens</span>`;
+    return;
+  }
   el.textContent = state.ctx.limit ? "窗口 " + fmtTokens(state.ctx.limit) : "";
 }
 
@@ -8898,8 +9368,12 @@ function setContextLimit(limit){
 function resetContextMeter(){
   state.ctx.tokens = 0;
   state.ctx.compacted = null;
+  state.usage = null;
+  state.usageMs = 0;
+  state.convTokens = 0;
   state.usageText = "";
   renderCtxMeter(null);
+  if($("#ctxPop") && !$("#ctxPop").classList.contains("hidden")){ renderCtxPop(); }
 }
 
 function renderCtxMeter(ctx){
@@ -8941,7 +9415,148 @@ function renderCtxMeter(ctx){
     + (from ? `\n窗口大小来自：${from}` : "")
     + "\n含工具定义与技能提示，按字符折算的估算值";
   paintUsage();
+  if($("#ctxPop") && !$("#ctxPop").classList.contains("hidden")){ renderCtxPop(); }
 }
+
+/* 点圆环弹出的“上下文与用量”浮窗：宽度 348px，和分支树浮窗同一套外壳。
+   输入 / 输出用蓝 / 绿两色，缓存命中单独用橙色标出来。 */
+function renderCtxPop(){
+  const pop = $("#ctxPop"), body = $("#ctxPopBody"), sub = $("#ctxPopSub");
+  if(!pop || !body){ return; }
+  const ctx = state.ctx || {};
+  const u = state.usage;
+  const limit = Math.max(1, Number(ctx.limit) || 128000);
+  const used = Math.max(0, Number(ctx.tokens) || 0);
+  const pct = Math.min(100, used / limit * 100);
+  const from = {model:"模型库里这条填的", plugin:"插件声明的",
+                builtin:"按模型名推断", config:"`.env` 兜底"}[ctx.source] || "";
+  const cp = ctx.compacted;
+  const rate = cacheHitRate(u);
+  const sections = [];
+
+  sections.push(`<section class="ctx-sec">
+    <h4>上下文窗口</h4>
+    <div class="ctx-big"><b>${fmtTokens(used)}</b>
+      <span>/ ${fmtWindow(limit)}</span><em>${pct.toFixed(1)}%</em></div>
+    <div class="ctx-bar"><i class="in" style="width:${pct.toFixed(2)}%"></i></div>
+    <div class="ctx-kv">
+      <span>窗口来源</span><b>${esc(from || "未知")}</b>
+      <span>本会话累计</span><b>${state.convTokens ? fmtTokens(state.convTokens) + " tokens" : "—"}</b>
+      <span>压缩</span><b>${cp && cp.cut ? `前 ${cp.cut} 轮已压缩（${cp.rounds || 0} 次）` : "未压缩"}</b>
+    </div>
+    <p class="ctx-note">上下文按字符折算，包含工具定义和本次加载的技能规则，是估算值。</p>
+  </section>`);
+
+  if(u && u.total){
+    const total = Math.max(1, Number(u.total) || 0);
+    const hasBreak = usageHasBreakdown(u);
+    const inPct = hasBreak
+      ? Math.min(100, Number(u.prompt || 0) / total * 100) : 0;
+    const outPct = hasBreak
+      ? Math.min(100, Number(u.completion || 0) / total * 100) : 0;
+    const cacheText = rate != null
+      ? `${fmtRate(rate)} · ${fmtTokens(u.cached || 0)}`
+      : "网关未返回";
+    const detail = [];
+    if(hasBreak){
+      detail.push(`<span>输入 tokens</span><b>${fmtTokens(u.prompt)}</b>`);
+      detail.push(`<span>输出 tokens</span><b>${fmtTokens(u.completion)}</b>`);
+    }else{
+      detail.push(`<span>输入 / 输出</span><b>网关未拆分</b>`);
+    }
+    detail.push(`<span>缓存命中率</span><b>${cacheText}</b>`);
+    detail.push(`<span>缓存写入</span><b>${u.cache_seen ? fmtTokens(u.cache_write || 0) : "—"}</b>`);
+    if(u.reasoning){ detail.push(`<span>推理 tokens</span><b>${fmtTokens(u.reasoning)}</b>`); }
+    detail.push(`<span>总计</span><b>${fmtTokens(u.total)}</b>`);
+    detail.push(`<span>调用次数</span><b>${u.calls || 0}</b>`);
+    detail.push(`<span>本轮耗时</span><b>${fmtDuration(state.usageMs) || "—"}</b>`);
+    const partial = u.breakdown != null && Number(u.calls || 0) > Number(u.breakdown || 0);
+    sections.push(`<section class="ctx-sec">
+      <h4>本轮用量</h4>
+      ${hasBreak ? `<div class="ctx-bar">
+        <i class="in" style="width:${inPct.toFixed(2)}%"></i>
+        <i class="out" style="width:${outPct.toFixed(2)}%"></i>
+      </div>
+      <div class="ctx-legend">
+        <span><i class="in"></i>输入 ${fmtTokens(u.prompt)}</span>
+        <span><i class="out"></i>输出 ${fmtTokens(u.completion)}</span>
+        ${rate != null ? `<span><i class="cache"></i>缓存 ${fmtRate(rate)}</span>` : ""}
+      </div>` : ""}
+      <div class="ctx-kv">${detail.join("")}</div>
+      <p class="ctx-note">${hasBreak
+        ? "缓存命中率 = 缓存命中 tokens / 输入 tokens；部分网关不返回缓存字段。"
+        : "网关只返回了总 tokens，没有拆分输入/输出；缓存字段也可能缺失。"}
+        ${partial ? " 部分调用只返回了总 tokens，明细可能不完整。" : ""}</p>
+    </section>`);
+  }else{
+    sections.push(`<section class="ctx-sec"><h4>本轮用量</h4>
+      <div class="ctx-empty">这一轮还没有拿到 token 用量。</div></section>`);
+  }
+
+  body.innerHTML = sections.join("");
+  if(sub){ sub.textContent = `${fmtTokens(used)} / ${fmtWindow(limit)}`; }
+  if(!pop.classList.contains("hidden")){ placeCtxPop(); }
+}
+
+function placeCtxPop(){
+  const pop = $("#ctxPop"), meter = $("#ctxMeter");
+  if(!pop || pop.classList.contains("hidden") || !meter){ return; }
+  const r = meter.getBoundingClientRect();
+  const w = pop.offsetWidth || 348;
+  const h = pop.offsetHeight || 320;
+  let left = Math.max(8, Math.min(window.innerWidth - w - 8, r.right - w));
+  let top = r.top - h - 10;
+  if(top < 8){ top = r.bottom + 10; }
+  top = Math.max(8, Math.min(window.innerHeight - h - 8, top));
+  pop.style.left = left + "px";
+  pop.style.top = top + "px";
+}
+
+function openCtxPop(){
+  const pop = $("#ctxPop");
+  if(!pop){ return; }
+  pop.classList.remove("hidden");
+  renderCtxPop();
+  placeCtxPop();
+}
+
+function closeCtxPop(){
+  const pop = $("#ctxPop");
+  if(pop){ pop.classList.add("hidden"); }
+}
+
+function toggleCtxPop(){
+  const pop = $("#ctxPop");
+  if(!pop){ return; }
+  if(pop.classList.contains("hidden")){ openCtxPop(); } else { closeCtxPop(); }
+}
+
+(function bindCtxPop(){
+  const meter = $("#ctxMeter");
+  if(meter){
+    meter.onclick = ev=>{ ev.stopPropagation(); toggleCtxPop(); };
+    meter.onkeydown = ev=>{
+      if(ev.key === "Enter" || ev.key === " "){
+        ev.preventDefault(); ev.stopPropagation(); toggleCtxPop();
+      }
+    };
+  }
+  const close = $("#ctxPopClose");
+  if(close){ close.onclick = ev=>{ ev.stopPropagation(); closeCtxPop(); }; }
+  document.addEventListener("click", ev=>{
+    const pop = $("#ctxPop");
+    if(!pop || pop.classList.contains("hidden")){ return; }
+    if(ev.target.closest("#ctxPop") || ev.target.closest("#ctxMeter")){ return; }
+    closeCtxPop();
+  });
+  window.addEventListener("resize", placeCtxPop);
+  document.addEventListener("keydown", ev=>{
+    const pop = $("#ctxPop");
+    if(ev.key === "Escape" && pop && !pop.classList.contains("hidden")){
+      closeCtxPop();
+    }
+  });
+})();
 
 function renderAttachments(){
   const bar = $("#attachBar");
@@ -9015,6 +9630,7 @@ async function startRun(text){
     return;
   }
   state.starting = true;
+  hideAskBar();          // 新一轮开始，上一轮没答的提问不能跟着串到这一轮
   try{
     return await _startRun(text);
   }finally{
@@ -9126,8 +9742,8 @@ async function _startRun(text){
 }
 
 async function answerConfirm(value){
-  if(!state.runId) return;
-  // 布尔 = 老的是/否确认；字符串 = once / always / deny 这类多选
+  if(!state.runId) return false;
+  // 布尔 = 老的是/否确认；字符串 = once / always / opts / custom:... 这类多选
   const body = (typeof value === "string") ? {choice:value} : {approved: !!value};
   if(modalConfirmId){ body.confirm_id = modalConfirmId; }
   try{
@@ -9138,9 +9754,12 @@ async function answerConfirm(value){
     if(!r.ok){
       const d = await r.json().catch(()=>({}));
       addNotice("确认失败：" + (d.detail || ("HTTP " + r.status)) + "；请按当前弹窗重新操作", "err");
+      return false;
     }
+    return true;
   }catch(e){
     addNotice("确认失败：" + e.message + "；请检查连接后重试", "err");
+    return false;
   }
 }
 
@@ -9424,6 +10043,7 @@ async function deleteConversation(cid){
    成品回答"上次做出来的在哪"，定时回答"下一轮什么时候跑"。两个都是"看一眼就走"
    的信息，所以只摆几行；要改细节，各自的完整入口里改。 */
 let outCache = [];
+let outTotal = 0;
 
 function relAgo(ts){
   const s = Math.max(0, Math.round(Date.now() / 1000 - (Number(ts) || 0)));
@@ -9438,22 +10058,34 @@ async function loadOutputs(){
   const box = $("#outFiles");
   if(!box){ return; }
   try{
-    const d = await (await fetch("/api/output/files?limit=40")).json();
+    // files 只是“最近 200 个”的展示列表；数量用后端单独返回的 total，
+    // 否则超过 40 个后标题永远卡在 40，按刷新也不会变。
+    const d = await (await fetch("/api/output/files?limit=200")).json();
     outCache = d.files || [];
+    outTotal = Number(d.total);
+    if(!Number.isFinite(outTotal) || outTotal < outCache.length){
+      outTotal = outCache.length;
+    }
   }catch(e){
     box.innerHTML = `<div class="empty" style="padding:4px 9px">读不到成品目录</div>`;
     return;
   }
   const title = $("#outTitle");
-  if(title){ title.textContent = outCache.length ? `成品 · ${outCache.length}` : "成品"; }
+  if(title){
+    title.textContent = outTotal ? `成品 · ${outTotal}` : "成品";
+    title.title = outTotal > outCache.length
+      ? `共 ${outTotal} 个，列表显示最近 ${outCache.length} 个`
+      : `共 ${outTotal} 个成品`;
+  }
   if(!outCache.length){
     box.innerHTML = `<div class="empty" style="padding:4px 9px;line-height:1.7">`
       + "还没有成品。<br>跑一次会出文件的任务，它就出现在这儿。</div>";
     return;
   }
-  // 只摆 8 条：侧栏下面还有「定时」和「运行流水」，20 条会把它们顶出屏幕。
-  // 要更多就点任意一行打开预览弹窗，或者按时间自己找（title 里有相对时间）。
-  box.innerHTML = outCache.slice(0, 8).map(f=>`
+  // 收起时只摆 8 条：侧栏下面还有「定时」和「运行流水」，全铺开会把它们顶出屏幕；
+  // 点「展开」后显示最近 200 条。标题里的数字始终是总数。
+  const shown = box.classList.contains("collapsed") ? outCache.slice(0, 8) : outCache;
+  box.innerHTML = shown.map(f=>`
     <div class="data-item file-item" data-out="${esc(f.path)}" data-name="${esc(f.name)}"
          title="${esc(f.rel)} · ${fmtSize(f.bytes)} · ${esc(relAgo(f.mtime))}">
       <span class="nm scroll"><span class="nm-t">${esc(f.name)}</span></span>
@@ -9790,6 +10422,7 @@ function parkRunning(opts){
   const branch = !!(opts && opts.branch);
   const cid = state.conversationId, runId = state.runId, task = state.lastTask;
   if(!cid || !runId){ return; }
+  hideAskBar();          // 转到后台/别的支线，底部提问不能继续挂在眼前
   if(state.es){ state.es.close(); state.es = null; }
   stopEta();
   /* 切到**别的支线**（还是同一段对话）时不能把运行态清掉：同一段对话同时只能跑
@@ -9911,6 +10544,7 @@ async function resumeConversation(cid, opts){
     if(!silent){ addNotice("消息正在发送，等它发出去再切会话。", "info"); }
     return false;
   }
+  hideAskBar();          // 切会话后旧提问不再适用；新会话的事件重放会再弹
   // 手机上从抽屉里点了一段：抽屉要跟着收起来，否则新内容被侧栏盖着
   closeDrawer();
   // 分支树显示的是上一段的节点；切走后继续点会拿旧节点去请求新会话。
@@ -9966,6 +10600,14 @@ async function resumeConversation(cid, opts){
     // 传整个对象而不是 turns：要按 path 只画当前分支，并且知道 head 是哪个节点。
     renderConversation(c);
     resetUI();
+    // resetUI 会把底部圆环清零。重新点进旧会话时必须立刻带回
+    // “已占多少 token / 模型窗口多大 / 本会话累计”，不能等下一轮对话
+    // 收到 run_finished 事件后才刷新。
+    state.usage = null;
+    state.usageMs = 0;
+    state.convTokens = Number(c.tokens) || 0;
+    paintUsage();
+    renderCtxMeter(c.context || null);
     restoreDraft();               // 切到目标会话：文字和附件都换成它自己的草稿
     // resetUI 会把步骤区写成"正在规划…"——接回旧对话时那句话是误导，
     // 用户会以为又在跑一轮。接回就是"把历史摆出来"，什么都不在跑。
@@ -11052,7 +11694,7 @@ let _remoteActionBusy = false;
 let _remoteQueuedNoticeAt = 0;
 function localDialogOpen(){
   return ["#modal", "#settingsModal", "#treeModal", "#fixModal", "#confirmModal",
-          "#docModal", "#previewModal", "#cmdPal"]
+          "#askBar", "#docModal", "#previewModal", "#cmdPal"]
     .some(sel=>{
       const el = $(sel);
       return el && !el.classList.contains("hidden");
@@ -11378,7 +12020,7 @@ let _modelLoadSeq = 0;
 // 两者分开，失效的已保存 id 才不会被静默替换成别的模型。
 let orchPick = { planner: "", worker: "" };
 let orchPicked = { planner: false, worker: false };
-let orchBaseline = { arch: false, verify: true, planner: "", worker: "" };
+let orchBaseline = { arch: false, plannerOn: true, verify: true, planner: "", worker: "" };
 let orchLoaded = false;
 let orchIssueText = "";
 
@@ -11721,11 +12363,36 @@ function resetProbe(){
   if(list){ list.innerHTML = ""; list.classList.add("hidden"); }
   const msg = $("#sMProbeMsg");
   if(msg){ msg.textContent = ""; }
-  const save = $("#sMSave");
-  if(save){ save.disabled = true; }
+  updateModelSaveState();
   // 输入一改，旧探测就作废；按钮也要从"探测中…"恢复，否则一直卡着。
   const btn = $("#sMProbe");
   if(btn){ btn.disabled = false; btn.textContent = "探测模型"; }
+}
+
+function focusManualModel(){
+  const el = $("#sMManual");
+  if(!el){ return; }
+  el.classList.add("manual-attention");
+  try{ el.focus({preventScroll:true}); }catch(e){ el.focus(); }
+  try{ el.scrollIntoView({block:"nearest", behavior:"smooth"}); }catch(e){}
+}
+
+function manualProbeModels(){
+  return ($("#sMManual") ? $("#sMManual").value : "")
+    .split(/[\n,;]+/).map(x=>x.trim()).filter(Boolean);
+}
+
+function modelFormCanSave(){
+  const box = $("#sMProbeList");
+  const checked = box
+    ? [...box.querySelectorAll("[data-probe-model]:checked")].map(x=>x.dataset.probeModel)
+    : [];
+  return checked.length > 0 || manualProbeModels().length > 0;
+}
+
+function updateModelSaveState(){
+  const save = $("#sMSave");
+  if(save){ save.disabled = !modelFormCanSave(); }
 }
 
 function showModelForm(show){
@@ -11736,7 +12403,10 @@ function showModelForm(show){
   if(msg){ msg.textContent = ""; }
   resetProbe();
   if(show){
-    ["#sMName", "#sMBase", "#sMKey"].forEach(sel=>{ const el = $(sel); if(el){ el.value = ""; } });
+    ["#sMName", "#sMBase", "#sMKey", "#sMManual"].forEach(sel=>{ const el = $(sel); if(el){ el.value = ""; } });
+    const manual = $("#sMManual");
+    if(manual){ manual.classList.remove("manual-attention"); }
+    updateModelSaveState();
     $("#sMName").focus();
   }
 }
@@ -11745,11 +12415,14 @@ function renderProbeList(models, details){
   const box = $("#sMProbeList");
   if(!box){ return; }
   _probeModels = (models || []).slice();
+  const manualEl = $("#sMManual");
+  if(manualEl){ manualEl.classList.remove("manual-attention"); }
   const wins = new Map((details || []).map(x=>[x.id, Number(x.context_window) || 0]));
   if(!_probeModels.length){
-    box.innerHTML = `<div class="sk-empty">网关没有返回任何模型</div>`;
+    box.innerHTML = `<div class="sk-empty">该网关没有返回 /models 模型列表；请在下方「模型名」填写后添加</div>`;
     box.classList.remove("hidden");
-    const save = $("#sMSave"); if(save){ save.disabled = true; }
+    updateModelSaveState();
+    focusManualModel();
     return;
   }
   box.innerHTML = _probeModels.map(m=>{
@@ -11761,7 +12434,7 @@ function renderProbeList(models, details){
      </label>`;
   }).join("");
   box.classList.remove("hidden");
-  const save = $("#sMSave"); if(save){ save.disabled = false; }
+  updateModelSaveState();
 }
 
 async function probeProvider(){
@@ -11790,13 +12463,18 @@ async function probeProvider(){
       const known = (d.details || []).filter(x=>Number(x.context_window) > 0).length;
       msg.textContent = total
         ? `检测到 ${total} 个模型${known ? `（${known} 个带上下文窗口）` : ""}，勾选要添加的`
-        : "网关没有返回模型";
+        : "网关没有返回模型列表；可以在下方手动填写模型名后验证添加";
       msg.style.color = total ? "var(--ds-brand)" : "var(--ds-ink-4)";
     }
   }catch(e){
     if(my !== _probeSeq){ return; }
     resetProbe();
-    if(msg){ msg.textContent = e.message; msg.style.color = "var(--ds-bad-ink)"; }
+    if(msg){
+      msg.textContent = e.message + "；如果该网关没有 /models，请在下方「模型名」手动填写后添加";
+      msg.style.color = "var(--ds-bad-ink)";
+    }
+    focusManualModel();
+    updateModelSaveState();
   }finally{
     if(my === _probeSeq && btn){ btn.disabled = false; btn.textContent = "探测模型"; }
   }
@@ -11807,9 +12485,12 @@ async function saveNewProvider(){
   const base = ($("#sMBase").value || "").trim();
   const key = $("#sMKey").value || "";
   const box = $("#sMProbeList");
-  const models = box
-    ? [...box.querySelectorAll("[data-probe-model]:checked")].map(x=>x.dataset.probeModel)
-    : [];
+  const manual = manualProbeModels();
+  const models = [
+    ...(box ? [...box.querySelectorAll("[data-probe-model]:checked")]
+      .map(x=>x.dataset.probeModel) : []),
+    ...manual,
+  ].filter((x, i, arr)=> x && arr.indexOf(x) === i);
   const msg = $("#sMFormMsg");
   if(!name){
     if(msg){ msg.textContent = "给提供商起个名字"; msg.style.color = "var(--ds-bad-ink)"; }
@@ -11820,7 +12501,7 @@ async function saveNewProvider(){
     return;
   }
   if(!models.length){
-    if(msg){ msg.textContent = "先点「探测模型」，并勾选至少一个模型"; msg.style.color = "var(--ds-bad-ink)"; }
+    if(msg){ msg.textContent = "先点「探测模型」勾选模型，或手动填写模型名"; msg.style.color = "var(--ds-bad-ink)"; }
     return;
   }
   const btn = $("#sMSave");
@@ -11828,6 +12509,7 @@ async function saveNewProvider(){
   try{
     const d = await postJSON("/api/models/providers", {
       name, base_url: base, api_key: key, models,
+      manual: manual.length > 0,
     });
     applyModelState(d);
     showModelForm(false);
@@ -12038,6 +12720,14 @@ function bindModelUI(){
   if(probe && !probe.dataset.bound){ probe.dataset.bound = "1"; probe.onclick = probeProvider; }
   const save = $("#sMSave");
   if(save && !save.dataset.bound){ save.dataset.bound = "1"; save.onclick = saveNewProvider; }
+  const manual = $("#sMManual");
+  if(manual && !manual.dataset.bound){
+    manual.dataset.bound = "1";
+    manual.oninput = ()=>{
+      manual.classList.remove("manual-attention");
+      updateModelSaveState();
+    };
+  }
   const cancel = $("#sMCancel");
   if(cancel && !cancel.dataset.bound){ cancel.dataset.bound = "1"; cancel.onclick = ()=> showModelForm(false); }
   ["#sMBase", "#sMKey"].forEach(sel=>{
@@ -13700,6 +14390,7 @@ function applyOrchSettings(s){
   orchLoaded = true;
   orchBaseline = {
     arch: s.agent_arch === "orchestrator",
+    plannerOn: s.orch_planner !== false,
     verify: s.orch_verify !== false,
     planner: s.orch_planner_model || "",
     worker: s.orch_worker_model || ""
@@ -13708,13 +14399,15 @@ function applyOrchSettings(s){
   orchPicked = { planner: false, worker: false };
   orchIssueText = "";
   if($("#sOrchOn")){ $("#sOrchOn").checked = orchBaseline.arch; }
+  if($("#sOrchPlanner")){ $("#sOrchPlanner").checked = orchBaseline.plannerOn; }
   if($("#sOrchVerify")){ $("#sOrchVerify").checked = orchBaseline.verify; }
 }
 
 function orchMissing(){
   const items = ((modelCache && modelCache.items) || []).filter(x=>x.enabled !== false);
   const out = [];
-  for(const role of ["planner", "worker"]){
+  const plannerOn = !$("#sOrchPlanner") || $("#sOrchPlanner").checked;
+  for(const role of (plannerOn ? ["planner", "worker"] : ["worker"])){
     const id = orchPick[role];
     if(id && !items.some(x=>x.id === id)){
       out.push({ role, id });
@@ -13742,7 +14435,15 @@ function paintOrchHint(){
 function renderOrchPickers(){
   const box = $("#sOrchModels");
   if(!box){ return; }
-  box.classList.toggle("hidden", !$("#sOrchOn").checked);
+  const archOn = $("#sOrchOn").checked;
+  const plannerOn = !$("#sOrchPlanner") || $("#sOrchPlanner").checked;
+  box.classList.toggle("hidden", !archOn);
+  const plannerRow = $("#sOrchPlannerRow");
+  if(plannerRow){ plannerRow.classList.toggle("hidden", !plannerOn); }
+  const verifyRow = $("#sOrchVerifyRow");
+  if(verifyRow){ verifyRow.classList.toggle("hidden", !plannerOn); }
+  const verify = $("#sOrchVerify");
+  if(verify){ verify.disabled = !plannerOn; }
   const items = ((modelCache && modelCache.items) || [])
     .filter(x=>x.enabled !== false);
   for(const role of ["planner", "worker"]){
@@ -13824,9 +14525,12 @@ function bindOrchPickers(){
 }
 
 function orchPayload(){
+  const plannerOn = !$("#sOrchPlanner") || $("#sOrchPlanner").checked;
   return {
     agent_arch: $("#sOrchOn").checked ? "orchestrator" : "classic",
-    orch_verify: $("#sOrchVerify").checked,
+    orch_planner: plannerOn,
+    // 规划器关闭时复核没有意义，按关闭提交，避免后端保留一个无效复核开关。
+    orch_verify: plannerOn && $("#sOrchVerify").checked,
     orch_planner_model: orchPick.planner || "",
     orch_worker_model: orchPick.worker || ""
   };
@@ -13839,6 +14543,9 @@ function orchChangedPayload(){
   const out = {};
   if(cur.agent_arch !== (orchBaseline.arch ? "orchestrator" : "classic")){
     out.agent_arch = cur.agent_arch;
+  }
+  if(cur.orch_planner !== orchBaseline.plannerOn){
+    out.orch_planner = cur.orch_planner;
   }
   if(cur.orch_verify !== orchBaseline.verify){ out.orch_verify = cur.orch_verify; }
   if(cur.orch_planner_model !== orchBaseline.planner){
@@ -13875,6 +14582,9 @@ if($("#sOrchSave")){
     orchPicked.worker = true;
     renderOrchPickers();
   };
+  if($("#sOrchPlanner")){
+    $("#sOrchPlanner").onchange = ()=> renderOrchPickers();
+  }
   $("#sOrchSave").onclick = async ()=>{
     if(state.settingsLoading || !basicSettingsLoaded || !orchLoaded){
       sMsg("设置还在读取，稍等一下再保存。", "warn");
@@ -13904,6 +14614,7 @@ if($("#sOrchSave")){
       const warns = orchWarnText(d);
       orchBaseline = {
         arch: $("#sOrchOn").checked,
+        plannerOn: $("#sOrchPlanner").checked,
         verify: $("#sOrchVerify").checked,
         planner: orchPick.planner || "",
         worker: orchPick.worker || ""
@@ -13912,7 +14623,9 @@ if($("#sOrchSave")){
       orchIssueText = warns;
       paintOrchHint();
       sMsg((d.agent_arch === "orchestrator"
-        ? "已启用：下一轮起走「规划 / 执行」双模型分工。"
+        ? (d.orch_planner === false
+          ? "已启用：规划器关闭，下一轮起由执行模型直接完成任务。"
+          : "已启用：下一轮起走「规划 / 执行」双模型分工。")
         : "已保存：回到原架构（下一轮起）。")
         + (warns ? " " + warns : ""),
         warns ? "info" : "ok");
@@ -15173,6 +15886,7 @@ async function saveSettings(){
         if(ow){ warnings.push("多机器人：" + ow); }
         orchBaseline = {
           arch: $("#sOrchOn").checked,
+          plannerOn: $("#sOrchPlanner").checked,
           verify: $("#sOrchVerify").checked,
           planner: orchPick.planner || "",
           worker: orchPick.worker || ""
@@ -16863,6 +17577,10 @@ boot().then(()=>{
       ]
     });
   }
+
+  // 删除按钮的点击委托在**前一个 script** 里，函数却定义在这个 IIFE 内。
+  // 不挂到 window 上，点击时就是 ReferenceError，看起来像"按钮没反应"。
+  window.askDeleteFile = askDeleteFile;
 
   async function deleteWorkspaceFile(path){
     try{

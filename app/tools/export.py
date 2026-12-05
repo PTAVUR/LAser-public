@@ -29,8 +29,9 @@ from typing import Any, Literal
 import pandas as pd
 from pydantic import BaseModel, Field
 
+from ..output_layout import OutputNameError, output_path, safe_stem
 from ..registry import Tool, ToolContext
-from ..sandbox import SandboxError, claim_path
+from ..sandbox import SandboxError
 from ..schemas import ToolResult
 from ._columns import display_frame
 
@@ -49,33 +50,21 @@ def _stamp() -> str:
     return f"{_dt.datetime.now():%Y-%m-%d %H:%M}"
 
 
-_MOUNT_RE = re.compile(r"^(data|output|runs)\d*$")
-
-
 def _out_path(ctx: ToolContext, filename: str, default: str, suffix: str) -> Path:
-    """决定导出文件落在哪。
+    """决定导出文件落在哪个分类目录。
 
-    两种写法都认：
-    · `会员明细.xlsx`（裸文件名）→ 落在本轮产物目录（`output/<run_id>/`）；
-    · `output2/会员明细.xlsx`（带挂载点）→ 按挂载点写。
-
-    为什么不是一律拼到本轮目录：用户挂了多个写区，本来就是为了把不同类型的产出
-    分开放（报表放 D 盘、原始数据放 E 盘）。模型照着 `list_dir` 看到的名字写
-    `output2/x.xlsx`，就该真的落到第二个写区，而不是被压成
-    `output2x.xlsx` 塞进本轮目录 —— 那既不是它要的，也没法预判。
+    默认按产物类型分：docs/word、docs/pptx、docs/pdf、data/excel、data/csv…
+    `filename` 里可以带子目录（如 `docs/pptx/季度汇报/主稿.pptx`），但仍必须
+    遵守 output_layout 的命名规则，不能绝对路径/`..`/Windows 保留名。
+    `output2/...` 这种显式挂载点会落到第二个写区，同时保留分类子目录。
     """
     name = (filename or "").strip() or default
-    if not name.lower().endswith(suffix):
-        name += suffix
-    raw = name.replace("\\", "/").lstrip("./")
-    head, _, rest = raw.partition("/")
-    if rest and _MOUNT_RE.match(head):
-        target = ctx.sandbox.resolve_write(raw)
-        # 占名再写：同轮里已有同名文件就改存 xxx_2.ext，绝不静默覆盖
-        # （2026-11-23 实测：两个步骤都用默认名时，前一份产物会无声消失）
-        return claim_path(target.parent, target.name)
-    out = ctx.artifacts_dir / ctx.sandbox.safe_name(raw)
-    return claim_path(out.parent, out.name)
+    try:
+        return output_path(ctx, name, suffix=suffix, claim=True)
+    except OutputNameError as e:
+        raise SandboxError(str(e), code="BAD_ARGS") from e
+    except SandboxError:
+        raise
 
 
 def _load_frame(ctx: ToolContext, source: str) -> pd.DataFrame:
@@ -495,6 +484,30 @@ def _pdf(ctx: ToolContext, args: ExportDocArgs, frames):
     return pdf
 
 
+def _pdf_via_libreoffice(ctx: ToolContext, args: ExportDocArgs,
+                         frames, out: Path) -> bool:
+    """用 LibreOffice 把同一份 docx 转成 PDF；失败返回 False 让调用方回退。"""
+    import shutil
+    import tempfile
+
+    tmp = Path(tempfile.mkdtemp(prefix="laser-doc-"))
+    try:
+        doc = _docx(ctx, args, frames)
+        src = tmp / "document.docx"
+        doc.save(str(src))
+        from ..libreoffice import to_pdf
+
+        pdf = to_pdf(src)
+        if not pdf.is_file() or pdf.stat().st_size < 1000:
+            return False
+        shutil.copyfile(pdf, out)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def _export_document(
     ctx: ToolContext,
     format: str = "docx",
@@ -524,17 +537,25 @@ def _export_document(
                           error="正文和表格都为空，文档里没有内容")
 
     frames, warnings, notes = _tables_for_doc(ctx, args.tables)
-    default_name = (args.title.strip()[:24] or "报告") + (".pdf" if args.format == "pdf" else ".docx")
+    default_name = safe_stem(args.title, "报告", 24) + (
+        ".pdf" if args.format == "pdf" else ".docx")
     try:
         out = _out_path(ctx, args.filename, default_name,
                         ".pdf" if args.format == "pdf" else ".docx")
     except SandboxError as e:
         return ToolResult(ok=False, error_code=e.code, error=str(e))
 
+    renderer = "python-docx" if args.format != "pdf" else "fpdf2"
     try:
         if args.format == "pdf":
-            pdf = _pdf(ctx, args, frames)
-            pdf.output(str(out))
+            # 文档任务统一优先 LibreOffice：先做一份真实 docx，再让
+            # LibreOffice 转 PDF，排版/分页/表格与在 Word 里打开一致。
+            # 没装 LibreOffice 时才退回 fpdf2。
+            if _pdf_via_libreoffice(ctx, args, frames, out):
+                renderer = "libreoffice-kit"
+            else:
+                pdf = _pdf(ctx, args, frames)
+                pdf.output(str(out))
         else:
             doc = _docx(ctx, args, frames)
             doc.save(str(out))
@@ -561,6 +582,7 @@ def _export_document(
         ok=True,
         data={"artifact": out.name, "format": args.format, "bytes": size,
               "tables": len(frames), "from_step": args.from_step,
+              "renderer": renderer,
               "content_chars": len(str(args.content or ""))},
         summary=summary,
         warnings=warnings,

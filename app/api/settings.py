@@ -647,6 +647,10 @@ def save_orchestrator(payload: dict):
     if arch is not None and str(arch).strip().lower() not in ("classic", "orchestrator"):
         raise HTTPException(400, "agent_arch 只能是 classic 或 orchestrator")
     arch_val = (CONFIG.agent_arch if arch is None else str(arch).strip().lower())
+    planner_enabled = (CONFIG.orch_planner if "orch_planner" not in payload
+                       else payload.get("orch_planner"))
+    if not isinstance(planner_enabled, bool):
+        raise HTTPException(400, "orch_planner 必须是布尔值")
     planner = (CONFIG.orch_planner_model if "orch_planner_model" not in payload
                else str(payload.get("orch_planner_model") or "").strip())
     worker = (CONFIG.orch_worker_model if "orch_worker_model" not in payload
@@ -655,7 +659,9 @@ def save_orchestrator(payload: dict):
     warnings: list[dict] = []
     if arch_val == "orchestrator" and not CONFIG.mock:
         try:
-            check = validate_orchestrator(CONFIG, planner, worker, probe=True)
+            check = validate_orchestrator(
+                CONFIG, planner, worker, probe=True,
+                planner_enabled=planner_enabled)
         except Exception as e:  # noqa: BLE001 —— 预检自己坏了也要给用户一句话
             log.exc("orchestrator/config", e, note="模型预检异常")
             raise HTTPException(500, f"模型预检失败：{type(e).__name__}: {e}") from e
@@ -668,6 +674,7 @@ def save_orchestrator(payload: dict):
     try:
         apply_orch_settings(
             agent_arch=None if arch is None else arch_val,
+            orch_planner=None if "orch_planner" not in payload else planner_enabled,
             orch_verify=payload.get("orch_verify"),
             orch_planner_model=(None if "orch_planner_model" not in payload
                                 else planner),

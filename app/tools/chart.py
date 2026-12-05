@@ -8,14 +8,21 @@
 from __future__ import annotations
 
 import re
+import threading
 from typing import Literal
 
 import pandas as pd
 from pydantic import BaseModel, Field
 
+from ..output_layout import OutputNameError, output_path
 from ..registry import Tool, ToolContext
+from ..sandbox import SandboxError
 from ..schemas import ToolResult
 from ._columns import resolve_column
+
+# 并行画图时“扫描编号 + 占名”必须是一个整体，否则多个线程会同时选中
+# chart_1，只能靠 claim_path 退化成 chart_1_2；加锁后编号连续。
+_CHART_LOCK = threading.Lock()
 
 PALETTE = [
     "#378ADD", "#1D9E75", "#D85A30", "#7F77DD", "#BA7517",
@@ -311,33 +318,31 @@ def _make_chart(
     # ok=True —— 用户看到的是"报告里少了几张图"，找不到任何报错。
     # 所以改成**先占名再写**：`open(..., "x")` 是 O_CREAT|O_EXCL（原子），
     # 抢到哪个编号用哪个，抢不到就 +1 重试。
-    used = []
-    for f in ctx.artifacts_dir.glob("chart_*.svg"):
-        m = re.match(r"chart_(\d+)\.svg$", f.name)
-        if m:
-            used.append(int(m.group(1)))
-    no = max(used, default=0) + 1
-    for _ in range(200):
-        name = f"chart_{no}.svg"
-        target = ctx.artifacts_dir / name
-        try:
-            fh = open(target, "x", encoding="utf-8")
-        except FileExistsError:
-            no += 1                     # 别的线程刚抢走这个编号，换下一个
-            continue
-        try:
-            with fh:
-                fh.write(svg)
-        except Exception:
+    try:
+        # 图表统一放 output/images/，和报告 HTML 分开。沿用 chart_1.svg、
+        # chart_2.svg 的编号（旧计划和提示词都这么引用）；claim=True 保证
+        # 并发同时画图也不会互相覆盖。
+        with _CHART_LOCK:
             try:
-                target.unlink(missing_ok=True)   # 写了一半：别留个空图冒充成功
-            except OSError:
-                pass
-            raise
-        break
-    else:
-        return ToolResult(ok=False, error_code="TOO_MANY_FILES",
-                          error="图太多，编号试了 200 次都被占用")
+                images_dir = ctx.sandbox.resolve_write("images")
+                used = [int(m.group(1)) for p in images_dir.glob("chart_*.svg")
+                        if (m := re.match(r"chart_(\d+)\.svg$", p.name))]
+            except Exception:  # noqa: BLE001
+                used = []
+            no = max(used, default=0) + 1
+            target = output_path(ctx, f"chart_{no}.svg", claim=True)
+    except (OutputNameError, SandboxError) as e:
+        return ToolResult(ok=False, error_code=getattr(e, "code", "BAD_ARGS"),
+                          error=str(e))
+    name = target.name
+    try:
+        target.write_text(svg, encoding="utf-8")
+    except Exception:
+        try:
+            target.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
     warnings = []
     notes: list[str] = []          # 只给人看，不触发重规划
@@ -352,7 +357,7 @@ def _make_chart(
         summary=f"生成{kind_cn}：{title}（{len(values)} 个类目）",
         warnings=warnings,
         notes=notes,
-        artifacts=[ctx.sandbox.rel(ctx.artifacts_dir / name)],
+        artifacts=[ctx.sandbox.rel(target)],
     )
 
 

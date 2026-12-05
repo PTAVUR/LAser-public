@@ -16,6 +16,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field
 
+from ..output_layout import OutputNameError, output_path
 from ..registry import Tool, ToolContext, read_csv_smart
 from ..sandbox import SandboxError
 from ..schemas import ToolResult
@@ -89,7 +90,9 @@ def _list_dir(ctx: ToolContext, path: str = ".") -> ToolResult:
         detail: dict[str, dict] = {}
         warnings: list[str] = []
         for m in full_mounts:
-            entries = _entries(Path(m["path"]))
+            root = Path(m["path"])
+            entries = [e for e in _entries(root)
+                       if not sb.sensitive_reason(root / e["name"])]
             files = [e["name"] for e in entries if e["type"] == "file"]
             dirs = [e["name"] for e in entries if e["type"] == "dir"]
             detail[m["name"]] = {"entries": entries, "files": len(files), "dirs": len(dirs)}
@@ -117,7 +120,8 @@ def _list_dir(ctx: ToolContext, path: str = ".") -> ToolResult:
     if not d.is_dir():
         return ToolResult(ok=False, error_code="NOT_A_DIR", error=f"不是目录：{path}")
 
-    entries = _entries(d)
+    entries = [e for e in _entries(d)
+               if not sb.sensitive_reason(d / e["name"])]
     files = [e["name"] for e in entries if e["type"] == "file"]
     return ToolResult(
         ok=True,
@@ -312,6 +316,7 @@ def _search_files(ctx: ToolContext, pattern: str = "*", keyword: str = "",
             if not d.startswith(".") and d != "__pycache__"
             and not os.path.islink(os.path.join(dirpath, d))
             and not is_junction(os.path.join(dirpath, d))
+            and not sb.sensitive_reason(Path(dirpath) / d)
         ]
         if len(Path(dirpath).relative_to(root).parts) >= 4:
             dirnames[:] = []
@@ -488,8 +493,14 @@ def _write_file(
             ok=False, error_code="EMPTY_CONTENT",
             error="文件内容是空的：要么在 content 里写正文，要么用 from_step 指定某一步的结果",
         )
-    # 相对路径会被补全到写区；写读区或程序文件会直接被沙箱拒绝
-    target = ctx.sandbox.resolve_write(path)
+    # 相对路径按扩展名落到 output/docs/text、output/code 等分类目录；
+    # 显式 output2/ 仍写第二个写区。绝对路径/.. 由规则拒绝。
+    try:
+        target = output_path(ctx, path)
+    except OutputNameError as e:
+        return ToolResult(ok=False, error_code="BAD_ARGS", error=str(e))
+    except SandboxError as e:
+        return ToolResult(ok=False, error_code=e.code, error=str(e))
     rel = ctx.sandbox.rel(target)
 
     # 内容一模一样就别问、也别重写（2026-10-31 实测）：

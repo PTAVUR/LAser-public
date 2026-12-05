@@ -44,6 +44,12 @@ Pillow==13.0.0
 python-dotenv==1.2.4
 pywebview==6.2.1
 python-docx==1.2.0
+# 生成 .pptx（工具箱的 tool_make 允许 import pptx）
+python-pptx==1.0.2
+# LibreOffice 转出的 PDF → 逐页 PNG（PPT/Word/Excel 预览）
+# pypdfium2 是 PDFium 的 Python 绑定；PDFium 为 BSD-3-Clause，pypdfium2 为
+# Apache-2.0/BSD-3-Clause，随包分发时附 LICENSE 即可
+pypdfium2==5.15.2
 fpdf2==2.8.9
 edge-tts==7.3.1
 # .ncm 解密（AES-128-ECB）；只有私有格式那一块用得上

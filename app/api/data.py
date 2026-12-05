@@ -537,7 +537,11 @@ def list_output_files(limit: int = 40):
     # 先收齐（上限 _SCAN_MAX）再按时间排序，最后才截到 200：
     # 边收边截会让"最新的成品"取决于文件系统遍历顺序。
     out.sort(key=lambda x: x["mtime"], reverse=True)
+    # total 是扫描到的真实成品总数：左侧标题不能拿 files 的长度当总数，
+    # 否则超过 40 个之后永远卡在“成品 · 40”，按刷新也不会变。
     return {"files": out[: max(1, min(limit, 200))],
+            "total": len(out),
+            "truncated": len(out) >= _SCAN_MAX,
             "dirs": [str(d) for d in CONFIG.write_dirs]}
 
 

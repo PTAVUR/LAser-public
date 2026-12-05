@@ -76,7 +76,7 @@ node --check mobile\android\app\src\main\assets\local_chat.js
 .\.venv\Scripts\python.exe -u scripts\selftest.py
 ```
 
-当前作者环境自测：**344/344 通过**。干净环境依赖：
+当前作者环境自测：**356/356 通过**。干净环境依赖：
 
 - Python 依赖见 `requirements.txt`。
 - 可选：`ffmpeg`/`ffprobe`（媒体转码）、Node（部分插件）。
@@ -93,12 +93,12 @@ node --check mobile\android\app\src\main\assets\local_chat.js
 
 `release/` 和 `LAser.exe` 应继续被 `.gitignore` 忽略；只把二进制作为 Release 资产上传。
 
-当前本次构建（2026-12-04，作者环境）：
+以下为 v0.1.4 的构建校验值（打 v0.2.0 包后替换）：
 
 | 产物 | SHA256 |
 |---|---|
-| `LAser.exe` | `E32F4ED8F23070778E8285AF68B16DE19F6E416A2F73B9E84A5928D2843E5D00` |
-| `release/LAser-win64.zip` | `37F4072C9F5D7492DA345C6BFB178BAA68E46BF07628782D56A67BDA2829F3AD` |
+| `LAser.exe` | `B8803E33374B3F42ECA39121A0475B08C79DCB69573F79E6AA632461B649B568` |
+| `release/LAser-win64.zip` | `459050F4B61BA78B077E235B46CE8F89C4F7521462E44AFB500803FAFCE941F4` |
 
 `LAser.exe --selftest` 已通过；release zip 的 `.env` 三个 Key 字段均为空。
 这些二进制不进 Git，只作为 GitHub Release 资产。

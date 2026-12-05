@@ -12,7 +12,7 @@ import contextvars
 import secrets
 import time
 
-from .config import CONFIG
+from .config import BASE_DIR, CONFIG, RESOURCE_DIR
 from .conversation import ConversationStore
 from .runtime import RunSession
 from .sandbox import Sandbox
@@ -46,7 +46,8 @@ REQUEST_REMOTE: contextvars.ContextVar[bool] = contextvars.ContextVar(
 
 def build_sandbox() -> Sandbox:
     """读区/写区可能在运行中被改过，所以沙箱不写死，按当前配置重建。"""
-    return Sandbox(CONFIG.read_dirs, CONFIG.write_dirs, CONFIG.runs_dir)
+    return Sandbox(CONFIG.read_dirs, CONFIG.write_dirs, CONFIG.runs_dir,
+                   own_roots=(BASE_DIR, RESOURCE_DIR))
 
 
 def live_run(cid: str) -> dict | None:

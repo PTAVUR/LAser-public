@@ -757,6 +757,9 @@ class Config:
     # 注意：这是**架构开关**不是凭据开关 —— 执行模型就是「从 AI 的凭据」那一栏，
     # 不再单独引第三套 Key，避免出现两处配置指哪个都说不清的场面。
     agent_arch: str = (os.getenv("AGENT_ARCH") or "classic").strip().lower() or "classic"
+    # 是否启用规划器。关掉后不调用独立规划模型，直接用执行模型完成整个任务
+    # （仍然走执行侧的模型/工具循环，只是不再有「规划 → 执行 → 复核」分工）。
+    orch_planner: bool = (os.getenv("ORCH_PLANNER") or "1").strip() in ("1", "true", "yes")
     # 跑完之后要不要让规划模型复核一遍结果（Antigravity 的 "planner steps back in"）。
     # 每轮至多多两次规划模型调用（复核一次 + 补步后不再复核）；离线模式自动跳过。
     orch_verify: bool = (os.getenv("ORCH_VERIFY") or "1").strip() in ("1", "true", "yes")
@@ -1200,6 +1203,7 @@ class Config:
             # 多机器人（2026-11-22）：架构开关 + 复核开关。配对里的"执行模型"
             # 就是上面的 sub_effective_model，前端直接拿这两个字段拼说明。
             "agent_arch": self.agent_arch,
+            "orch_planner": self.orch_planner,
             "orch_verify": self.orch_verify,
             "orch_planner_model": self.orch_planner_model,
             "orch_worker_model": self.orch_worker_model,
@@ -1315,6 +1319,19 @@ def _protected_workspace_roots() -> tuple[Path, ...]:
         "workspace/runs", "workspace/conversations", "workspace/formats",
         "workspace/fix_history",
     ))
+
+
+def _private_workspace_roots() -> tuple[Path, ...]:
+    """即使程序目录整体可读，也仍然不对模型开放的内部目录。
+
+    程序代码、技能、插件、文档要能被 AI 读到（修 bug、查规则、读自己的产物）；
+    运行记录、聊天记录、格式转换缓存和插件私有数据不同，它们可能包含用户隐私
+    或第三方凭据，不能因为"读自己的文件"就一起放行。
+    """
+    workspace = Path(getattr(CONFIG, "workspace", BASE_DIR / "workspace"))
+    return (BASE_DIR / ".plugin-data", workspace / "runs",
+            workspace / "conversations", workspace / "formats",
+            workspace / "fix_history")
 
 
 # `.env` 的读改写必须串行：HTTP 线程池（保存设置/工作区/技能）和**运行线程**
@@ -1748,6 +1765,7 @@ def apply_parallel_settings(parallel: bool | None = None,
 
 
 def apply_orch_settings(agent_arch: str | None = None,
+                        orch_planner: bool | None = None,
                         orch_verify: bool | None = None,
                         orch_planner_model: str | None = None,
                         orch_worker_model: str | None = None) -> None:
@@ -1766,6 +1784,9 @@ def apply_orch_settings(agent_arch: str | None = None,
             raise ValueError("AGENT_ARCH 只能是 classic 或 orchestrator")
         updates["AGENT_ARCH"] = arch
         attrs["agent_arch"] = arch
+    if orch_planner is not None:
+        updates["ORCH_PLANNER"] = "1" if orch_planner else "0"
+        attrs["orch_planner"] = bool(orch_planner)
     if orch_verify is not None:
         updates["ORCH_VERIFY"] = "1" if orch_verify else "0"
         attrs["orch_verify"] = bool(orch_verify)

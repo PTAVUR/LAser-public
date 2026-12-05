@@ -15,6 +15,7 @@ AGG_LABEL = {"sum": "合计", "mean": "均值", "median": "中位数",
 KIND_ASK = {
     ".html": "出一份网页报告",
     ".docx": "导出一份 Word 文档",
+    ".pptx": "生成一份 PowerPoint 演示文稿",
     ".pdf": "导出一份 PDF",
     ".xlsx": "导出一份 Excel",
     ".csv": "导出一份 CSV",

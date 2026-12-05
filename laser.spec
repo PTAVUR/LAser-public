@@ -39,6 +39,14 @@ hiddenimports += collect_submodules("aiohttp")
 # 生成工具（toolsmith）允许 import PIL；那类代码是运行时从 skills/ 加载的，
 # 静态分析看不到，不收集的话打包版一用图片工具就 ModuleNotFoundError。
 hiddenimports += collect_submodules("PIL")
+# 生成工具允许 import pptx（python-pptx）；打包后按需从 skills/ 加载，
+# 静态分析看不到。它自带默认模板，数据文件也要一起收。
+hiddenimports += collect_submodules("pptx")
+# 文档预览：LibreOffice 是外部程序，但 PDF 逐页渲染是进程内的 pypdfium2。
+# 这两个 import 在函数里/运行时才走到，静态分析容易漏；漏了打包版预览会直接空白。
+hiddenimports += collect_submodules("pypdfium2")
+hiddenimports += collect_submodules("pypdfium2_raw")
+hiddenimports += ["app.libreoffice", "app.slide_render"]
 hiddenimports += [
     # 技能模块是运行时从 skills/ 里动态加载的，它 `from app import toolsmith` 这一句
     # PyInstaller 静态分析看不见 —— 不写进来，打包后工具箱子技能会整块"模块加载失败"。
@@ -72,6 +80,8 @@ hiddenimports += [
     "app.ncm",
     "Crypto.Cipher.AES",
     "docx",
+    "pptx",
+    "xlsxwriter",
     "fpdf",
     "openpyxl",
     "xlrd",
@@ -100,9 +110,6 @@ for _doc in ("ORCHESTRATOR.md", "REMOTE.md", "TAILSCALE.md"):
         datas.append((_doc_path, "docs"))
 if os.path.isfile(os.path.join(SPECPATH, "LICENSE")):
     datas.append(("LICENSE", "."))
-# 公开仓库的 NOTICE.md 包含启动音频的权利说明；随 exe 一起带。
-if os.path.isfile(os.path.join(SPECPATH, "NOTICE.md")):
-    datas.append(("NOTICE.md", "."))
 
 
 def _sensitive(name: str) -> bool:
@@ -205,6 +212,8 @@ if os.getenv("LASER_FIX_SRC") == "1":
 
 # python-docx 自带一个 default.docx 模板，不收集就会在 add_paragraph 时炸
 datas += collect_data_files("docx")
+# python-pptx 自带默认 .pptx 模板；不收集的话打包版生成 PPT 会缺模板。
+datas += collect_data_files("pptx")
 
 # 图标：由 scripts/make_icon.py 生成的多尺寸 ico
 ICON = os.path.join(SPECPATH, "assets", "icon.ico")

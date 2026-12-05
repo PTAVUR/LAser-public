@@ -14,8 +14,9 @@ from pathlib import Path
 import pandas as pd
 from pydantic import BaseModel, Field
 
+from ..output_layout import OutputNameError, output_path
 from ..registry import Tool, ToolContext
-from ..sandbox import SandboxError, claim_path
+from ..sandbox import SandboxError
 from ..schemas import ToolResult
 from .chart import _esc, _fmt
 
@@ -176,35 +177,54 @@ def _conclusion_from_steps(ctx: ToolContext, sids: list[str]) -> tuple[list[str]
     return lines, missing
 
 
-def _resolve_chart(artifacts_dir: Path, name: str) -> Path | None:
+def _resolve_chart(ctx: ToolContext, name: str) -> Path | None:
     """找出模型引用的那张图。
 
-    真实模型经常把上一步产出的相对路径整条抄过来（`output/<run>/chart_1.svg`），
-    也可能漏了 `.svg`、把分隔符写成反斜杠。只按原样找的话，
-    图表会被静默跳过 —— 报告里没图，用户以为是画图那一步坏了。
+    图表现在落在 `output/images/`（不再按 run 建目录），所以查找顺序是：
+    显式虚拟路径 → 旧版本轮目录 → 新的分类目录 → 步骤产物里的同名文件。
+    路径都由沙箱解析，绝对路径/UNC/`..` 不会被放行。
     """
     raw = str(name or "").strip().replace("\\", "/")
     if not raw:
         return None
-    # 只认 artifacts_dir 里的图：绝对路径/UNC/.. 会让模型读到区外文件
-    # （甚至先连 SMB 再报错）。保留原相对路径的语义，但最终必须落在 artifacts_dir。
-    if raw.startswith(("/", "//", "/?/")) or Path(raw).is_absolute() or ".." in Path(raw).parts:
-        raw = Path(raw).name
     base = Path(raw).name
-    root = artifacts_dir.resolve()
-    candidates = [
-        artifacts_dir / raw,
-        artifacts_dir / base,
-        artifacts_dir / f"{raw}.svg",
-        artifacts_dir / f"{base}.svg",
-    ]
+    candidates: list[Path] = []
+
+    def add(path: Path | None) -> None:
+        if path is not None and path not in candidates:
+            candidates.append(path)
+
+    # 1) 显式给了 output/…、绝对路径或步骤 id
+    try:
+        add(ctx.sandbox.resolve(raw, must_exist=True))
+    except Exception:  # noqa: BLE001
+        pass
+    # 2) 旧版按 run 建目录时留下的路径
+    for cand in (ctx.artifacts_dir / raw, ctx.artifacts_dir / base,
+                 ctx.artifacts_dir / f"{base}.svg"):
+        add(cand)
+    # 3) 新的分类目录
+    for sub in ("images", "docs/html", "other"):
+        try:
+            root = ctx.sandbox.resolve_write(sub)
+        except Exception:  # noqa: BLE001
+            continue
+        for cand in (root / base, root / f"{base}.svg", root / raw):
+            add(cand)
+    # 4) 本步骤产物清单里同名的图片（模型只给 `s3` 或裸文件名时）
+    for paths in (ctx.step_artifacts or {}).values():
+        for rel in paths or []:
+            if Path(str(rel).replace("\\", "/")).name == base:
+                try:
+                    add(ctx.sandbox.resolve(str(rel), must_exist=True))
+                except Exception:  # noqa: BLE001
+                    continue
     for p in candidates:
         try:
-            rp = p.resolve()
-            rp.relative_to(root)
-            if rp.is_file():
-                return rp
-        except (OSError, ValueError):
+            if p.is_file() and p.suffix.lower() in (
+                    ".svg", ".png", ".jpg", ".jpeg", ".gif", ".webp"):
+                return p.resolve()
+        except OSError:
             continue
     return None
 
@@ -219,7 +239,7 @@ def _charts_from_step(ctx: ToolContext, ref: str) -> list[Path]:
     """
     out: list[Path] = []
     for rel in ctx.step_artifacts.get(ref.strip(), []):
-        p = _resolve_chart(ctx.artifacts_dir, rel)
+        p = _resolve_chart(ctx, rel)
         if p is not None and p.suffix.lower() in (".svg", ".png", ".jpg", ".jpeg"):
             out.append(p)
     return out
@@ -276,7 +296,7 @@ def _render_report(
     chart_html = []
     missing_charts = []
     for name in charts:
-        p = _resolve_chart(ctx.artifacts_dir, name)
+        p = _resolve_chart(ctx, name)
         if p is not None:
             try:
                 chart_html.append(_chart_block(p))
@@ -350,9 +370,10 @@ def _render_report(
     # 占名再写：同一轮里已经有 report.html 时改存 report_2.html，
     # 而不是把上一份报告无声覆盖掉（2026-11-23，与 make_chart 同一个问题）。
     try:
-        out = claim_path(ctx.artifacts_dir, name)
-    except SandboxError as e:
-        return ToolResult(ok=False, error_code=e.code, error=str(e))
+        out = output_path(ctx, name, suffix=".html", claim=True)
+    except (OutputNameError, SandboxError) as e:
+        return ToolResult(ok=False, error_code=getattr(e, "code", "BAD_ARGS"),
+                          error=str(e))
     name = out.name
     out.write_text(html, encoding="utf-8")
 

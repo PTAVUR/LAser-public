@@ -50,9 +50,21 @@ def _inside(child: Path, parent: Path) -> bool:
     文件都判不进去；`D:\\data` 也会误判 `D:\\data2`。统一 realpath +
     commonpath，跨盘符/坏路径失败关闭。
     """
+    def _real(raw) -> str:
+        """realpath 失败（并发新建目录/文件时 Windows 偶发）就退回 abspath。
+
+        不能直接 return False：那样会把“路径正在被另一个线程创建”误判成
+        越界/只读，表现为并行画 6 张图偶发 2~3 张写不进去。abspath 仍然
+        不会跟随 `..` 走出根目录，安全边界由后面的 commonpath 兜住。
+        """
+        try:
+            return os.path.realpath(os.fspath(raw))
+        except OSError:
+            return os.path.abspath(os.fspath(raw))
+
     try:
-        c = os.path.normcase(os.path.realpath(os.fspath(child)))
-        p = os.path.normcase(os.path.realpath(os.fspath(parent)))
+        c = os.path.normcase(_real(child))
+        p = os.path.normcase(_real(parent))
         return os.path.commonpath([c, p]) == p
     except (OSError, ValueError, TypeError):
         return False
@@ -131,9 +143,14 @@ def claim_path(folder: Path, name: str, limit: int = 200) -> Path:
 
 
 class Sandbox:
-    def __init__(self, read_dirs, write_dirs, runs_dir: Path | None = None):
+    def __init__(self, read_dirs, write_dirs, runs_dir: Path | None = None,
+                 own_roots=None):
         self.read_roots = _as_paths(read_dirs)
         self.write_roots = _as_paths(write_dirs)
+        # 程序自己的目录（源码 / 技能 / 插件 / 文档 / workspace）默认只读开放。
+        # 它不占用户读区名额，也不参与“读区写区重叠”的原件保护 —— 否则
+        # workspace/output 会被 BASE_DIR 包住，正常写产物都会被当成改原件。
+        self.own_roots = _as_paths(own_roots)
         if not self.read_roots or not self.write_roots:
             raise SandboxError("读区和写区都至少要有一个目录", code="BAD_ARGS")
 
@@ -155,6 +172,11 @@ class Sandbox:
             self._mounts.append({"name": name, "root": root, "mode": "可写"})
         self._by_name = {m["name"]: m for m in self._mounts}
         self._by_name[RUNS_MOUNT] = {"name": RUNS_MOUNT, "root": self.runs_root, "mode": "内部"}
+        for name, root in zip(mount_names("program", len(self.own_roots)),
+                              self.own_roots, strict=True):
+            mount = {"name": name, "root": root, "mode": "只读"}
+            self._mounts.append(mount)
+            self._by_name[name] = mount
 
         for d in (*self.read_roots, *self.write_roots, self.runs_root):
             try:
@@ -198,13 +220,15 @@ class Sandbox:
         """
         try:
             from .config import (BASE_DIR, CONFIG, ENV_PATH, LOG_PATH,
-                                 _protected_workspace_roots)
+                                 _private_workspace_roots)
 
             name = Path(candidate).name.lower()
             parts = {p.lower() for p in Path(candidate).parts}
             # 文件名本身就是凭据/配置：读区指到程序目录、用户自己拷一份
             # 到 data/、或换成 `.env.bak` 都不能放行。
-            if (name == ".env" or name.startswith(".env.")
+            if name in {".env.example", ".env.sample", ".env.template"}:
+                pass
+            elif (name == ".env" or name.startswith(".env.")
                     or name == "models.json" or name.startswith("models.json.")
                     or name == "laser.log" or name.startswith("laser.log.")):
                 return "系统配置/日志文件不对模型或远程文件接口开放。"
@@ -234,11 +258,15 @@ class Sandbox:
             ))
             if any(_inside(candidate, p) for p in files):
                 return "系统配置/日志文件不对模型或远程文件接口开放。"
-            if any(_inside(candidate, p) for p in _protected_workspace_roots()):
-                return "工作区内部记录/程序代码不对模型或远程文件接口开放。"
+            if any(_inside(candidate, p) for p in _private_workspace_roots()):
+                return "工作区内部记录不对模型或远程文件接口开放。"
         except Exception:  # noqa: BLE001 —— 校验不了就失败关闭，不能放行
             return "系统敏感路径校验失败，拒绝访问。"
         return ""
+
+    def sensitive_reason(self, path: str | Path) -> str:
+        """列目录/搜索用：只判断，不抛异常；命中敏感路径时返回原因。"""
+        return self._sensitive_reason(Path(path))
 
     def resolve(self, path: str, must_exist: bool = False, mode: str = READ) -> Path:
         candidate = self._to_absolute(path, mode)
@@ -468,8 +496,10 @@ class Sandbox:
             return False
         if mode == WRITE:
             return any(_inside(candidate, r) for r in self.write_roots)
-        # 读：两个区都允许（产物要能被读回来做二次加工）
-        return any(_inside(candidate, r) for r in (*self.read_roots, *self.write_roots))
+        # 读：两个区 + 程序自己的目录都允许（产物要能读回来二次加工，
+        # 程序代码/技能/文档也要能被 AI 查到）。
+        return any(_inside(candidate, r)
+                   for r in (*self.read_roots, *self.write_roots, *self.own_roots))
 
     def _to_absolute(self, path: str, mode: str = READ) -> Path:
         if path is None or str(path).strip() == "":

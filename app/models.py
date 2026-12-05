@@ -171,6 +171,7 @@ def _normalize_item(raw: dict, cfg) -> dict:
         "source": _clean(item.get("source"), 80),
         # 这条模型的实际上下文窗口。0 = 不知道，交给内置名表/兜底去推。
         "context_window": clamp_window(item.get("context_window")),
+        "manual": bool(item.get("manual", False)),
         "provider_id": pid,
         "provider_name": _clean(item.get("provider_name"), 80) or _provider_name(base),
         "provider_order": porder,
@@ -456,6 +457,7 @@ def _public_item(it: dict, cfg) -> dict:
         "key_masked": mask_key(key) if key else "",
         "is_plugin": str(it["base_url"]).startswith("kernel://"),
         "source": it.get("source", ""),
+        "manual": bool(it.get("manual", False)),
         "context_window": it.get("context_window", 0),
         "context_window_effective": eff,
         "context_window_source": eff_src,
@@ -823,6 +825,167 @@ def _window_from_model_entry(entry: dict) -> int:
     return 0
 
 
+_MODEL_ID_KEYS = ("id", "model_id", "modelId", "slug", "model",
+                  "model_name", "modelName", "name")
+_MODEL_LIST_KEYS = (
+    "data", "models", "items", "result", "results", "list", "rows",
+    "records", "model_list", "modelList", "available_models",
+    "availableModels", "model_names", "modelNames", "model_ids", "modelIds",
+)
+_MODEL_META_KEYS = {
+    "object", "success", "error", "message", "total", "count", "limit",
+    "page", "next", "previous", "status", "code", "detail", "detail_msg",
+}
+
+
+def _clean_model_id(raw) -> str:
+    if not isinstance(raw, str):
+        return ""
+    mid = raw.strip().strip("\"'")
+    if not mid or len(mid) > 200:
+        return ""
+    if mid.lower() in {"none", "null", "undefined", "true", "false"}:
+        return ""
+    return mid
+
+
+def _entry_model_id(entry, depth: int = 0) -> str:
+    """从一个模型条目里取注册名；兼容 id/model/name/slug 等字段。"""
+    if isinstance(entry, str):
+        return _clean_model_id(entry)
+    if not isinstance(entry, dict) or depth > 2:
+        return ""
+    for key in _MODEL_ID_KEYS:
+        if key not in entry:
+            continue
+        value = entry.get(key)
+        if isinstance(value, str):
+            mid = _clean_model_id(value)
+            if mid:
+                return mid
+        elif isinstance(value, dict):
+            mid = _entry_model_id(value, depth + 1)
+            if mid:
+                return mid
+    return ""
+
+
+def _collect_model_pairs(node, out: list[tuple[str, int]], depth: int = 0) -> None:
+    """把各种非标准 `/models` JSON 形状统一成 (模型名, 上下文窗口)。
+
+    除了标准 `{"data": [{"id": ...}]}`，还认：
+      - 根直接是数组；
+      - data / models / items / result / rows 等常见容器；
+      - 容器里再套一层 data/models；
+      - `{"models": {"qwen-plus": {...}}}` 这种 id->元数据映射；
+      - 单个模型对象、纯字符串列表、逗号/换行分隔的模型名。
+    只做有限层级递归，避免恶意大对象把探测拖死。
+    """
+    if depth > 4 or len(out) >= 10000:
+        return
+    if isinstance(node, str):
+        for part in re.split(r"[,;\n\r]+", node):
+            mid = _clean_model_id(part)
+            if mid:
+                out.append((mid, 0))
+        return
+    if isinstance(node, list):
+        for item in node:
+            _collect_model_pairs(item, out, depth + 1)
+        return
+    if not isinstance(node, dict):
+        return
+
+    # 先找常见容器。只要某个容器给出了模型，就不再把这个对象本身
+    # 当成模型/映射，避免把 "object": "list" 之类的元数据误识别成模型。
+    found_container = False
+    for key in _MODEL_LIST_KEYS:
+        if key not in node:
+            continue
+        before = len(out)
+        value = node.get(key)
+        if isinstance(value, (list, dict, str)):
+            _collect_model_pairs(value, out, depth + 1)
+        if len(out) > before:
+            found_container = True
+    if found_container:
+        return
+
+    # 单个模型对象：{"id": "qwen-plus", ...}
+    mid = _entry_model_id(node)
+    if mid:
+        out.append((mid, _window_from_model_entry(node)))
+        return
+
+    # id -> 元数据映射：{"qwen-plus": {"context_length": ...}}
+    for key, value in node.items():
+        if key.lower() in _MODEL_META_KEYS:
+            continue
+        key_id = _clean_model_id(key)
+        if not key_id:
+            continue
+        if isinstance(value, dict):
+            entry = dict(value)
+            entry.setdefault("id", key_id)
+            out.append((_entry_model_id(entry) or key_id,
+                        _window_from_model_entry(entry)))
+        elif isinstance(value, str):
+            out.append((key_id, 0))
+
+
+def _model_pairs_from_payload(payload) -> list[tuple[str, int]]:
+    out: list[tuple[str, int]] = []
+    _collect_model_pairs(payload, out)
+    return out
+
+
+def _model_endpoint_candidates(base: str) -> list[str]:
+    """从用户填的 base_url 推导可能提供模型列表的端点。
+
+    不同网关把 `/models` 放在不同层级：标准 OpenAI 在 `/v1/models`，
+    有的在根 `/models`，千问兼容模式可能在 `/compatible-mode/models`，
+    Ollama 在 `/api/tags`。按由近到远排列，找到就停。
+    """
+    base = (base or "").rstrip("/")
+    if not base:
+        return []
+    if base.endswith("/models"):
+        return [base]
+    urls: list[str] = []
+
+    def add(url: str) -> None:
+        url = (url or "").rstrip("/")
+        if url and url not in urls:
+            urls.append(url)
+
+    add(base + "/models")
+    if not base.endswith("/v1"):
+        add(base + "/v1/models")
+
+    parsed = urlparse(base)
+    if parsed.scheme and parsed.netloc:
+        root = f"{parsed.scheme}://{parsed.netloc}"
+        path = parsed.path.rstrip("/")
+        # 站点根目录的 `/models` 往往才是真正暴露模型列表的地方。
+        add(root + "/models")
+        add(root + "/v1/models")
+        # 千问这类网关常见 `/compatible-mode/v1`，模型列表可能在
+        # `/compatible-mode/models`。
+        for prefix in ("/compatible-mode", "/openai", "/api/v1", "/api"):
+            if path.startswith(prefix):
+                rest = path[len(prefix):]
+                add(root + prefix + "/models")
+                add(root + prefix + "/v1/models")
+                if rest:
+                    add(root + rest + "/models")
+                    if not rest.endswith("/v1"):
+                        add(root + rest + "/v1/models")
+        add(root + "/api/models")
+        add(root + "/api/v1/models")
+        add(root + "/api/tags")          # Ollama
+    return urls[:10]
+
+
 def probe_models_info(base_url: str, api_key: str = "") -> list[dict]:
     """探测 OpenAI 兼容网关的 `/models`，返回注册名 + 上下文窗口。
 
@@ -840,12 +1003,7 @@ def probe_models_info(base_url: str, api_key: str = "") -> list[dict]:
     base = _clean(base_url, 300).rstrip("/")
     if not base:
         raise ModelError("请先填写网关地址")
-    if base.endswith("/models"):
-        urls = [base]
-    elif base.endswith("/v1"):
-        urls = [base + "/models"]
-    else:
-        urls = [base + "/models", base + "/v1/models"]
+    urls = _model_endpoint_candidates(base)
 
     headers = {"Accept": "application/json"}
     key = str(api_key or "").strip()
@@ -854,52 +1012,64 @@ def probe_models_info(base_url: str, api_key: str = "") -> list[dict]:
         if "azure.com" in base.lower():
             headers["api-key"] = key
 
-    last_404 = True
+    auth_error = ""
+    last_http_error = ""
+    saw_response = False
+    started = time.monotonic()
+    budget = 35.0
     try:
-        with httpx.Client(timeout=20.0, follow_redirects=True) as client:
+        with httpx.Client(timeout=10.0, follow_redirects=True) as client:
             for url in urls:
+                left = budget - (time.monotonic() - started)
+                if left <= 1:
+                    break
                 try:
-                    r = client.get(url, headers=headers)
+                    r = client.get(url, headers=headers, timeout=min(10.0, left))
                 except httpx.TimeoutException as e:
                     raise ModelError("连接网关超时，请检查地址和网络") from e
                 except httpx.HTTPError as e:
                     raise ModelError(f"连不上网关：{e}") from e
                 if r.status_code == 404:
                     continue
-                last_404 = False
+                saw_response = True
                 if r.status_code in (401, 403):
-                    raise ModelError(f"Key 无效或没有权限（HTTP {r.status_code}）")
+                    auth_error = f"Key 无效或没有权限（HTTP {r.status_code}）"
+                    continue
                 if r.status_code >= 400:
                     snippet = re.sub(r"\s+", " ", r.text or "").strip()[:180]
-                    raise ModelError(f"网关返回 HTTP {r.status_code}：{snippet or '无说明'}")
+                    last_http_error = f"网关返回 HTTP {r.status_code}：{snippet or '无说明'}"
+                    continue
                 try:
                     payload = r.json()
-                except ValueError as e:
-                    raise ModelError("网关返回的不是 JSON，可能不是 OpenAI 兼容接口") from e
-                raw = payload.get("data") if isinstance(payload, dict) else payload
-                if not isinstance(raw, list) and isinstance(payload, dict):
-                    raw = payload.get("models")
-                found: dict[str, int] = {}
-                for x in raw if isinstance(raw, list) else []:
-                    if isinstance(x, dict):
-                        mid = x.get("id")
-                        win = _window_from_model_entry(x)
-                    else:
-                        mid, win = x, 0
-                    if not isinstance(mid, str) or not mid.strip():
+                except ValueError:
+                    # 有些网关把模型名直接按纯文本/换行列表返回；不是 HTML 就试一下。
+                    body = (r.text or "").strip()
+                    if not body or "<html" in body[:500].lower():
                         continue
-                    mid = mid.strip()
-                    if win > found.get(mid, 0):
+                    payload = body
+                found: dict[str, int] = {}
+                for mid, win in _model_pairs_from_payload(payload):
+                    mid = _clean_model_id(mid)
+                    if not mid:
+                        continue
+                    if mid not in found or win > found[mid]:
                         found[mid] = win
+                if not found:
+                    # 这个 URL 是 200 但解析不到模型，继续试下一个候选 URL。
+                    continue
                 return [{"id": mid, "context_window": found[mid]}
                         for mid in sorted(found, key=lambda s: s.lower())]
     except ModelError:
         raise
     except Exception as e:  # noqa: BLE001 —— 探测失败要变成人话，不把栈甩给界面
         raise ModelError(f"探测模型失败：{e}") from e
-    if last_404:
-        raise ModelError("这个网关没有 /models 接口，无法自动探测模型")
-    raise ModelError("探测模型失败：网关没有返回模型列表")
+    if auth_error:
+        raise ModelError(auth_error)
+    if last_http_error:
+        raise ModelError(last_http_error)
+    if saw_response:
+        raise ModelError("网关返回了响应，但没有可识别的模型列表；可以手动填写模型名")
+    raise ModelError("这个网关没有 /models 接口，无法自动探测模型；可以手动填写模型名")
 
 
 def probe_models(base_url: str, api_key: str = "") -> list[str]:
@@ -907,23 +1077,55 @@ def probe_models(base_url: str, api_key: str = "") -> list[str]:
     return [x["id"] for x in probe_models_info(base_url, api_key)]
 
 
-def add_provider(cfg, name: str, base_url: str, api_key: str, models: list[str]) -> dict:
-    """添加提供商：先重新探测（保证注册名来自网关），再落库。
+def _validate_manual_model(cfg, base: str, key: str, mid: str) -> None:
+    """手动添加时用一次极短的聊天请求验证模型名/地址/Key。
 
-    **探测必须在全局锁外做**：`probe_models` 可能等 20 秒（网关慢/超时），
+    不走 `/models`，所以 Qwen 这类只有 chat 接口的网关也能添加。
+    """
+    from .llm import LLM, LLMError
+
+    tmp = replace(cfg, api_key=key, fallback_api_key="", base_url=base,
+                  model=mid, mock=False)
+    try:
+        LLM(tmp).ping(timeout=20, allow_empty=True)
+    except LLMError as e:
+        raise ModelError(f"模型 {mid} 验证失败：{e}") from e
+
+
+def add_provider(cfg, name: str, base_url: str, api_key: str,
+                 models: list[str], manual: bool = False) -> dict:
+    """添加提供商：能探测就探测；网关没有 `/models` 时允许手动模型名。
+
+    **网络探测必须在全局锁外做**：`probe_models` 可能等 20 秒（网关慢/超时），
     拿 `_LOCK` 等它会把另一个窗口的模型列表/切换一起卡死。
+
+    `manual=True` 时不再要求 `/models` 返回模型列表：逐个用 `/chat/completions`
+    做极小探活，验证通过才落库。这样不会把"只有聊天接口"的网关挡在门外。
     """
     base = _clean(base_url, 300)
+    if not base:
+        raise ModelError("请先填写网关地址")
     key = str(api_key or "").strip()
-    info = probe_models_info(base, key)
-    detected = {x["id"]: x.get("context_window", 0) for x in info}
-    picked = []
+    picked: list[str] = []
     for m in models or []:
         mid = str(m or "").strip()
-        if mid and mid in detected and mid not in picked:
+        if mid and mid not in picked:
             picked.append(mid)
-    if not picked:
-        raise ModelError("没有选择任何可用的模型")
+
+    detected: dict[str, int] = {}
+    if manual:
+        if not key:
+            raise ModelError("手动添加模型需要填写 API Key")
+        if not picked:
+            raise ModelError("请填写至少一个模型名")
+        for mid in picked:
+            _validate_manual_model(cfg, base, key, mid)
+    else:
+        info = probe_models_info(base, key)
+        detected = {x["id"]: x.get("context_window", 0) for x in info}
+        picked = [mid for mid in picked if mid in detected]
+        if not picked:
+            raise ModelError("没有选择任何可用的模型")
     with _LOCK:
         data = load(cfg)
         _repair_data(data)      # 老库先按当前生效提供商排好，再把新提供商放到最后
@@ -937,9 +1139,10 @@ def add_provider(cfg, name: str, base_url: str, api_key: str, models: list[str])
                 "base_url": base,
                 "model": mid,
                 "api_key": key,
-                "note": "",
+                "note": "手动添加（网关没有模型列表）" if manual else "",
                 "added": time.strftime("%Y-%m-%d"),
                 "context_window": detected.get(mid, 0),
+                "manual": bool(manual),
                 "provider_id": pid,
                 "provider_name": pname,
                 "provider_order": porder,
@@ -987,6 +1190,7 @@ def refresh_providers(cfg, provider_id: str = "") -> dict:
                 "base": group[0]["base_url"],
                 "key": group[0].get("api_key") or "",
                 "order": group[0]["provider_order"],
+                "manual": all(bool(x.get("manual")) for x in group),
             })
 
     refreshed: list[dict] = []
@@ -997,6 +1201,12 @@ def refresh_providers(cfg, provider_id: str = "") -> dict:
             refreshed.append({"id": target["id"], "name": target["name"],
                               "added": 0, "error": "",
                               "skipped": "插件模型由插件同步"})
+            continue
+        if target.get("manual"):
+            # 手动添加的提供商本来就没有 /models；自动刷新不要反复打它。
+            refreshed.append({"id": target["id"], "name": target["name"],
+                              "added": 0, "error": "",
+                              "skipped": "手动模型，跳过 /models 探测"})
             continue
         if not str(base).strip():
             refreshed.append({"id": target["id"], "name": target["name"],

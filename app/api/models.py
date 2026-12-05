@@ -86,6 +86,7 @@ def add_provider(payload: dict):
             str(body.get("base_url") or ""),
             str(body.get("api_key") or ""),
             [str(x) for x in (body.get("models") or [])],
+            manual=bool(body.get("manual")),
         )
     except ModelError as e:
         raise HTTPException(400, str(e)) from e

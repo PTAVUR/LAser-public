@@ -15,7 +15,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 
 from .. import log, media_preview, restore as restore_mod, state
-from ..config import CONFIG, snapshot_config
+from ..config import BASE_DIR, CONFIG, RESOURCE_DIR, snapshot_config
 from ..executor import _remember_turn, run_agent
 from ..model_check import OrchestratorConfigError
 from ..preview import preview_html
@@ -78,7 +78,8 @@ def _run_thread(session: RunSession, task: str, context: list[dict],
         #
         # 构造放在 try **里面**：read/write 都为空时它会抛（用户在设置里把目录删光了），
         # 落在外面的异常会让线程静默死掉、会话永远不 finish —— 正是本函数要兜住的那类。
-        sandbox = Sandbox(cfg.read_dirs, cfg.write_dirs, cfg.runs_dir)
+        sandbox = Sandbox(cfg.read_dirs, cfg.write_dirs, cfg.runs_dir,
+                          own_roots=(BASE_DIR, RESOURCE_DIR))
         # 多机器人（2026-11-22）：切到 orchestrator 架构时，新一轮走新主循环。
         # 懒加载 + 单点切换：不开这个模式就不 import `app/orchestrator`，
         # 老的 `executor.run_agent` 路径一行没动，想退回去把开关关了就行。
@@ -871,15 +872,57 @@ def preview(path: str):
         )
         return resp
 
-    page = preview_html(target)
+    page = preview_html(target, path)
     if page is None:
         return FileResponse(target, media_type="application/octet-stream")
-    # 预览是从用户文件生成的 HTML：关进不透明源，哪怕转义有漏网也不会拿到
-    # 同源 Cookie / 调 /api/run。静态预览不需要脚本。
+    # 预览是从用户文件生成的 HTML：保留 sandbox 但不给 allow-scripts，
+    # 页面里的脚本仍然跑不起来；加 allow-same-origin 是为了让 Office 逐页
+    # 预览图（/api/preview/office-slide）携带同源凭据，否则远程访问时
+    # 图片会被登录守卫拦成 401，预览区只剩空白。
     resp = HTMLResponse(page)
-    resp.headers["Content-Security-Policy"] = "sandbox"
+    resp.headers["Content-Security-Policy"] = "sandbox allow-same-origin"
     resp.headers["X-Content-Type-Options"] = "nosniff"
     return resp
+
+
+def _office_slide(path: str, i: int):
+    try:
+        target = state.SANDBOX.resolve(path, must_exist=True)
+    except SandboxError as e:
+        raise HTTPException(403, str(e)) from e
+    if not target.is_file():
+        raise HTTPException(404, "文件不存在")
+    try:
+        from ..libreoffice import DOC_SUFFIXES, render_office_pages
+
+        if target.suffix.lower() not in DOC_SUFFIXES and target.suffix.lower() != ".pdf":
+            raise HTTPException(404, "不是可渲染的文档")
+        result = render_office_pages(target)
+    except HTTPException:
+        raise
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(503, f"文档内核预览失败：{type(e).__name__}") from e
+    if not result:
+        raise HTTPException(503, "本机没有可用的文档内核（libreoffice-kit）")
+    key, images = result
+    if i < 1 or i > len(images):
+        raise HTTPException(404, "页码超出范围")
+    resp = FileResponse(images[i - 1], media_type="image/jpeg")
+    resp.headers["Cache-Control"] = "private, max-age=3600"
+    resp.headers["X-Preview-Key"] = key[:16]
+    return resp
+
+
+@router.get("/api/preview/office-slide")
+def preview_office_slide(path: str, i: int = 1):
+    """Word/Excel/PPT/PDF 逐页预览图（内置 LibreOfficeKit → PDF → JPG）。"""
+    return _office_slide(path, i)
+
+
+@router.get("/api/preview/pptx-slide")
+def preview_pptx_slide(path: str, i: int = 1):
+    """旧路径：保留给旧页面缓存/外部调用，行为与 office-slide 相同。"""
+    return _office_slide(path, i)
 
 
 @router.get("/api/runs")

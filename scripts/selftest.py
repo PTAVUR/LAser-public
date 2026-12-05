@@ -415,6 +415,8 @@ def main() -> int:
     case("预装的 5 个工具：代码过检 + docx→xlsx 跑通")(lambda: _ok(_builtin_tools(tmp)))
     case("审查修复回归：清空不误删 / finish 幂等 / 落盘原子 / id 不撞 / trace 校验")(lambda: _ok(_robustness(tmp)))
     case("界面守卫：刻度索引 / 处理中可切对话 / 回退防抖 / 输入法回车")(lambda: _ok(_ui_guards()))
+    case("预览窗可拖动 + 旧会话上下文即时恢复")(lambda: _ok(_ui_preview_context()))
+    case("独立预览窗只开同源 /preview-window，不接任意地址")(lambda: _ok(_native_preview_api()))
     case("同一会话不许并发跑两轮（409，且被拒的话不进会话）")(lambda: _ok(_multi_client(tmp)))
     case("等确认期间标记 pending（左侧黑底「待确认」靠它）")(lambda: _ok(_confirm_pending()))
     case("配色只认语义令牌（一个红色别再散成五种）")(lambda: _ok(_palette_tokens()))
@@ -521,6 +523,7 @@ def main() -> int:
     case("失败时选「停下」就真的停")(lambda: _ok(_step_fail_choice("stop")))
     case("导出整段对话：md 齐全、落写区、重名不覆盖")(lambda: _ok(_conv_export()))
     case("成品区：写区文件列得出、带类型")(lambda: _ok(_output_listing()))
+    case("成品栏数字用真实总数，不随列表截断卡住")(lambda: _ok(_output_total_count()))
     case("新入口接线：复制/粘贴/查找/排队/折叠/导出/成品/定时")(lambda: _ok(_ux_wiring()))
     case("重试这步：最多两次，之后按失败收尾")(lambda: _ok(_step_fail_choice("retry")))
     case("用量台账：记一条就能在近 7 天看到，按会话筛不串")(lambda: _ok(_usage_summary()))
@@ -567,6 +570,12 @@ def main() -> int:
     case("输入框敲 /命令 直接执行，不发给模型")(lambda: _ok(_slash_command_entry()))
     case("模型库：多套配置增删切、Key 不外泄、切完 .env 真的变")(lambda: _ok(_model_library()))
     case("模型提供商：探测/分组/启停/改名/排序，注册名只读")(lambda: _ok(_model_providers()))
+    case("程序自己的文件默认可读，密钥/运行记录仍然拦住")(lambda: _ok(_own_read_permissions()))
+    case("问用户：选项、自定义回答、取消都能回给模型")(lambda: _ok(_ask_user_tool()))
+    case("生成工具参数别名：path 写成 input/file 也能调")(lambda: _ok(_tool_arg_alias()))
+    case("生成工具写 PPT：打包版里 import pptx 不被审计拦截")(lambda: _ok(_generated_pptx_tool()))
+    case("常规 Agent 工具：PPT/编辑/glob/grep/命令")(lambda: _ok(_core_agent_tools()))
+    case("用量明细：输入/输出/缓存/推理字段都认得")(lambda: _ok(_usage_breakdown()))
     case("会话并发写：多线程同时 add 不撞号、树不散")(lambda: _ok(_conv_concurrent_add()))
     case("联网守卫：内网地址与 302 重定向都拦得住")(lambda: _ok(_web_guard()))
     case("插件开关：四层判定不乱套、只停一个不冻结别人、落盘往返")(lambda: _ok(_plugin_switch_state()))
@@ -595,7 +604,7 @@ def main() -> int:
         lambda: _note_only(_flat_chart_warns(c)))
 
     print("\n[4] 危险操作二次确认")
-    target = CONFIG.write_dir / "_overwrite_test.txt"
+    target = CONFIG.write_dir / "docs" / "text" / "_overwrite_test.txt"
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text("old", encoding="utf-8")
     try:
@@ -1184,9 +1193,9 @@ def _export_to_second_write(tmp: Path) -> bool:
     r = REG.call("export_table", {"source": "data/a.csv", "filename": "output2/明细.xlsx"}, c)
     if not r.ok:
         return False
-    landed = writes[1] / "明细.xlsx"
+    landed = writes[1] / "data" / "excel" / "明细.xlsx"
     return landed.is_file() and not (out / "output2明细.xlsx").exists() \
-        and r.artifacts and r.artifacts[0] == "output2/明细.xlsx"
+        and r.artifacts and r.artifacts[0] == "output2/data/excel/明细.xlsx"
 
 
 def _multi_list_dir(tmp: Path) -> bool:
@@ -1259,7 +1268,7 @@ def _make_docx(c, fmt: str = "docx") -> Path:
                  {"format": fmt, "title": "自测报告", "content": "## 结论\n华东最高",
                   "tables": ["data/_selftest_sales.csv"], "filename": f"_selftest_doc.{fmt}"}, c)
     _assert(r.ok, r.error or f"{fmt} 导出失败")
-    return Path(r.artifacts[0])
+    return c.sandbox.resolve(r.artifacts[0], must_exist=True)
 
 
 def _export_xlsx(c) -> bool:
@@ -1267,7 +1276,7 @@ def _export_xlsx(c) -> bool:
     if not r.ok:
         print("    ", r.error)
         return False
-    p = Path(r.artifacts[0])
+    p = c.sandbox.resolve(r.artifacts[0], must_exist=True)
     from openpyxl import load_workbook
 
     wb = load_workbook(p, read_only=True)
@@ -1282,7 +1291,7 @@ def _export_csv(c) -> bool:
                                   "filename": "_selftest.csv"}, c)
     if not r.ok:
         return False
-    p = Path(r.artifacts[0])
+    p = c.sandbox.resolve(r.artifacts[0], must_exist=True)
     raw = p.read_bytes()
     p.unlink(missing_ok=True)
     return raw.startswith(b"\xef\xbb\xbf") and "区域".encode("utf-8") in raw
@@ -1312,7 +1321,9 @@ def _preview_docx(c) -> bool:
     p = _make_docx(c)
     page = preview_html(p) or ""
     p.unlink(missing_ok=True)
-    return "自测报告" in page and "<table" in page and "华东" in page
+    # 装了 LibreOffice 时是逐页图片，没装时回退 HTML；两种都算能预览。
+    return ("自测报告" in page or "office-slide" in page) \
+        and ("<table" in page or "office-slide" in page)
 
 
 def _preview_xlsx(c) -> bool:
@@ -1320,10 +1331,10 @@ def _preview_xlsx(c) -> bool:
 
     r = REG.call("export_table", {"source": "data/_selftest_sales.csv", "filename": "_selftest_pv.xlsx"}, c)
     _assert(r.ok, r.error or "xlsx 导出失败")
-    p = Path(r.artifacts[0])
+    p = c.sandbox.resolve(r.artifacts[0], must_exist=True)
     page = preview_html(p) or ""
     p.unlink(missing_ok=True)
-    return "区域" in page and "<table" in page
+    return ("区域" in page and "<table" in page) or "office-slide" in page
 
 
 def _travel_queries() -> bool:
@@ -2032,7 +2043,7 @@ def _report_chart_by_step_id() -> bool:
 
     by_id = _render_report(ctx, title="测试", summary="一句话",
                            charts=["s3"], tables=["s2"])
-    html = (tmp / "report.html").read_text(encoding="utf-8")   # 必须在下面几次覆盖之前读
+    html = (tmp / "docs" / "html" / "report.html").read_text(encoding="utf-8")   # 必须在下面几次覆盖之前读
     by_name = _render_report(ctx, title="测试", summary="一句话",
                              charts=["chart_1.svg"], tables=["s2"])
     ghost = _render_report(ctx, title="测试", summary="一句话", charts=["s9"])
@@ -2475,7 +2486,7 @@ def _write_file_from_step() -> bool:
     )
     r = build_registry(CONFIG).call(
         "write_file", {"path": "summary.md", "from_step": "s2"}, ctx)
-    body = (tmp / "summary.md").read_text(encoding="utf-8") if r.ok else ""
+    body = (tmp / "docs" / "text" / "summary.md").read_text(encoding="utf-8") if r.ok else ""
     # 再写一次同样内容：不许问、不许重写（否则会触发一次无谓的重规划）
     again = build_registry(CONFIG).call(
         "write_file", {"path": "summary.md", "from_step": "s2"}, ctx)
@@ -2487,7 +2498,7 @@ def _write_file_from_step() -> bool:
     return (r.ok and "配件 4,021" in body and "| 品类 | 销量（合计） |" in body
             and "value" not in body and "备注" in body
             and unchanged
-            and not (tmp / "empty.md").exists()
+            and not (tmp / "docs" / "text" / "empty.md").exists()
             and not bad.ok and bad.error_code == "NO_STEP_RESULT")
 
 
@@ -2623,7 +2634,9 @@ def _internal_error_points_to_file() -> bool:
     Planner.replan = lambda self, *a, **kw: ([], "不该走到重规划")
     rid = f"bench-ierr-{int(time.time() * 1000)}"
     try:
-        ex.run_agent(RunSession(rid, loop, "x", True, "bench"), "x", cfg, reg, sb)
+        sess = RunSession(rid, loop, "x", True, "bench")
+        sess.ask_choice = lambda req, choices: "stop"
+        ex.run_agent(sess, "x", cfg, reg, sb)
         evs = [json.loads(ln) for ln in (cfg.runs_dir / rid / "trace.jsonl").read_text(
             encoding="utf-8").splitlines()]
         fin = next(e for e in evs if e.get("type") == "run_finished")
@@ -2671,7 +2684,9 @@ def _batch_fail_no_loop() -> bool:
     run_dir = cfg.runs_dir / run_id
     try:
         run_agent = ex.run_agent
-        run_agent(RunSession(run_id, loop, "x", True, "bench"), "x", cfg, reg, sb)
+        sess = RunSession(run_id, loop, "x", True, "bench")
+        sess.ask_choice = lambda req, choices: "stop"
+        run_agent(sess, "x", cfg, reg, sb)
         evs = [json.loads(ln) for ln in (run_dir / "trace.jsonl").read_text(
             encoding="utf-8").splitlines()]
         batches = [e for e in evs if e.get("type") == "parallel_start"]
@@ -2823,6 +2838,78 @@ def _palette_tokens() -> bool:
             and ".k-pdf{background:var(--ds-bad-soft)" in html)
 
 
+def _ui_preview_context() -> bool:
+    """预览窗可拖动/记忆位置；旧会话点开立即带回上下文窗口信息。"""
+    html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
+    desktop = (ROOT / "app" / "desktop.py").read_text(encoding="utf-8")
+    return (
+        'const PV_POS_KEY = "laser.previewPos";' in html
+        and "function applyPreviewPos(" in html
+        and "function loadPreviewPos(" in html
+        and 'const _pvHead = document.querySelector("#previewModal .artifact-head");' in html
+        and "applyPreviewPos(drag.ox + ev.clientX - drag.x" in html
+        # resetUI 之后必须重新灌入该会话的 context，不能等下一轮 run_finished
+        and "state.convTokens = Number(c.tokens) || 0;" in html
+        and "renderCtxMeter(c.context || null);" in html
+        # 桌面版独立 OS 窗口：前端调原生 API，后端真正 create_window
+        and "function openNativePreview(" in html
+        and "open_preview_window" in html
+        and (ROOT / "web" / "preview.html").is_file()
+        and "def open_preview_window(" in desktop
+        and "webview.create_window(" in desktop
+    )
+
+
+def _native_preview_api() -> bool:
+    """独立预览窗只开同源 `/preview-window`，不能把任意地址交给原生窗口。"""
+    import webview
+
+    from app.desktop import NativeApi
+
+    created = []
+
+    class FakeEvent:
+        def __iadd__(self, fn):
+            self.fn = fn
+            return self
+
+    class FakeEvents:
+        def __init__(self):
+            self.closed = FakeEvent()
+
+    class FakeWin:
+        def __init__(self):
+            self.events = FakeEvents()
+
+    class FakeMain:
+        def get_current_url(self):
+            return "http://127.0.0.1:8799/"
+
+    def fake_create_window(*a, **k):
+        w = FakeWin()
+        created.append({"args": a, "kwargs": k, "win": w})
+        return w
+
+    api = NativeApi()
+    api._window = FakeMain()
+    old = webview.create_window
+    webview.create_window = fake_create_window
+    try:
+        good = api.open_preview_window(
+            "http://127.0.0.1:8799/preview-window?path=%E4%B8%AD&name=x", "标题")
+        evil = api.open_preview_window("http://evil.example/preview-window?path=x", "x")
+        other = api.open_preview_window("http://127.0.0.1:8799/other", "x")
+    finally:
+        webview.create_window = old
+    return bool(
+        good and not evil and not other and len(created) == 1
+        and created[0]["kwargs"].get("url", "").startswith(
+            "http://127.0.0.1:8799/preview-window?")
+        and created[0]["kwargs"].get("js_api") is not None
+        and len(api._previews) == 1
+    )
+
+
 def _ui_guards() -> bool:
     """界面侧的几个"点了没反应/点了跳错"的守卫，靠 HTML 契约守住。"""
     html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
@@ -2959,7 +3046,7 @@ def _builtin_tools(tmp: Path) -> bool:
         return False
     val = res.get("value") or {}
     arts = val.get("artifacts") or []
-    book = out / "样例_表格.xlsx"
+    book = sb.resolve(arts[0], must_exist=True) if arts else out / "样例_表格.xlsx"
     if not (book.is_file() and arts):
         return False
     wb = openpyxl.load_workbook(str(book))
@@ -4235,14 +4322,14 @@ def _resume_after_stop(tmp: Path) -> bool:
             return False
 
         # ── 第二轮：只说「继续」 ──
-        (write / "a.md").unlink(missing_ok=True)   # 重做 s1 会把它写回来
+        (write / "docs" / "text" / "a.md").unlink(missing_ok=True)   # 重做 s1 会把它写回来
         before = calls["plan"]
         s2 = QuietSession("selftest-resume-2", _NullLoop(), "继续", True, "mock")
         ex.run_agent(s2, s2.task, cfg, reg, sb, conversation=conv)
         ok = (conv.head_turn().status == "done"
               and calls["plan"] == before              # 没有重新规划
-              and (write / "b.md").is_file() and (write / "c.md").is_file()
-              and not (write / "a.md").exists()        # 第一步没有重跑
+              and (write / "docs" / "text" / "b.md").is_file() and (write / "docs" / "text" / "c.md").is_file()
+              and not (write / "docs" / "text" / "a.md").exists()        # 第一步没有重跑
               and not (cfg.runs_dir / s2.run_id / "resume.json").exists())
 
         # ── 反向：换一句不是「继续」的话，就该正常重新规划 ──
@@ -4252,13 +4339,13 @@ def _resume_after_stop(tmp: Path) -> bool:
         before = calls["plan"]
         s3 = QuietSession("selftest-resume-3", _NullLoop(), "重做一遍", True, "mock")
         ex.run_agent(s3, s3.task, cfg, reg, sb, conversation=conv2)
-        ok = ok and calls["plan"] > before and (write / "a.md").is_file()
+        ok = ok and calls["plan"] > before and (write / "docs" / "text" / "a.md").is_file()
 
         # ── 进程被杀（没走到收尾、会话里没留指针）：从 runs/ 里捞回来 ──
         import json as _json
 
         import app.resume as _resume
-        for f in write.glob("*.md"):
+        for f in (write / "docs" / "text").glob("*.md"):
             f.unlink(missing_ok=True)
         crashed = cfg.runs_dir / "r-crashed"
         crashed.mkdir(parents=True, exist_ok=True)
@@ -4282,7 +4369,7 @@ def _resume_after_stop(tmp: Path) -> bool:
         s5 = QuietSession("selftest-resume-5", _NullLoop(), "继续", True, "mock")
         ex.run_agent(s5, s5.task, cfg, reg, sb, conversation=conv4)
         ok = (ok and calls["plan"] == before
-              and (write / "b.md").is_file() and (write / "c.md").is_file())
+              and (write / "docs" / "text" / "b.md").is_file() and (write / "docs" / "text" / "c.md").is_file())
 
         # ── 断点文件删了也要能退化成"重新规划"，而不是报错 ──
         conv3 = Conversation(id="t-lost")
@@ -5298,13 +5385,367 @@ def _model_providers() -> bool:
         before = len(d["providers"])
         d = models.delete_provider(cfg, p["id"])
         removed = len(d["providers"]) == before - 1
+
+        # 非标准 /models 返回：常见容器、id->元数据映射、单对象、纯文本列表。
+        shape_cases = [
+            ({"data": [{"id": "a"}]}, ["a"]),
+            ([{"id": "a"}], ["a"]),
+            ({"models": ["a", "b"]}, ["a", "b"]),
+            ({"data": {"models": [{"id": "a"}]}}, ["a"]),
+            ({"result": {"items": ["a", {"id": "b"}]}}, ["a", "b"]),
+            ({"models": {"a": {}, "b": {}}}, ["a", "b"]),
+            ({"id": "a", "object": "model"}, ["a"]),
+            ({"data": [{"name": "a"}]}, ["a"]),
+            ({"data": "a\nb"}, ["a", "b"]),
+        ]
+        shapes_ok = all([x[0] for x in models._model_pairs_from_payload(payload)] == expected
+                        for payload, expected in shape_cases)
+
+        # 网关没有 /models：手动模型名走 /chat/completions 验证后落库。
+        old_validate = models._validate_manual_model
+        models._validate_manual_model = lambda *a, **k: None
+        try:
+            md = models.add_provider(
+                cfg, "手动提供商", "https://qwen.example/v1", "sk-test",
+                ["qwen3.8-max"], manual=True)
+            mp = next(x for x in md["providers"] if x["name"] == "手动提供商")
+            mitem = mp["models"][0]
+            md2 = models.refresh_providers(cfg, mp["id"])
+            manual_ok = (mitem["model"] == "qwen3.8-max" and mitem["manual"] is True
+                         and md2["refreshed"][0]["added"] == 0
+                         and "手动" in (md2["refreshed"][0].get("skipped") or ""))
+            models.delete_provider(cfg, mp["id"])
+        finally:
+            models._validate_manual_model = old_validate
+
+        # 非标准端点：/compatible-mode/v1/models 返回 401，根 /models 才有列表；
+        # 而且列表不带 context_window。两种都不能被当成"没有模型"。
+        class FallbackHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                path = self.path.rstrip("/")
+                if path == "/compatible-mode/v1/models":
+                    self.send_response(401)
+                    self.end_headers()
+                elif path == "/models":
+                    body = json.dumps({"models": ["qwen3.8-max"]}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif path == "/v1/models":
+                    body = json.dumps({"data": [{"id": "no-window"}]}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+        fsrv = HTTPServer(("127.0.0.1", 0), FallbackHandler)
+        threading.Thread(target=fsrv.serve_forever, daemon=True).start()
+        fbase = f"http://127.0.0.1:{fsrv.server_port}"
+        try:
+            fallback = models.probe_models_info(
+                fbase + "/compatible-mode/v1", "sk-test")
+            no_window = models.probe_models_info(fbase + "/v1", "sk-test")
+            fallback_ok = ([x["id"] for x in fallback] == ["qwen3.8-max"]
+                           and fallback[0]["context_window"] == 0)
+            no_window_ok = ([x["id"] for x in no_window] == ["no-window"]
+                            and no_window[0]["context_window"] == 0)
+        finally:
+            fsrv.shutdown()
+
         return bool(grouped and read_only and off and ordered and provider_named
-                    and refreshed and removed)
+                    and refreshed and removed and shapes_ok and manual_ok
+                    and fallback_ok and no_window_ok)
     finally:
         srv.shutdown()
         cfgmod.ENV_PATH = old_env
         for key, value in zip(("api_key", "base_url", "model", "mock"), saved, strict=True):
             object.__setattr__(CONFIG, key, value)
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _own_read_permissions() -> bool:
+    """程序自己的文件默认可读；密钥、运行记录、写程序目录仍然拦住。"""
+    import tempfile
+
+    from app.config import BASE_DIR
+    from app.registry import ToolContext
+    from app.sandbox import Sandbox, SandboxError
+    from app.tools.fs import _list_dir
+
+    tmp = Path(tempfile.mkdtemp())
+    try:
+        data, out, own = tmp / "data", tmp / "output", tmp / "own"
+        for d in (data, out, own / "app"):
+            d.mkdir(parents=True)
+        (own / "app" / "demo.py").write_text("print('ok')\n", encoding="utf-8")
+        (own / ".env").write_text("SECRET=1\n", encoding="utf-8")
+        (own / "models.json").write_text("{}", encoding="utf-8")
+
+        sb = Sandbox([data], [out], tmp / "runs", own_roots=(own,))
+        prog = next(m["name"] for m in sb.mounts()
+                    if Path(m["path"]) == own.resolve())
+        read_ok = sb.resolve(f"{prog}/app/demo.py").is_file()
+
+        denied = 0
+        for p in (f"{prog}/.env", f"{prog}/models.json"):
+            try:
+                sb.resolve(p)
+            except SandboxError:
+                denied += 1
+
+        # 真实 BASE_DIR 上的隐私目录：即使程序目录整体可读，也不能放行。
+        real = Sandbox([data], [out], tmp / "runs", own_roots=(BASE_DIR,))
+        real_prog = "program"
+        for p in (f"{real_prog}/workspace/conversations",
+                  f"{real_prog}/workspace/runs"):
+            try:
+                real.resolve(p)
+            except SandboxError:
+                denied += 1
+
+        write_denied = False
+        try:
+            sb.resolve(f"{prog}/app/new.py", mode="write")
+        except SandboxError:
+            write_denied = True
+
+        ctx = ToolContext(sandbox=sb, artifacts_dir=out)
+        entries = _list_dir(ctx, prog).data.get("entries", [])
+        names = {e["name"] for e in entries}
+        listed_safe = ".env" not in names and "models.json" not in names
+        return bool(read_ok and denied == 4 and write_denied and listed_safe)
+    finally:
+        import shutil
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _ask_user_tool() -> bool:
+    """模型主动提问：选项、自定义回答、取消都走同一套确认通道。"""
+    import tempfile
+
+    from app.registry import ToolContext
+    from app.tools import build_registry
+    from app.tools.ask import TOOLS
+
+    tool = next(t for t in TOOLS if t.name == "ask_user")
+    tmp = Path(tempfile.mkdtemp())
+    try:
+        def ctx_with(answer):
+            return ToolContext(
+                sandbox=None, artifacts_dir=tmp,
+                ask_choice=lambda req, choices: answer,
+            )
+
+        picked = tool.fn(ctx_with("opt2"), question="选哪个？",
+                         header="方向", options=["A", "B"])
+        custom = tool.fn(ctx_with("custom:用 C 方案"), question="选哪个？",
+                         options=["A", "B"])
+        denied = tool.fn(ctx_with("deny"), question="选哪个？",
+                         options=["A", "B"])
+        too_few = tool.fn(ctx_with("opt1"), question="选哪个？",
+                          options=["A"])
+        generic = tool.fn(ctx_with("opt1"), question="选哪个？",
+                          options=["继续", "取消"])
+        reg = build_registry()
+        return bool(picked.ok and picked.data.get("answer") == "B"
+                    and custom.ok and custom.data.get("answer") == "用 C 方案"
+                    and denied.ok and denied.data.get("declined") is True
+                    and not too_few.ok and too_few.error_code == "BAD_ARGS"
+                    and not generic.ok and generic.error_code == "BAD_ARGS"
+                    and "ask_user" in reg.names()
+                    and reg.is_interactive("ask_user"))
+    finally:
+        import shutil
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _tool_arg_alias() -> bool:
+    """生成工具参数别名：模型把 path 写成 input/file 时能自动补，不覆盖原参数。"""
+    from app import toolsmith
+
+    meta = {"params": {
+        "path": {"required": True, "type": "string"},
+        "output": {"required": False, "type": "string"},
+    }}
+    got = toolsmith.normalize_args(
+        meta, {"input": "data/x.txt", "filename": "x.pptx"})
+    untouched = toolsmith.normalize_args(
+        {"params": {"input": {}}}, {"input": "data/y.txt"})
+    return bool(got.get("path") == "data/x.txt"
+                and got.get("output") == "x.pptx"
+                and untouched.get("input") == "data/y.txt"
+                and "path" not in untouched)
+
+
+def _usage_breakdown() -> bool:
+    """OpenAI / Anthropic / DeepSeek 三种 usage 字段都能读出缓存与推理量。"""
+    from types import SimpleNamespace
+
+    from app.config import CONFIG
+    from app.llm import LLM
+    from app.usage_parse import normalize_usage
+
+    llm = LLM(CONFIG)
+
+    class OpenAILike:
+        prompt_tokens = 1000
+        completion_tokens = 200
+        prompt_tokens_details = SimpleNamespace(cached_tokens=400)
+        completion_tokens_details = SimpleNamespace(reasoning_tokens=30)
+
+    class AnthropicLike:
+        input_tokens = 500
+        output_tokens = 50
+        cache_read_input_tokens = 300
+        cache_creation_input_tokens = 20
+
+    class DeepSeekLike(dict):
+        pass
+
+    llm._add_usage(OpenAILike())
+    llm._add_usage(AnthropicLike())
+    llm._add_usage(DeepSeekLike(
+        prompt_tokens=10, completion_tokens=5,
+        prompt_cache_hit_tokens=4, prompt_cache_miss_tokens=6))
+    u = llm.usage
+
+    # 非标准形状：usage 再套一层、数字是字符串、只给 total、只给命中率。
+    nested = normalize_usage({"usage": {
+        "input_tokens": "12", "output_tokens": "3",
+        "prompt_cache_hit_tokens": "2", "total_tokens": "15"}})
+    only_total = normalize_usage({"total_tokens": "100"})
+    rate = normalize_usage({
+        "input_tokens": 100, "output_tokens": 10, "cache_hit_rate": 0.5})
+    rate_pct = normalize_usage({
+        "input_tokens": 100, "output_tokens": 10, "cache_hit_rate": "50%"})
+    llm2 = LLM(CONFIG)
+    llm2._add_usage({"total_tokens": 100})
+
+    return bool(
+        u["prompt"] == 1510 and u["completion"] == 255
+        and u["cached"] == 704 and u["cache_write"] == 26
+        and u["reasoning"] == 30 and u["cache_seen"] == 3
+        and u["breakdown"] == 3
+        and nested["prompt"] == 12 and nested["completion"] == 3
+        and nested["cached"] == 2 and nested["total"] == 15
+        and only_total["total"] == 100 and not only_total["breakdown"]
+        and llm2.usage["total_only"] == 100
+        and llm2.usage["breakdown"] == 0
+        and rate["cached"] == 50 and rate["cache_seen"] is True
+        and rate_pct["cached"] == 50
+    )
+
+
+def _generated_pptx_tool() -> bool:
+    """生成的工具在打包版里也能 import pptx 并写出 .pptx。
+
+    这条守的是实际踩过的坑：生成工具在 exe 里 import pptx 时，审计钩子把
+    PyInstaller 读取自身 exe 当成越界，导致工具看起来"能生成但一跑就失败"。
+    """
+    import tempfile
+
+    from app.config import BASE_DIR, CONFIG, RESOURCE_DIR
+    from app.registry import ToolContext
+    from app.sandbox import Sandbox
+    from app import toolsmith
+
+    tmp = Path(tempfile.mkdtemp())
+    try:
+        cfg = replace(CONFIG, skills_root=tmp / "skills")
+        data, out = tmp / "data", tmp / "output"
+        data.mkdir(parents=True)
+        out.mkdir(parents=True)
+        source = data / "source.txt"
+        source.write_text("Smoke\nline two\n", encoding="utf-8")
+        code = (
+            "def run(args, ctx):\n"
+            "    import pptx\n"
+            "    src = ctx.sandbox.resolve(args['path'], must_exist=True)\n"
+            "    with open(src, 'r', encoding='utf-8') as f:\n"
+            "        text = f.read().strip()\n"
+            "    prs = pptx.Presentation()\n"
+            "    slide = prs.slides.add_slide(prs.slide_layouts[0])\n"
+            "    slide.shapes.title.text = text.splitlines()[0]\n"
+            "    target = ctx.out_path('smoke.pptx')\n"
+            "    prs.save(target)\n"
+            "    return {'ok': True, 'summary': 'ok', 'data': {'path': str(target)}}\n"
+        )
+        toolsmith.save_tool(cfg, "ppt_smoke", "PPT smoke test", {}, code)
+        sb = Sandbox([data], [out], tmp / "runs",
+                     own_roots=(BASE_DIR, RESOURCE_DIR))
+        ctx = ToolContext(sandbox=sb, artifacts_dir=out, cfg=cfg)
+        ctx.step_artifacts["s2"] = [str(source)]
+        # 工具代码自己走 sandbox.resolve：步骤 id 最终应变成虚拟相对路径。
+        rel = toolsmith._real_input_paths({"path": "s2"}, ctx, portable=True)
+        # 复现真实调用：模型把步骤 id 写进 input，而不是 path
+        res = toolsmith.run_tool(cfg, "ppt_smoke", {"input": "s2"}, ctx,
+                                 timeout=120)
+        return bool(res.get("ok") and (out / "docs" / "pptx" / "smoke.pptx").is_file()
+                    and not Path(rel.get("path", "")).is_absolute())
+    finally:
+        import shutil
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _core_agent_tools() -> bool:
+    """常规 Agent 工具：PPT、精确编辑、glob、grep、本地命令。"""
+    import tempfile
+
+    from app.config import BASE_DIR, CONFIG, RESOURCE_DIR
+    from app.registry import ToolContext
+    from app.sandbox import Sandbox
+    from app.tools.code import _edit_file, _glob_files, _grep_text
+    from app.tools.pptx import _create_pptx
+    from app.tools.shell import _run_command
+
+    tmp = Path(tempfile.mkdtemp())
+    try:
+        data, out = tmp / "data", tmp / "output"
+        data.mkdir(); out.mkdir()
+        (data / "a.txt").write_text("hello needle\n", encoding="utf-8")
+        (out / "draft.txt").write_text("hello world\nneedle\n", encoding="utf-8")
+        sb = Sandbox([data], [out], tmp / "runs",
+                     own_roots=(BASE_DIR, RESOURCE_DIR))
+        ctx = ToolContext(sandbox=sb, artifacts_dir=out, cfg=CONFIG,
+                          confirm=lambda req: True)
+        glob = _glob_files(ctx, "**/*.txt", "output")
+        grep = _grep_text(ctx, "needle", "output", include="*.txt")
+        edit = _edit_file(ctx, "output/draft.txt", "world", "LAser")
+        ppt = _create_pptx(
+            ctx, "Smoke", subtitle="sub",
+            content="## 第一章\n- A\n- B\n\n## 第二章\n- C",
+            filename="smoke.pptx")
+        shell = _run_command(ctx, "echo agent-ok", workdir="output")
+        try:
+            from pptx import Presentation
+            slides = len(Presentation(str(out / "docs" / "pptx" / "smoke.pptx")).slides)
+        except Exception:  # noqa: BLE001
+            slides = 0
+        from app.preview import preview_html
+        preview = preview_html(out / "docs" / "pptx" / "smoke.pptx") or ""
+        # 装了 LibreOffice 时是逐页图片；没装时回退结构预览，两种都算可用。
+        preview_ok = ("PPTX" in preview
+                      and ("office-slide" in preview or "第一章" in preview))
+        return bool(
+            glob.ok and any(x["path"] == "output/draft.txt"
+                            for x in glob.data.get("files", []))
+            and grep.ok and grep.data.get("matches")
+            and edit.ok and "hello LAser" in (out / "draft.txt").read_text(
+                encoding="utf-8")
+            and ppt.ok and slides >= 3 and preview_ok
+            and shell.ok and "agent-ok" in (shell.data or {}).get("stdout", "")
+        )
+    finally:
+        import shutil
         shutil.rmtree(tmp, ignore_errors=True)
 
 
@@ -7095,6 +7536,38 @@ def _output_listing() -> bool:
         p.unlink(missing_ok=True)
 
 
+def _output_total_count() -> bool:
+    """成品栏标题必须用真实总数，不能拿截断后的列表长度当数字。
+
+    2026-12-05 用户反馈：成品超过一屏后左侧数字一直不变，点刷新也没用。
+    根因是接口只回 files（按 limit 截断），前端把 files.length 当总数。
+    """
+    from fastapi.testclient import TestClient
+
+    import app.server as _srv
+
+    root = CONFIG.write_dirs[0]
+    root.mkdir(parents=True, exist_ok=True)
+    p = root / "_selftest_total.md"
+    p.write_text("total\n", encoding="utf-8")
+    try:
+        c = TestClient(_srv.app)
+        d = c.get("/api/output/files?limit=1").json() or {}
+        total = d.get("total")
+        files = d.get("files") or []
+        html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
+        return bool(
+            isinstance(total, int)
+            and total >= len(files)
+            and total >= 1
+            and "outTotal = Number(d.total)" in html
+            and 'fetch("/api/output/files?limit=200")' in html
+            and "`成品 · ${outTotal}`" in html
+        )
+    finally:
+        p.unlink(missing_ok=True)
+
+
 def _ux_wiring() -> bool:
     """新一批入口：每个都是"界面摆好了、后面要接上"（2026-11-01 深夜）。
 
@@ -8747,7 +9220,8 @@ def _ux_shell(tmp: Path) -> bool:
     exe_src = (ROOT / "app" / "executor.py").read_text(encoding="utf-8")
 
     # 用量：LLM 要真的累加，执行器要把它带进收尾事件
-    usage_ok = ("self.usage" in llm_src and "prompt_tokens" in llm_src
+    usage_ok = ("self.usage" in llm_src and '"prompt"' in llm_src
+                and '"completion"' in llm_src
                 and "_usage_report" in exe_src and '"usage": usage' in exe_src)
 
     # 前端：七件东西的入口都在
@@ -8991,11 +9465,12 @@ def _chart_with_metric_name(c) -> bool:
 
 def _bare_name_lands_in_output(c) -> bool:
     """模型常直接给 "report.html"，应该被安全地补全到 output/ 而不是写到别处。"""
+    (CONFIG.write_dir / "docs" / "text" / "_bare_name_test.txt").unlink(missing_ok=True)
     res = REG.call(
         "write_file", {"path": "_bare_name_test.txt", "content": "hi", "overwrite": True}, c
     )
     _assert(res.ok, f"写入失败：{res.error}")
-    p = CONFIG.write_dir / "_bare_name_test.txt"
+    p = CONFIG.write_dir / "docs" / "text" / "_bare_name_test.txt"
     _assert(p.exists(), "裸文件名没有落到 output/ 目录")
     p.unlink(missing_ok=True)
     return True
@@ -10907,8 +11382,9 @@ def _offline_reverse() -> bool:
                                         name="pfs_offline")
         assert lr.ok, lr.summary
         cr = reg.get("format_convert").fn(ctx, source="p9.pfs", target="csv", out="p9.csv")
-        assert cr.ok and (out / "p9.csv").is_file(), cr.summary
-        head = (out / "p9.csv").read_text(encoding="utf-8-sig").splitlines()
+        csv_path = ctx.sandbox.resolve(cr.artifacts[0], must_exist=True) if cr.ok else out / "p9.csv"
+        assert cr.ok and csv_path.is_file(), cr.summary
+        head = csv_path.read_text(encoding="utf-8-sig").splitlines()
         assert len(head) == 10 and head[0].startswith("id0"), head[:2]
 
         # ⑩ 提示词：模型得被告知"要具体信息、加密就停手、扩展名不是证据"
@@ -11826,7 +12302,8 @@ def _orchestrator_cases() -> None:
 
             tmp = Path(_tf.mkdtemp(prefix="ch_"))
             try:
-                ctx = ToolContext(sandbox=SANDBOX, artifacts_dir=tmp, run_id="ch")
+                sb = Sandbox([tmp], [tmp], tmp / "runs")
+                ctx = ToolContext(sandbox=sb, artifacts_dir=tmp, run_id="ch")
                 ctx.data_store["s1"] = _pd.DataFrame({
                     "品类": [f"c{i}" for i in range(120)],
                     "销量": [float(i) for i in range(120)]})
@@ -11843,7 +12320,7 @@ def _orchestrator_cases() -> None:
                     t.start()
                 for t in ths:
                     t.join()
-                files = sorted(tmp.glob("chart_*.svg"))
+                files = sorted((tmp / "images").glob("chart*.svg"))
                 _assert(not errs, f"出图报错：{errs}")
                 _assert(len(files) == 6,
                         f"并行 6 张只落盘 {len(files)} 个：{[f.name for f in files]}")
@@ -11879,12 +12356,13 @@ def _orchestrator_cases() -> None:
 
             tmp = Path(_tf.mkdtemp(prefix="rep_"))
             try:
-                ctx = ToolContext(sandbox=SANDBOX, artifacts_dir=tmp, run_id="r")
+                sb = Sandbox([tmp], [tmp], tmp / "runs")
+                ctx = ToolContext(sandbox=sb, artifacts_dir=tmp, run_id="r")
                 ctx.data_store["s1"] = _pd.DataFrame({"品类": ["甲"], "销量": [1]})
                 r1 = REG.call("render_report", {"title": "第一份", "summary": "甲"}, ctx)
                 r2 = REG.call("render_report", {"title": "第二份", "summary": "乙"}, ctx)
                 _assert(r1.ok and r2.ok, (r1.error, r2.error))
-                names = sorted(p.name for p in tmp.glob("*.html"))
+                names = sorted(p.name for p in (tmp / "docs" / "html").glob("*.html"))
                 _assert(len(names) == 2, f"第二份把第一份覆盖了：{names}")
                 _assert(r1.data.get("artifact") != r2.data.get("artifact"),
                         "两步报了同一个文件名")

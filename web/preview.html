@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>预览</title>
+<style>
+  :root{--ink:#1F2328;--ink2:#5F5E5A;--ink3:#8A8A85;--line:#E8E8E4;
+        --bg:#FFFFFF;--soft:#F7F7F4;--brand:#185FA5;--bad:#B42318}
+  *{box-sizing:border-box}
+  html,body{height:100%;margin:0}
+  body{display:flex;flex-direction:column;background:var(--soft);color:var(--ink);
+       font:14px/1.5 "Microsoft YaHei","PingFang SC","Hiragino Sans GB",sans-serif}
+  header{flex:0 0 auto;display:flex;align-items:center;gap:10px;
+         padding:9px 12px;background:var(--bg);border-bottom:1px solid var(--line)}
+  .nm{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+      min-width:0;flex:1 1 auto}
+  .kind{flex:0 0 auto;font-size:11px;color:var(--brand);background:#EEF4FB;
+        border:1px solid #D9E6F7;border-radius:5px;padding:1px 6px}
+  .acts{flex:0 0 auto;display:flex;align-items:center;gap:4px}
+  .acts a,.acts button{font:inherit;font-size:12px;color:var(--ink2);
+        background:none;border:1px solid transparent;border-radius:5px;
+        padding:4px 8px;text-decoration:none;cursor:pointer;white-space:nowrap}
+  .acts a:hover,.acts button:hover{background:var(--soft);border-color:var(--line)}
+  .acts #close:hover{color:var(--bad);border-color:#F3C6C2;background:#FFF5F4}
+  main{flex:1 1 auto;min-height:0;position:relative;background:var(--bg)}
+  iframe{display:block;width:100%;height:100%;border:0;background:var(--bg)}
+  .media{display:flex;align-items:center;justify-content:center;height:100%;
+         padding:24px;background:#111}
+  .media video{max-width:100%;max-height:100%;background:#000}
+  .media audio{width:min(680px,100%)}
+  .err{padding:28px;color:var(--ink2)}
+</style>
+</head>
+<body>
+<header>
+  <span class="kind" id="kind">文件</span>
+  <span class="nm" id="name">预览</span>
+  <span class="acts">
+    <a id="download" href="#" download>下载</a>
+    <button id="refresh" type="button">刷新</button>
+    <button id="close" type="button">关闭</button>
+  </span>
+</header>
+<main id="stage"></main>
+<script>
+  const q = new URLSearchParams(location.search);
+  const path = q.get("path") || "";
+  const name = q.get("name") || (path.split("/").pop() || "预览");
+  const kind = (q.get("kind") || "").toLowerCase();
+  const fileQ = "?path=" + encodeURIComponent(path) + "&download=0";
+  const fileUrl = "/api/file" + fileQ;
+  const previewUrl = "/api/preview?path=" + encodeURIComponent(path);
+  const stage = document.querySelector("#stage");
+  const nameEl = document.querySelector("#name");
+  const kindEl = document.querySelector("#kind");
+  const dl = document.querySelector("#download");
+  document.title = name + " · LAser 预览";
+  nameEl.textContent = name;
+  nameEl.title = path;
+  dl.href = "/api/file?path=" + encodeURIComponent(path);
+  dl.setAttribute("download", name || "download");
+  kindEl.textContent = kind ? kind.toUpperCase() : "FILE";
+
+  function render(){
+    stage.innerHTML = "";
+    if(!path){
+      const p = document.createElement("p");
+      p.className = "err";
+      p.textContent = "没有要预览的文件路径。";
+      stage.appendChild(p);
+      return;
+    }
+    if(kind === "audio" || kind === "video"){
+      const wrap = document.createElement("div");
+      wrap.className = "media";
+      const el = document.createElement(kind === "video" ? "video" : "audio");
+      el.controls = true;
+      el.preload = "metadata";
+      el.src = fileUrl;
+      wrap.appendChild(el);
+      stage.appendChild(wrap);
+      return;
+    }
+    const frame = document.createElement("iframe");
+    frame.title = name;
+    frame.loading = "eager";
+    // HTML/SVG 是用户/模型产物：允许脚本但关进不透明源；Office/PDF 走服务端预览。
+    if(kind === "html" || kind === "svg"){
+      frame.src = fileUrl;
+      frame.setAttribute("sandbox", "allow-scripts");
+      frame.setAttribute("referrerpolicy", "no-referrer");
+    }else{
+      frame.src = previewUrl;
+    }
+    frame.setAttribute("allow", "fullscreen");
+    stage.appendChild(frame);
+  }
+
+  document.querySelector("#refresh").onclick = render;
+  document.querySelector("#close").onclick = async ()=>{
+    try{
+      if(window.pywebview && window.pywebview.api && window.pywebview.api.close_window){
+        await window.pywebview.api.close_window();
+        return;
+      }
+    }catch(e){}
+    try{ window.close(); }catch(e){}
+  };
+  render();
+</script>
+</body>
+</html>

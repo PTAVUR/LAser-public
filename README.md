@@ -8,7 +8,7 @@
 
 | 启动方式 | 说明 |
 |---|---|
-| 从 Releases 下载 `LAser.exe`，双击 | 推荐：无需 Python，单文件约 59 MB |
+| 从 Releases 下载 `LAser.exe`，双击 | 推荐：无需 Python，单文件约 72 MB（文档预览另带 `ext/libreoffice-kit`） |
 | 双击 `LAser.bat` | 源码方式启动，适合已安装 Python、需要修改代码的用户 |
 
 命令行内核仍然保留（便于自测与排错）：`python -m app.cli "..."`
@@ -87,6 +87,9 @@
 - 列表里**点哪条就切到哪条**，下一条消息立刻用新模型（写 `.env` + 热更新，不重启）；
 - 输入框**右下角**也有一个模型按钮，显示当前用的是哪个，点开就能换，不用进设置；
 - 每条后面 hover 会出现「删除」；**最后一条删不掉**（删完就没得用了）。
+- 有些网关（例如千问的兼容接口）没有标准的 `/models` 模型列表；「添加提供商」会依次尝试 base 下的 `/models`、站点根 `/models`、`/v1/models`、`/compatible-mode/models`、`/api/models`、Ollama 的 `/api/tags` 等常见位置。返回里没有上下文窗口字段、或字段叫 `data` / `models` / `items` / `result` 时也会自动识别。
+- 如果所有端点都探测不到，直接在「模型名」里手动填，保存前会用一次极短的聊天请求验证地址、Key 和模型名。
+- 程序自己的目录（源码、技能、插件、文档、workspace）默认作为只读区 `program/` 开放给 AI，不用再手动加读区；`.env`、`models.json`、日志、证书、会话/运行记录等敏感文件仍然拒绝，避免 Key 进入模型上下文。
 
 存在程序目录的 `models.json`（和 `.env` 同级），目录里另外有 `.env` 记着"现在用哪一条"。
 **Key 是明文**，和 `.env` 一个级别：别把程序目录直接发给别人，`.gitignore` 已经把这两个文件排除了。
@@ -494,6 +497,9 @@ py -3.11 -m venv .venv
   设置 →「定时」底部还有一块**最近执行**：每次触发的时间、任务、结果（跑完了 / 没起来 /
   几轮未完成）。它回答的是"昨晚那次到底跑没跑"——以前失败只写进 `laser.log`，
   第二天打开程序看到的是"今天还没跑过"。
+- **模型不确定时会在主对话区问你**：像报告格式、用哪份数据、要不要覆盖这类关键选择，模型可以停下来弹出 2-5 个选项；选项至少 2 个，并且和当前任务直接相关（不会拿“继续/取消/其他”凑数）。点选项直接继续，也可以自己写一句。它不是危险操作确认，不挡整个界面，选完自动收起。
+- **耗时按人话显示**：步骤和整轮用时自动用“秒 / 分 / 时”，不会出现 `1234ms` 这种读起来费劲的数字。
+- **常规 Agent 工具**：直接生成 PPT（`create_pptx`）、精确改文件（`edit_file`）、按文件名找（`glob_files`）、按正则搜正文（`grep_text`）、用户确认后跑本地命令（`run_command`）；不用再临时造工具。
 - **键盘能走完整套**：弹窗打开时焦点被圈在里面（Tab 不会跑到背后的输入框），
   关掉后焦点回到打开它的那颗按钮；每个弹层都标了 `role="dialog"` + `aria-modal`。
   程序的提示（"第 3 步失败"这类）会同时念给读屏听 —— 不是把整段通知重播一遍，
@@ -502,6 +508,7 @@ py -3.11 -m venv .venv
   旁边是这一轮/这段会话用了多少 token。它是"要不要开新会话"的判断依据，
   所以放在你正要打下一句话的地方 —— 而不是藏进设置页。
   数字是估算：对话内容按中文字符折，加上工具定义和本次任务加载的技能规则；
+  点一下圆环还会弹出输入 / 输出 / 缓存命中率 / 本轮耗时等明细；
   普通任务只常驻一小段技能索引，匹配到技能才加载完整规则（不再把全部技能提示词塞进去）。
   **窗口按当前模型的实际大小算**，不是固定 128k：模型库里这条自己填的优先，
   插件模型用插件声明的窗口，其次按模型名认（DeepSeek 128K、Claude 200K、
@@ -529,7 +536,7 @@ py -3.11 -m venv .venv
 
 ---
 
-## 产物：五种格式，就地预览
+## 产物：六种格式，就地预览
 
 说一句话就能要出不同格式，模型自己挑工具：
 
@@ -537,7 +544,8 @@ py -3.11 -m venv .venv
 |---|---|---|
 | 网页报告 | `render_report` | `report.html`（内联 SVG 图表，点开就看） |
 | Word / docx | `export_document` | `xxx.docx`（标题、小节、列表、明细表） |
-| PDF | `export_document` | `xxx.pdf`（A4、页脚页码、中文字体） |
+| PowerPoint / pptx | `create_pptx` | `xxx.pptx`（快速版式；也可给 `spec` 做背景、精确排版、图表、图片，`template` 套母版） |
+| PDF | `export_document` | `xxx.pdf`（优先由内置 LibreOfficeKit 从同版 Word 转出，A4、页脚页码、中文字体） |
 | Excel / 表格文件 | `export_table` | `xxx.xlsx`（表头样式、冻结首行、自动筛选、列宽自适应） |
 | CSV | `export_table` | `xxx.csv`（带 BOM，Excel 双击不乱码） |
 
@@ -549,18 +557,37 @@ py -3.11 -m venv .venv
 
 | 产物类型 | 应用内怎么显示 | 说明 |
 |---|---|---|
-| HTML / SVG | iframe 直接渲染原文件 | 报告里的内联图表、矢量图都在 || PDF | 交给 WebView2 自带的阅读器 | 不自己转 HTML，翻页/缩放都是原生的 |
+| HTML / SVG | iframe 直接渲染原文件 | 报告里的内联图表、矢量图都在 |
+| PDF | 交给 WebView2 自带的阅读器 | 不自己转 HTML，翻页/缩放都是原生的 |
+| 音频/视频 | 原生 `<audio>` / `<video>` 播放器 | 支持播放/暂停/进度/音量/全屏；手机 `playsinline` |
+| NCM（网易云加密容器） | 点开自动解密出里面的 MP3/FLAC 再播放 | 只解密、不转码；不需要 ffmpeg；解密结果放预览缓存 |
+| MKV/AVI/WMV 等 | ffmpeg 转 MP4/M4A 后播放 | ffmpeg 是可选依赖；没有时给下载/系统播放器入口 |
 | 图片（png/jpg/gif/webp/bmp） | 内联成 `<img>`，居中 + 浅底 + 投影 | 透明 PNG 也能看清边界；超过 8 MB 只给提示，避免拖死面板 |
-| Word / docx | 服务端转一页 HTML | 段落、标题、列表、表格都能还原 |
-| Excel / CSV | 转成表格 | 表头加粗、斑马纹，最多 200 行 30 列 |
+| Word / docx | 内置 LibreOfficeKit 转 PDF，再逐页渲染成图片 | 和 Word 里打开一致的版式、分页、字体、表格（动画/交互除外） |
+| PowerPoint / pptx | 内置 LibreOfficeKit 转 PDF，再逐页渲染成图片 | 每一页都显示；母版、背景、渐变、图表、SmartArt 按内核渲染结果还原 |
+| Excel / xlsx | 内置 LibreOfficeKit 转 PDF，再逐页渲染成图片 | 所有 sheet / 打印页都列出，不再只截前 200 行 |
+| Excel / CSV | 转成表格 | 表头加粗、斑马纹，最多 200 行 30 列（CSV 仍用轻量表格预览） |
 | Markdown / 文本 / JSON | 等宽字体 + 保留换行 | 超过 6 万字符只显示前面部分 |
 | 其它（zip / exe / 无后缀） | 一页说明："这个类型预览不了，点下载" | 以前这里会直接弹下载，预览区一片空白 |
 
+> **Office 预览用嵌入的 `libreoffice-kit`**（DeepSeek Harness 同款
+> LibreOfficeKit 内核）：程序优先找 `ext/libreoffice-kit/bin/libreoffice-kit.exe`，
+> 不依赖系统安装的 LibreOffice。只有嵌入目录缺失时才回退系统 LibreOffice；
+> 两者都没有时 Word/PPT/Excel 会退回结构预览，并明确标注"不是原样渲染"。
+>
 > 接口层有个容易踩的点：`/api/file` 默认按**附件**下发（"下载"要的就是这个行为），
 > 预览时前端会带 `download=0` 走 `inline`。少了这个参数，iframe 里的 HTML 会被浏览器
 > 当成下载、预览区一片空白 —— 表现就是"只能在外部窗口打开"。
 
-预览是只读的，有行数/列数/字符数上限，五万行的表不会把界面拖死。
+预览是只读的：Office 文档按内置 LibreOfficeKit 分页逐页显示，不再截前 200 行；
+CSV / 文本仍有行数与字符数上限，避免一个超大日志把界面拖死。
+
+> 桌面版点预览会打开**独立 OS 窗口**，可以拖到主程序窗口外面、拖到另一块屏幕；
+> 自带下载 / 刷新 / 关闭，窗口大小和位置由系统记住。浏览器/手机没有原生窗口权限时
+> 才退回应用内浮层（浮层也支持拖动标题栏、右下角缩放、双击标题栏回中）。
+> 点进旧会话时，底部上下文圆环会立刻显示该会话已占用的 token 和模型窗口，
+> 不需要先发一句话才刷新。
+
 **一轮出了多个文件时，tab 栏会把它们全部列出**（HTML 排前面）——以前只给 HTML 建 tab，
 同一轮的 Excel 在 tab 栏里是看不见的，只能去对话末尾的卡片里点。
 
@@ -880,21 +907,26 @@ python scripts/make_release.py   # 打 exe + 技能 + 路线程序 + 使用说�
 
 两种包都不需要接收方安装 Python。
 
-### 一、单文件 exe
+### 一、程序目录（exe + 文档内核）
 
-`LAser.exe`（约 59 MB）已内置全部技能代码（`skills/`）和路线引擎代码（`ext/route/`）。
+`LAser.exe`（约 72 MB）已内置全部技能代码（`skills/`）和路线引擎代码（`ext/route/`）。
 第一次双击时，exe 会在自己旁边自动释放：
 
 ```
 LAser.exe
-├── .env            配置（默认 MOCK_LLM=1，离线可用；没有任何 Key）
-├── skills/         从 exe 里释放出来的技能（可改、可加、可卸载）
-├── ext/route/      路线引擎代码（只有代码；缓存和数据首次查询时联网生成）
-├── workspace/      工作目录
-│   ├── data/       放自己的 csv / xlsx
-│   └── output/     产物
-└── laser.log       日志
+├── .env                   配置（默认 MOCK_LLM=1，离线可用；没有任何 Key）
+├── skills/                从 exe 里释放出来的技能（可改、可加、可卸载）
+├── ext/route/             路线引擎代码（只有代码；缓存和数据首次查询时联网生成）
+├── ext/libreoffice-kit/   嵌入的 LibreOfficeKit 内核（约 182 MB，文档预览/PDF 用）
+├── workspace/             工作目录
+│   ├── data/              放自己的 csv / xlsx
+│   └── output/            产物
+└── laser.log              日志
 ```
+
+> `ext/libreoffice-kit/` 必须和 exe 放在一起；发布脚本 `scripts/make_release.py`
+> 会自动打包它。只把 `LAser.exe` 单独拷走时，文档预览会退回结构预览/系统
+> LibreOffice 回退。源目录里的 `ext/` 不进 Git，发布时由脚本带进 zip。
 
 包内规则：
 
@@ -964,7 +996,7 @@ python scripts/make_dev_kit.py --with-cache   # 连路线响应缓存一起带�
   “改哪里该看哪个文件”的映射表、已踩过的约定（Enter 发送要挡输入法、长输出预算别调小）、
   常见坑，最后一页是“交接清单”——跑通四条就算接上了。
 
-打包完成后会**解压再跑一遍自测**（`347/347`）来验证包是完整的，不是只看文件在不在。
+打包完成后会**解压再跑一遍自测**（`356/356`）来验证包是完整的，不是只看文件在不在。
 例如，发布检查曾发现：一开始把 `ext/route/cache` 整块排除了，但里面
 `cache/web/station_name.js` 是**车站字典**（必需），只有 `cache/api/` 才是可再生的响应缓存。
 
@@ -1103,7 +1135,9 @@ LAser/
 │   ├── config.py              配置 + 打包后双路径（资源目录 / 可写目录）
 │   ├── schemas.py             ★ Plan / Step / ToolResult 数据契约
 │   ├── sandbox.py             路径沙箱（读区只读 / 写区可写）
-│   ├── preview.py             docx/xlsx/csv/文本 → 预览 HTML
+│   ├── preview.py             Office → 逐页图；CSV/文本 → 预览 HTML
+│   ├── libreoffice.py         嵌入 libreoffice-kit（转 PDF / 逐页渲染）
+│   ├── output_layout.py       产物分类目录与命名规则
 │   ├── music.py               ★ 网易云音乐：搜索/推荐/取播放地址/代理音频流
 │   ├── registry.py            工具注册中心 + ToolContext
 │   ├── skills.py              ★ 技能发现 / 依赖补齐 / 按需加载（skills/ 目录）
@@ -1133,6 +1167,7 @@ LAser/
 │       ├── chart.py           make_chart（内联 SVG）
 │       ├── report.py          render_report（成品 HTML）
 │       ├── export.py          export_document（docx/pdf）/ export_table（xlsx/csv）
+│       ├── pptx.py            create_pptx（快速版式 / spec 设计 / 母版）
 │       └── web.py             web_search / fetch_url（联网，需授权）
 ├── plugins/                  ★ 插件：给**程序**加行为（事件/接口/命令），与技能分工不同
 │   ├── README.md              插件怎么写（六个扩展点 + dsh 兼容说明）
@@ -1147,17 +1182,19 @@ LAser/
 │   └── travel/                路线规划 / 旅行计划（skill.json + prompt.md）
 │       └── tools/             route.py（route_plan）+ travel.py（travel_plan）
 ├── ext/route/                 路线引擎代码（planner.py + app.py + scrape.py；数据/缓存在本机生成）
+├── ext/libreoffice-kit/       嵌入的 LibreOfficeKit 内核（文档预览/PDF，随发布包分发）
 ├── web/index.html             前端（单文件，原生 JS）
+├── web/preview.html           独立预览窗壳（桌面版可拖到主程序外）
 ├── scripts/
 │   ├── make_sample_data.py    样例数据
 │   ├── make_icon.py           生成图标（ico / png / web/logo.png / splash）
-│   └── selftest.py            自测用例集（347 条）
+│   └── selftest.py            自测用例集（356 条）
 ├── docs/
 │   ├── 技术报告.md
 │   └── 优化评审.md            本轮加固了哪些地方、还有哪些没做（含理由）
 └── workspace/                 默认工作区（读区/写区都能改到别处）
     ├── data/                  默认读区：用户数据（只读）
-    ├── output/<run_id>/       默认写区：成品与图表（可写）
+    ├── output/                默认写区：按类型分到 docs/word、docs/pptx、data/excel…
     └── runs/<run_id>/         运行记录 task.txt / plan.json / trace.jsonl
 ```
 
@@ -2838,7 +2875,7 @@ python -m app.cli --mock "..."                      # 强制离线规则模式
 python scripts/selftest.py
 ```
 
-347 条用例，覆盖沙箱越界与多读区/多写区权限、音乐解析与错误分档、等待提示、技能启停与依赖补齐、提示词按需加载、会话记忆与会话列表、工具错误语义、数据质量告警、危险操作确认、
+356 条用例，覆盖沙箱越界与多读区/多写区权限、音乐解析与错误分档、等待提示、技能启停与依赖补齐、提示词按需加载、会话记忆与会话列表、工具错误语义、数据质量告警、危险操作确认、
 联网授权与内网拦截、大模型脏输出解析、配置容错、外部程序接入（路线程序加载 / 参数校验 / 结构化输出）、
 多智能体（依赖修正 / 批次挑选 / 从 AI 纠错 / 凭据继承 / 提示词一致性）、
 端到端全链路（含「点停止后以 cancelled 收尾」）。当前全部通过。
@@ -2968,7 +3005,7 @@ python scripts/selftest.py
 
 | 阶段 | 耗时 | 说明 |
 |---|---|---|
-| 自解压 | ~2.5 s | onefile 每次启动要把 59 MB 解到临时目录，这一段在 Python 代码跑起来之前，程序无法干预 |
+| 自解压 | ~2.5 s | onefile 每次启动要把 72 MB 解到临时目录，这一段在 Python 代码跑起来之前，程序无法干预 |
 | 窗口出现 | ~3.5 s | 窗口一出现就是**启动页**（logo + 进度条），不会黑屏 |
 | 界面可用 | ~4 s | 本地服务就绪后自动切到主界面 |
 
