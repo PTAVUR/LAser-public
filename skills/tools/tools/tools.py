@@ -122,7 +122,7 @@ def _tool_make(ctx: ToolContext, name: str, purpose: str, code: str,
 
     if sample is not None:
         res = toolsmith.run_tool(cfg, slug, sample, ctx)
-        data["sample"] = res
+        data["sample"] = toolsmith.jsonable(res)
         if res.get("ok"):
             out += f"\n用样例参数试跑了一次，成功：{_brief(res.get('value'))}"
         else:
@@ -145,6 +145,7 @@ def _tool_run(ctx: ToolContext, name: str, args: dict[str, Any] | None = None) -
     toolsmith.touch_run(cfg, name)
     val = res.get("value")
     summary, data = _unpack(val)
+    data = toolsmith.jsonable(data)
     # 生成的工具会把成品路径放在 artifacts 里（ctx.sandbox.rel(...) 那种虚拟路径），
     # 往上带一层：不带的话界面上只有一句话，用户还得自己去 output 目录里翻。
     arts: list[str] = []
@@ -153,6 +154,13 @@ def _tool_run(ctx: ToolContext, name: str, args: dict[str, Any] | None = None) -
         if isinstance(raw, (str, Path)):
             raw = [raw]
         arts = [str(x) for x in raw if str(x).strip()][:8]
+        if not arts:
+            payload = val.get("data") if isinstance(val.get("data"), dict) else val
+            for key in ("output", "path", "file", "out"):
+                cand = payload.get(key) if isinstance(payload, dict) else None
+                if isinstance(cand, (str, Path)) and str(cand).strip():
+                    arts.append(str(ctx.sandbox.rel(Path(cand))))
+                    break
     return ToolResult(ok=True, summary=summary or f"`{name}` 执行完成",
                       data=data, artifacts=arts)
 

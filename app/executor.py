@@ -1,4 +1,4 @@
-﻿"""执行器：项目的心脏 —— 规划 → 执行 → 校验 → 重规划 的主循环。
+"""执行器：项目的心脏 —— 规划 → 执行 → 校验 → 重规划 的主循环。
 
 任务书红线要求「规划→执行主循环必须自己实现」，这个文件就是那段代码：
 没有用任何 Agent 框架，循环、状态机、重规划触发条件、步数上限全在这里手写。
@@ -18,6 +18,7 @@ from .context_window import info as context_info
 from .llm import LLM
 from .planner import (PlanAbort, PlanFailed, Planner, PlanProgress, PlanRedirected,
                      RunCancelled, _arg_refs, answer_insufficient)
+from .progress import ProgressLedger
 from .registry import ToolContext, ToolRegistry
 from .runtime import RunSession
 from .sandbox import Sandbox
@@ -472,6 +473,7 @@ class _Run:
             # 远程运行 + 没有写入租约：write_file 等直接落盘工具在工具层拒绝。
             allow_write=getattr(self.session, "remote_write_allowed", True),
             remote=getattr(self.session, "remote_run", False),
+            progress=ProgressLedger(),
         )
         self.planner = Planner(self.cfg, self.registry, self.ctx)
 

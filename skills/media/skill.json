@@ -25,5 +25,21 @@
     "repo": "https://github.com/mpv-player/mpv",
     "license": "mpv: GPL-2.0-or-later；foobar2000: 闭源免费（非自由软件）",
     "note": "音视频的解码、编码、抓帧全部由这两个程序完成，本项目只调用它们的命令行；完整声明见 skills/media/NOTICE.md"
-  }
+  },
+  "triggers": [
+    "音频",
+    "视频",
+    "时长",
+    "分辨率",
+    "裁剪",
+    "截取",
+    "抓帧",
+    "画面",
+    "音轨",
+    "播放",
+    "试听",
+    "mp3",
+    "mp4",
+    "wav"
+  ]
 }

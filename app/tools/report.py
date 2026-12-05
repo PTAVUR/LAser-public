@@ -28,7 +28,18 @@ class ReportArgs(BaseModel):
                                           "也可以直接写画图那一步的 id（如 s3）")
     tables: list[str] = Field(default_factory=list, description="要附上的明细表所在步骤 id")
     table_title: str = Field(default="汇总明细", description="明细表的小标题")
-    conclusion: str = Field(default="", description="结论与建议，可分行")
+    conclusion: str = Field(
+        default="",
+        description=("结论与建议，可分行。规划阶段还不知道具体数字时，"
+                     "这里只写口径/结构；具体数字交给 conclusion_from，"
+                     "不要把猜的数字写死。"),
+    )
+    conclusion_from: list[str] = Field(
+        default_factory=list,
+        description=("结论引用的步骤 id（如 [\"s2\",\"s3\"]）。"
+                     "工具会把这些步骤的真实结果（摘要/表格）拼成【数据结论】。"
+                     "规划时不知道数字就填这里，不要在 conclusion 里编数字。"),
+    )
     filename: str = Field(default="report.html", description="输出文件名")
 
 
@@ -125,6 +136,46 @@ def _kpis_html(frames: list[pd.DataFrame]) -> str:
     return f'<div class="kpis">{inner}</div>'
 
 
+def _conclusion_from_steps(ctx: ToolContext, sids: list[str]) -> tuple[list[str], list[str]]:
+    """把 `conclusion_from` 里的步骤结果压成几条带真实数字的结论。
+
+    为什么要有这个参数：规划时模型还没执行 aggregate，写不出“最高区域是华东、
+    金额 8,811,934.56”这种结论；硬写只能编。以前模型只能在
+    “conclusion 留空 / 改用 export_document / 写死数字”之间猜，实测会陷入复读。
+    现在给它一条正路：把步骤 id 填进来，由工具用真实结果补结论。
+
+    只读取 `ctx.step_results`（循环在每步结束后写入），不重新算数据。
+    找不到结果或结果失败的步骤单独返回，由调用方决定报错还是警告。
+    """
+    lines: list[str] = []
+    missing: list[str] = []
+    seen: set[str] = set()
+    for raw in sids or []:
+        sid = str(raw or "").strip()
+        if not sid or sid in seen:
+            continue
+        seen.add(sid)
+        res = ctx.step_results.get(sid)
+        if res is None or not getattr(res, "ok", False):
+            missing.append(sid)
+            continue
+        text = str(getattr(res, "summary", "") or "").strip()
+        if not text:
+            frame = getattr(res, "frame", None)
+            if frame is not None and len(frame):
+                try:
+                    text = frame.head(3).to_string(index=False)
+                except Exception:  # noqa: BLE001
+                    text = ""
+        if not text:
+            missing.append(sid)
+            continue
+        if len(text) > 500:
+            text = text[:499].rstrip() + "…"
+        lines.append(f"- {sid}：{text}")
+    return lines, missing
+
+
 def _resolve_chart(artifacts_dir: Path, name: str) -> Path | None:
     """找出模型引用的那张图。
 
@@ -214,10 +265,13 @@ def _render_report(
     tables: list[str] | None = None,
     table_title: str = "汇总明细",
     conclusion: str = "",
+    conclusion_from: list[str] | None = None,
     filename: str = "report.html",
 ) -> ToolResult:
     charts = charts or []
     tables = tables or []
+    conclusion_from = conclusion_from or []
+    warnings: list[str] = []
 
     chart_html = []
     missing_charts = []
@@ -246,6 +300,24 @@ def _render_report(
             continue
         frames.append(df)
         table_html += _table_html(df, table_title)
+
+    # 规划时不知道数字的结论：从结论引用的步骤里补真实摘要。
+    # 这是给模型的“正路”，避免它在 conclusion 留空 / 改用导出工具 / 写死数字
+    # 之间反复猜（2026-12-04 A 组复读实测）。
+    if conclusion_from:
+        lines, missing = _conclusion_from_steps(ctx, conclusion_from)
+        if missing:
+            warnings.append(f"conclusion_from 里这些步骤没有可用结果：{missing}")
+        if lines:
+            derived = "【数据结论】\n" + "\n".join(lines)
+            conclusion = (conclusion.strip() + "\n\n" + derived).strip() \
+                if conclusion.strip() else derived
+        elif not conclusion.strip():
+            return ToolResult(
+                ok=False, error_code="BAD_ARGS",
+                error=f"conclusion_from 里的步骤没有可用结果：{missing}；"
+                      "请填写已完成的 aggregate/contrast 步骤 id，或改用 conclusion 写口径。",
+            )
 
     if not chart_html and not table_html and not (summary or conclusion):
         return ToolResult(
@@ -284,12 +356,21 @@ def _render_report(
     name = out.name
     out.write_text(html, encoding="utf-8")
 
-    warnings = [f"找不到图表 {missing_charts}，已在报告中跳过"] if missing_charts else []
+    if missing_charts:
+        warnings.append(f"找不到图表 {missing_charts}，已在报告中跳过")
+    # 把结论原文塞进 summary：下游 planner/verify 只看得到 summary/board，
+    # 看不到 HTML 里面；不暴露它就会反复猜“报告到底有没有写数字”。
+    concl_preview = " ".join(str(conclusion or "").split())[:220]
+    summary = f"生成报告 {name}（{len(chart_html)} 图 / {len(frames)} 表）"
+    if concl_preview:
+        summary += f"；结论：{concl_preview}"
     return ToolResult(
         ok=True,
         data={"artifact": name, "charts": len(chart_html), "tables": len(frames),
+              "conclusion_from": len(conclusion_from),
+              "conclusion_chars": len(str(conclusion or "")),
               "bytes": len(html.encode("utf-8"))},
-        summary=f"生成报告 {name}（{len(chart_html)} 图 / {len(frames)} 表）",
+        summary=summary,
         warnings=warnings,
         artifacts=[ctx.sandbox.rel(out)],
     )
@@ -298,7 +379,9 @@ def _render_report(
 TOOLS = [
     Tool(
         name="render_report",
-        description="把图表、明细表和文字组装成一份可下载的 HTML 报告（最终成品）",
+        description=("把图表、明细表和文字组装成一份可下载的 HTML 报告（最终成品）。"
+                     "规划时不知道数字就在 conclusion_from 填聚合/对比步骤 id，"
+                     "工具会补真实数据结论；不要在 conclusion 里编数字。"),
         category="render",
         args_model=ReportArgs,
         fn=_render_report,

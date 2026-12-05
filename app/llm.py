@@ -113,18 +113,97 @@ def _short(text: str, limit: int = 300) -> str:
     return t[:limit] + ("…" if len(t) > limit else "")
 
 
-def _repetition_sample(text: str) -> str:
-    """找出"连续复读"的样本；没有就返回空串。
+def _norm_repeat(text: str) -> str:
+    """给"近似复读"用的归一化：去掉空白和标点，只留下字/数字。
 
-    只用于 planning 的 reasoning 流：同一行/同一句连续 3 次，或同一段
-    >=40 字的内容连续 3 次，才判为复读。正常引用同一句话两次不会被误杀。
+    T5 实测：模型会把同一段理由换几个标点、加几个空格再抄一遍；
+    只比较原文会让它一直溜到 max_tokens。归一化后再做窗口计数，
+    才能在不误杀正常表格/代码的前提下提前发现。
+    """
+    return re.sub(r"[\s\W_]+", "", (text or "").lower())
+
+
+def _near_repeat_sample(text: str, *, kind: str = "reason") -> str:
+    """归一化后的块/句重复检测；没有就返回空串。
+
+    只对长文本生效，窗口 80~120 字。reason 更敏感（规划推理复读代价最高），
+    content 稍宽松，避免把正常的 Markdown 列表/表格误判。
+    """
+    if not text or len(text) < 240:
+        return ""
+    low = text.lstrip()
+    # 合法 JSON 计划里的重复键/工具名是结构，不是复读；交给 parse_json 处理。
+    if kind == "content" and low[:1] in ("{", "["):
+        return ""
+    norm = _norm_repeat(text)
+    if len(norm) < 240:
+        return ""
+    window = 80 if kind == "reason" else 120
+    need = 3
+    # 只看尾部一段：规划复读通常在最近几千字里形成；扫全文会拖慢流式回调。
+    start = max(0, len(norm) - 20000)
+    counts: dict[str, int] = {}
+    for i in range(start, max(start, len(norm) - window + 1), 10):
+        key = norm[i:i + window]
+        if len(key) < window:
+            break
+        n = counts.get(key, 0) + 1
+        counts[key] = n
+        if n >= need:
+            return text[-min(len(text), 400):]
+    # 句子级近似：只对长句、出现 4 次才判；短句的重复多半是强调/字段名。
+    sentences = [s.strip() for s in re.split(r"(?<=[。！？!?；;])", text) if s.strip()]
+    seen: dict[str, int] = {}
+    for s in sentences:
+        key = _norm_repeat(s)
+        if len(key) < 80:
+            continue
+        seen[key] = seen.get(key, 0) + 1
+        if seen[key] >= 4:
+            return s
+    return ""
+
+
+def _repetition_sample(text: str, *, kind: str = "reason") -> str:
+    """找出"复读"的样本；没有就返回空串。
+
+    先保留原来的精确连续复读检测；再加归一化后的近似块/句检测。
+    `kind=reason` 用于推理流，`kind=content` 用于正文，`kind=text` 用于收尾文本。
     """
     if not text:
         return ""
+    # 长段落只要原样出现两次就足够可疑；模型复读并不总是相邻，
+    # 也可能在几段别的推演之后又抄回来。验收口径也是“≥80 字 ≥2 次”。
+    paras = [p.strip() for p in re.split(r"\n\s*\n", text) if p.strip()]
+    seen_para: dict[str, int] = {}
+    for p in paras:
+        seen_para[p] = seen_para.get(p, 0) + 1
+        if len(p) >= 80 and seen_para[p] >= 2:
+            return p
+    # 短段落重复很多次同样是打转（42 字 × 15 次见过）；别只盯长段落。
+    for p, n in seen_para.items():
+        if len(p) >= 30 and n >= 4:
+            return p
+    near = _near_repeat_sample(text, kind=kind)
+    if near:
+        return near
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     if len(lines) >= 3:
         a, b, c = lines[-3], lines[-2], lines[-1]
         if len(a) >= 12 and a == b == c:
+            return a
+    # 多行整块复读：同一块连续出现 3 次。模型很爱把同一段理由
+    # 换行后再抄两遍，单看最后三行反而不相等，会漏掉。
+    if len(lines) >= 6:
+        for k in range(2, min(12, len(lines) // 3) + 1):
+            c = lines[-k:]
+            if lines[-3 * k:-2 * k] == lines[-2 * k:-k] == c:
+                return "\n".join(c)
+    # 段落整体复读（空行分隔）
+    blocks = [b.strip() for b in re.split(r"\n\s*\n", text) if b.strip()]
+    if len(blocks) >= 3:
+        a, b, c = blocks[-3], blocks[-2], blocks[-1]
+        if len(a) >= 40 and a == b == c:
             return a
     sentences = [s.strip() for s in re.split(r"(?<=[。！？!?])", text) if s.strip()]
     if len(sentences) >= 3:
@@ -608,6 +687,10 @@ class LLM:
         self.last_finish_reason = getattr(resp.choices[0], "finish_reason", None)
         text = resp.choices[0].message.content or ""
         text = g.restore(text) if g else text
+        # 收尾/联网作答也要有复读保护：以前只去连续相同行，近似复读会整段交付。
+        hit = _repetition_sample(text, kind="text")
+        if hit:
+            raise LLMRepetition(hit)
         return _collapse_repeats(text)
 
     def chat_json(self, system: str, user: str, retries: int = 2,
@@ -629,24 +712,41 @@ class LLM:
         ]
         budget = max_tokens
         last_err: Exception | None = None
+        # 复读重试时关掉思考链：同一段推理已经证明会打转，再给它一次
+        # “继续想”只会继续复读；直接让它按已有信息输出 JSON 更可靠。
+        quiet_retry = False
         for _attempt in range(retries + 1):
             self.last_finish_reason = None
             try:
-                raw = (
-                    self._stream_call(messages, on_delta, budget, timeout)
-                    if on_delta is not None
-                    else self.chat_with_messages(messages, budget, timeout)
-                )
+                if quiet_retry:
+                    raw = self.chat_with_messages(
+                        messages, budget, timeout, thinking=False,
+                        detect_repetition=True)
+                else:
+                    raw = (
+                        self._stream_call(messages, on_delta, budget, timeout)
+                        if on_delta is not None
+                        else self.chat_with_messages(
+                            messages, budget, timeout, detect_repetition=True)
+                    )
             except LLMRepetition as e:
                 last_err = e
                 if _attempt >= retries:
                     break
-                messages.append({"role": "assistant", "content": "（推理因复读被截断）"})
+                quiet_retry = True
+                messages.append({"role": "assistant", "content": "（回答因复读被截断）"})
                 messages.append({
                     "role": "user",
                     "content": (
-                        f"你刚才在推理里反复重复同一段：{e.sample[:120]}。"
-                        "不要再复读；基于已经得到的信息，直接输出完整 JSON。"
+                        f"你刚才在回答/推理里反复重复同一段：{e.sample[:120]}。"
+                        "不要再复读；基于已经得到的信息，直接输出完整 JSON。\n"
+                        "如果卡在“规划时不知道数字 / 该选哪个工具”上，按默认规则直接决策：\n"
+                        "- 报告/Word 正文不需要在规划时写数字：用 conclusion_from 或 from_step；\n"
+                        "- 不要在 render_report / export_document / write_file 之间反复比较，"
+                        "选一个能产出交付物的即可；\n"
+                        "- 口径/定义有歧义（平均单笔销售额、客单价）按默认：每行一笔，"
+                        "对销售额取 mean，写进 assumptions，不要反复推演；\n"
+                        "- 仍未确定就输出当前最优计划，不要继续推演。"
                     ),
                 })
                 continue
@@ -714,6 +814,7 @@ class LLM:
         def run() -> str:
             parts.clear()
             reason_all = ""
+            content_all = ""
             if g:
                 g.reset_stream()      # 重试时不能带着上一次没吐完的半截占位符
             self.last_finish_reason = None
@@ -751,12 +852,18 @@ class LLM:
                     reason = getattr(delta, "reasoning_content", None)
                     if reason:
                         reason_all += reason
-                        hit = _repetition_sample(reason_all)
+                        hit = _repetition_sample(reason_all, kind="reason")
                         if hit:
                             raise LLMRepetition(hit)
                         emit("reason", reason)
                     text = getattr(delta, "content", None)
                     if text:
+                        content_all += text
+                        # 复读不一定在 reasoning_content 里：有些网关把整段
+                        # 理由直接塞进 content，之前只查 reason 会一直漏。
+                        hit = _repetition_sample(content_all, kind="content")
+                        if hit:
+                            raise LLMRepetition(hit)
                         parts.append(text)
                         emit("content", text)
             finally:
@@ -847,7 +954,8 @@ class LLM:
     def chat_with_messages(self, messages: list[dict], max_tokens: int = 2400,
                            timeout: float | None = None,
                            thinking: bool | None = None,
-                           penalty: bool = False) -> str:
+                           penalty: bool = False,
+                           detect_repetition: bool = False) -> str:
         """`thinking=False` 要求网关关掉推理链。
 
         为什么要这个开关：这个模型对"起个标题"这种小活也会先想一两千 token，
@@ -880,4 +988,8 @@ class LLM:
         self.last_finish_reason = getattr(resp.choices[0], "finish_reason", None)
         text = resp.choices[0].message.content or ""
         text = g.restore(text) if g else text
+        if detect_repetition:
+            hit = _repetition_sample(text, kind="text")
+            if hit:
+                raise LLMRepetition(hit)
         return _collapse_repeats(text) if penalty else text

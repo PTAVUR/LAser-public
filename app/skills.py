@@ -120,6 +120,11 @@ class Skill:
     summary: str = ""
     path: Path | None = None
     prompt: str = ""
+    # 路由元数据：让规划器只加载“这次可能用到”的技能规则。
+    # route_hint 来自 skill.json，是给人看的一句话能力边界；
+    # triggers 是机器用的短词/短语，不写就退回 examples 里自动抽。
+    route_hint: str = ""
+    triggers: list[str] = field(default_factory=list)
     requires: list[str] = field(default_factory=list)
     modules: list[str] = field(default_factory=list)
     # 一句话"能干什么"：输入框提示里用来交代能力（可省）
@@ -155,6 +160,8 @@ class Skill:
             "id": self.id,
             "name": self.name,
             "summary": self.summary,
+            "route_hint": self.route_hint,
+            "triggers": list(self.triggers),
             "requires": list(self.requires),
             "tools": list(self.tools),
             "hint": self.hint,
@@ -343,6 +350,9 @@ def _mk_skill(path: Path) -> Skill:
         id=sid,
         name=str(data.get("name") or sid),
         summary=str(data.get("summary") or ""),
+        route_hint=str(data.get("route_hint") or ""),
+        triggers=[str(x).strip().lower() for x in (data.get("triggers") or [])
+                  if str(x).strip()],
         path=path,
         requires=[str(x) for x in (data.get("requires") or [])],
         module_needs={str(k): str(v) for k, v in (data.get("module_needs") or {}).items()},

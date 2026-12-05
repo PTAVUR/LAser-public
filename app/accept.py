@@ -176,7 +176,13 @@ def check(executor) -> dict:
             table = None
             data = getattr(res, "data", None)
             if isinstance(data, dict):
-                table = data.get("table") or data.get("rows") or data.get("methods")
+                # `rows` 可能是整数（aggregate/contrast 都带行数），不能拿它当表；
+                # 只有 table / methods 这类真正的集合才参与下面的 len() 判断。
+                for key in ("table", "methods"):
+                    candidate = data.get(key)
+                    if isinstance(candidate, (list, tuple, dict)):
+                        table = candidate
+                        break
             frame = getattr(res, "frame", None)
             n = -1
             try:

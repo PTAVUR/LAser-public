@@ -1,4 +1,4 @@
-﻿"""自测用例集（技术报告「测试用例」一节的直接来源）。
+"""自测用例集（技术报告「测试用例」一节的直接来源）。
 
     python scripts/selftest.py
 
@@ -303,6 +303,8 @@ def main() -> int:
         lambda: _code(REG.call("aggregate", {"source": "data/_selftest_sales.csv",
                                              "group_by": [], "metric": "销量"}, c),
                       "BAD_ARGS"))
+    case("进度护栏：无进展只拦原做法，新做法放行；生成工具相对路径可读")(
+        lambda: _ok(_progress_guard_contract()))
     case("配置项写错不该让程序起不来")(lambda: _ok(_bad_float_env()))
 
     print("\n[2b] 真实模型常踩的两个坑")
@@ -392,6 +394,7 @@ def main() -> int:
     print("\n[2i] 技能目录（可勾选）")
     case("扫到「路线规划 / 旅行计划」且带两个工具")(lambda: _ok(_skills_listed(tmp)))
     case("子项：只勾 C++ 就不带 Python 的规则")(lambda: _ok(_skills_subskill_prompt(tmp)))
+    case("系统提示词按任务加载技能规则（普通任务不背全部技能）")(lambda: _ok(_prompt_lazy_skills(c)))
     case("停用技能后工具真的不在注册表里")(lambda: _ok(_skills_disabled_tools_gone()))
     case("停用技能后提示词里也没有它")(lambda: _ok(_skills_prompt_gone()))
     case("依赖补齐：只勾 A 时 B 被自动带上")(lambda: _ok(_skills_dependency(tmp)))
@@ -1473,6 +1476,11 @@ def run(args, ctx):
     return {"ok": True, "summary": "写了 out.txt"}
 """
     accept_ok = toolsmith.check_code(good) == []
+    # 生成 PPT 的工具必须能 import pptx，不然模型会在“允不允许”上反复打转。
+    pptx_ok = toolsmith.check_code("""def run(args, ctx):
+    from pptx import Presentation
+    return {"ok": True}
+""") == []
 
     out = tmp / "tools_out"
     out.mkdir(parents=True, exist_ok=True)
@@ -1483,6 +1491,7 @@ def run(args, ctx):
 
         return types.SimpleNamespace(
             cfg=cfg, sandbox=sb, artifacts_dir=out,
+            out_path=lambda name: out / name,
             confirm=lambda req: agree, emit=lambda e: None,
             cancelled=lambda: False, network_allowed=False)
 
@@ -1490,6 +1499,19 @@ def run(args, ctx):
     saved_ok = all((folder / n).is_file() for n in ("skill.json", "prompt.md", "tool.py"))
     res = toolsmith.run_tool(cfg, "demo_writer", {}, _ctx(True), timeout=10)
     run_ok = bool(res.get("ok")) and (out / "out.txt").read_text(encoding="utf-8") == "hi"
+
+    # PPT 工具链：允许 import pptx 还不够，真实跑一次并落盘才能证明依赖/路径都对。
+    pptx_code = """def run(args, ctx):
+    from pptx import Presentation
+    prs = Presentation()
+    prs.slides.add_slide(prs.slide_layouts[6])
+    out = ctx.out_path("demo.pptx")
+    prs.save(str(out))
+    return {"ok": True, "summary": "ok", "artifacts": [ctx.sandbox.rel(out)]}
+"""
+    toolsmith.save_tool(cfg, "demo_pptx", "生成测试 PPT", {}, pptx_code)
+    pptx_run = toolsmith.run_tool(cfg, "demo_pptx", {}, _ctx(True), timeout=30)
+    pptx_runtime_ok = bool(pptx_run.get("ok")) and (out / "demo.pptx").is_file()
 
     escape = """def run(args, ctx):
     open("C:/Windows/evil.txt", "w").write("x")
@@ -1545,9 +1567,9 @@ def run(args, ctx):
     snippet_ok = ("boom_tool" in snip) or ("args[\"n\"]" in snip)
     digest_ok = "工具箱" in build_digest(root) and "boom_tool" in build_digest(root)
 
-    return (loaded and no_ghost and reject_ok and accept_ok and saved_ok
-            and run_ok and guard_ok and deny_ok and subs_ok and word_ok
-            and list_ok and use_ok
+    return (loaded and no_ghost and reject_ok and accept_ok and pptx_ok
+            and saved_ok and run_ok and pptx_runtime_ok and guard_ok and deny_ok
+            and subs_ok and word_ok and list_ok and use_ok
             and trace_ok and snippet_ok and digest_ok)
 
 
@@ -1653,8 +1675,16 @@ def _robustness(tmp: Path) -> bool:
     except HTTPException as e:
         traced = e.status_code == 400
 
+    # 复读保护：同一段理由或同一多行块连续三遍就要能截断，不能等到 JSON 被撞坏。
+    from app.llm import _repetition_sample
+
+    one = "我们可以用 python-pptx 生成 PPT，但需要先确认工具箱是否允许这个库。"
+    rep_ok = bool(_repetition_sample("\n\n".join([one] * 3)))
+    rep_ok = rep_ok and bool(_repetition_sample(
+        "\n".join(["第一行理由内容", "第二行理由内容"] * 3)))
+
     return bool(purge_ok and finish_ok and fanout_ok and detach_ok and evict_ok
-                and thread_ok and save_ok and ids_ok and traced)
+                and thread_ok and save_ok and ids_ok and traced and rep_ok)
 
 
 def _multi_client(tmp: Path) -> bool:
@@ -2991,6 +3021,28 @@ def _skills_subskill_prompt(tmp: Path) -> bool:
             and got.available is True
             # 教学技能自己带 create_lesson（造课），勾哪门课它都在 —— 学了 C++ 也可能想学别的
             and got.tools == ["create_lesson"])
+
+
+def _prompt_lazy_skills(ctx) -> bool:
+    """普通数据任务只带技能索引；只有匹配的任务才加载完整技能规则。"""
+    from app.config import CONFIG
+    from app.planner import Planner
+    from app.skills import build_registry
+
+    reg = build_registry(CONFIG)
+    planner = Planner(CONFIG, reg, ctx)
+    generic = planner.system_prompt_for("分析 data/sales.csv，按品类汇总销售额并生成网页报告。")
+    convert = planner.system_prompt_for("把 data/demo.docx 转成 PDF。")
+    kb = planner.system_prompt_for("根据知识库回答差旅住宿标准，并标出来源。")
+    return bool(
+        len(planner.system_prompt) < 7000
+        and len(generic) < 7000
+        and "格式转换" in convert
+        and len(convert) < 16000
+        and "知识库检索" in kb
+        and len(kb) < 10000
+        and len(reg.skill_prompt_text()) > len(reg.skill_prompt_text(compact=True))
+    )
 
 
 def _teach_create_lesson(tmp: Path) -> bool:
@@ -11344,6 +11396,7 @@ def _orchestrator_cases() -> None:
 
     old_mock, old_arch, old_verify = CONFIG.mock, CONFIG.agent_arch, CONFIG.orch_verify
     old_planner, old_worker = CONFIG.orch_planner_model, CONFIG.orch_worker_model
+    old_planner_on = CONFIG.orch_planner
     object.__setattr__(CONFIG, "mock", True)
     object.__setattr__(CONFIG, "agent_arch", "classic")
     made: list[str] = []
@@ -12087,14 +12140,17 @@ def _orchestrator_cases() -> None:
         env_backup = ENV_PATH.read_bytes() if ENV_PATH.exists() else None
         try:
             def arch_roundtrip():
-                apply_orch_settings(agent_arch="orchestrator", orch_verify=False,
-                                    orch_planner_model="m-plan", orch_worker_model="m-work")
+                apply_orch_settings(agent_arch="orchestrator", orch_planner=False,
+                                    orch_verify=False, orch_planner_model="m-plan",
+                                    orch_worker_model="m-work")
                 text = ENV_PATH.read_text(encoding="utf-8")
                 _assert(CONFIG.agent_arch == "orchestrator", "内存里的架构没切过去")
+                _assert(CONFIG.orch_planner is False, "规划器开关没热更新")
                 _assert(CONFIG.orch_verify is False, "复核开关没写进去")
                 _assert(CONFIG.orch_planner_model == "m-plan", "规划模型没热更新")
                 _assert(CONFIG.orch_worker_model == "m-work", "执行模型没热更新")
                 _assert("AGENT_ARCH=orchestrator" in text, "AGENT_ARCH 没落盘")
+                _assert("ORCH_PLANNER=0" in text, "ORCH_PLANNER 没落盘")
                 _assert("ORCH_VERIFY=0" in text, "ORCH_VERIFY 没落盘")
                 _assert("ORCH_PLANNER_MODEL=m-plan" in text, "规划模型没落盘")
                 _assert("ORCH_WORKER_MODEL=m-work" in text, "执行模型没落盘")
@@ -12104,6 +12160,7 @@ def _orchestrator_cases() -> None:
             if env_backup is not None:
                 ENV_PATH.write_bytes(env_backup)      # 字节级还原，不留测试痕迹
             object.__setattr__(CONFIG, "agent_arch", old_arch)
+            object.__setattr__(CONFIG, "orch_planner", old_planner_on)
             object.__setattr__(CONFIG, "orch_verify", old_verify)
             object.__setattr__(CONFIG, "orch_planner_model", old_planner)
             object.__setattr__(CONFIG, "orch_worker_model", old_worker)
@@ -12113,6 +12170,7 @@ def _orchestrator_cases() -> None:
 
         rid4 = "orch-dispatch-" + time.strftime("%H%M%S")
         object.__setattr__(CONFIG, "agent_arch", "orchestrator")
+        object.__setattr__(CONFIG, "orch_planner", True)
         disp = QuietSession(rid4, _NullLoop(), "分析这批销售数据，出一份报告",
                             True, "mock")
         made.append(rid4)
@@ -12123,6 +12181,20 @@ def _orchestrator_cases() -> None:
         case("接线：新架构下 run_started 有 arch 标记")(lambda: _ok(
             any(e.get("type") == "run_started" and e.get("arch") == "orchestrator"
                 for e in disp.history)))
+
+        # 规划器关闭：仍是 orchestrator 架构，但不进规划/复核循环，直接跑 worker。
+        rid4b = "orch-worker-only-" + time.strftime("%H%M%S")
+        object.__setattr__(CONFIG, "orch_planner", False)
+        worker_only = QuietSession(rid4b, _NullLoop(), "分析这批销售数据，出一份报告",
+                                   True, "mock")
+        made.append(rid4b)
+        api_runs._run_thread(worker_only, worker_only.task, [], None, "")
+        wfin = [e for e in worker_only.history if e.get("type") == "run_finished"]
+        case("接线：规划器关闭时由执行模型直接完成")(lambda: _ok(
+            worker_only.finished and bool(wfin) and wfin[0]["status"] == "done"
+            and any(e.get("type") == "notice"
+                    and "规划器已关闭" in str(e.get("message") or "")
+                    for e in worker_only.history)))
 
         # 回到 classic：分流必须还认老路径（防止接线把老架构改坏）
         object.__setattr__(CONFIG, "agent_arch", "classic")
@@ -12158,9 +12230,17 @@ def _orchestrator_cases() -> None:
                 model_check.probe_concurrency = old_probe
             codes = [x["code"] for x in result["errors"]]
             assert not result["ok"] and "SAME_MODEL_NO_CONCURRENCY" in codes, codes
+            # 规划器关闭时，旧 planner_id 失效不能阻止保存/起跑。
+            worker_only = model_check.validate_orchestrator(
+                CONFIG, "missing-planner-id", mid, probe=False,
+                planner_enabled=False)
+            worker_codes = [x["code"] for x in worker_only["errors"]]
+            assert ("PLANNER_MISSING" not in worker_codes
+                    and "PLANNER_DISABLED" not in worker_codes
+                    and "SAME_MODEL_NO_CONCURRENCY" not in worker_codes), worker_codes
             html = (CONFIG.web_dir / "index.html").read_text(encoding="utf-8")
             assert "sOrchPlannerBtn" in html and "sOrchWorkerBtn" in html
-            assert "orch-pick-menu" in html
+            assert 'id="sOrchPlanner"' in html and "orch-pick-menu" in html
             return True
 
         case("多机器人：同模型+串行网关在保存前报错，设置页有双选择器")(
@@ -12168,6 +12248,7 @@ def _orchestrator_cases() -> None:
     finally:
         object.__setattr__(CONFIG, "mock", old_mock)
         object.__setattr__(CONFIG, "agent_arch", old_arch)
+        object.__setattr__(CONFIG, "orch_planner", old_planner_on)
         object.__setattr__(CONFIG, "orch_verify", old_verify)
         object.__setattr__(CONFIG, "orch_planner_model", old_planner)
         object.__setattr__(CONFIG, "orch_worker_model", old_worker)
@@ -12175,6 +12256,41 @@ def _orchestrator_cases() -> None:
         for rid in made:
             for d in (CONFIG.runs_dir / rid, CONFIG.write_dir / rid):
                 shutil.rmtree(d, ignore_errors=True)
+
+
+def _progress_guard_contract() -> bool:
+    """进度护栏只拦“原做法反复试”，不能把 replan 后的新做法也一起锁死。"""
+    from app import toolsmith
+    from app.progress import ProgressLedger
+    from app.schemas import ToolResult
+
+    led = ProgressLedger(max_stale=2)
+    args = {"path": "data/_selftest_sales.csv"}
+    for _ in range(3):
+        assert led.before("read_table", args) == ""
+        led.after("read_table", args, ToolResult(ok=False, error="boom"))
+    assert led.before("read_table", args) != "", "无进展后同一做法应被拦住"
+    new_args = {"source": "data/_selftest_sales.csv", "group_by": ["区域"],
+                "metric": "销量"}
+    assert led.before("aggregate", new_args) == "", "重规划换的新做法必须放行"
+    led.after("aggregate", new_args, ToolResult(ok=True, summary="按区域汇总完成"))
+    assert led.snapshot()["stale"] == 0, "新做法成功应重置无进展计数"
+
+    # 生成工具常用 `open("data/x.txt")` 这种沙箱虚拟路径；必须映射到真实目录。
+    box = toolsmith.jsonable({"p": Path("x"), "t": (1, 2), "s": {3}})
+    assert box == {"p": "x", "t": [1, 2], "s": [3]}
+    with tempfile.TemporaryDirectory(prefix="mwb_gen_guard_") as raw:
+        root = Path(raw)
+        data, out = root / "data", root / "output"
+        data.mkdir()
+        out.mkdir()
+        (data / "note.txt").write_text("ok", encoding="utf-8")
+        guard = toolsmith._guard_open([out], {"data": data, "output": out}, [data])
+        assert guard("data/note.txt").read() == "ok"
+        with guard("output/result.txt", "w") as fh:
+            fh.write("written")
+        assert (out / "result.txt").read_text(encoding="utf-8") == "written"
+    return True
 
 
 if __name__ == "__main__":

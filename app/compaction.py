@@ -244,7 +244,7 @@ def summarize(cfg, old_text: str, seg: list, cancel=None) -> str:
             [{"role": "system", "content": _SYSTEM},
              {"role": "user", "content": user}],
             max_tokens=SUMMARY_TOKENS, timeout=SUMMARY_TIMEOUT, thinking=False,
-            penalty=True,
+            penalty=True, detect_repetition=True,
         )
         text = str(raw or "").strip()
         # 有些模型会把整段包进 ``` 里；不剥掉的话摘要里会混进一堆反引号

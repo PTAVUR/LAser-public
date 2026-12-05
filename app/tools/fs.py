@@ -536,10 +536,15 @@ def _write_file(
             ok=False,
             error_code="FILE_LOCKED" if isinstance(e, PermissionError) else "WRITE_FAILED",
             error=f"写不进 {rel}：{e}（如果文件正被占用，先关闭再试）")
+    preview = " ".join(str(content or "").split())[:200]
+    summary = f"已写入 {rel}（{len(content.encode('utf-8'))} 字节）"
+    if preview:
+        summary += f"；正文：{preview}"
     return ToolResult(
         ok=True,
-        data={"path": rel, "bytes": len(content.encode("utf-8"))},
-        summary=f"已写入 {rel}（{len(content.encode('utf-8'))} 字节）",
+        data={"path": rel, "bytes": len(content.encode("utf-8")),
+              "from_step": from_step, "content_chars": len(content)},
+        summary=summary,
         artifacts=[rel],
     )
 

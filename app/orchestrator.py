@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """Orchestrator 主循环 —— 「规划 / 执行」双模型分工的全新架构（2026-11-22）。
 
 从哪来：`app/executor_loop.py` 是项目给"人工重写主循环"预留的空壳，
@@ -33,6 +33,7 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -50,6 +51,7 @@ from .llm import TIMEOUT, LLM, call_with_timeout
 from .planner import (PlanAbort, PlanFailed, PlanProgress, PlanRedirected,
                       Planner, RunCancelled, _arg_refs, answer_insufficient,
                       env_text)
+from .progress import ProgressLedger
 from .registry import ToolContext, ToolRegistry
 from .runtime import RunSession
 from .sandbox import Sandbox
@@ -74,17 +76,21 @@ def run_agent(session: RunSession, task: str, cfg: Config,
     """
     planner_cfg = cfg
     worker_cfg = None
+    planner_enabled = bool(getattr(cfg, "orch_planner", True))
     if not cfg.mock:
         from .model_check import OrchestratorConfigError, validate_orchestrator
         from .models import ModelError, config_for_id
 
+        # 起跑只做静态预检：设置页保存时已经做过并发探测；
+        # 这里再 probe 一次会把一次网络抖动/429 当成“模型不可用”，整轮直接起不来。
         check = validate_orchestrator(
             cfg, getattr(cfg, "orch_planner_model", ""),
-            getattr(cfg, "orch_worker_model", ""), probe=True)
+            getattr(cfg, "orch_worker_model", ""), probe=False,
+            planner_enabled=planner_enabled)
         if check.get("errors"):
             raise OrchestratorConfigError(check["errors"])
         try:
-            if getattr(cfg, "orch_planner_model", ""):
+            if planner_enabled and getattr(cfg, "orch_planner_model", ""):
                 planner_cfg = config_for_id(cfg, cfg.orch_planner_model)
             if getattr(cfg, "orch_worker_model", ""):
                 worker_cfg = config_for_id(cfg, cfg.orch_worker_model)
@@ -93,6 +99,20 @@ def run_agent(session: RunSession, task: str, cfg: Config,
                 "code": "MODEL_NOT_FOUND", "message": str(e),
                 "hint": "在「设置 → 多机器人」重新选择规划/执行模型。",
             }]) from e
+
+    if not planner_enabled:
+        # 规划器关闭：不进入 Orchestrator 的「规划 → 执行 → 复核」循环，
+        # 直接把执行模型当成唯一主 AI 跑一轮。这样用户仍然是在协作模式里，
+        # 但不会多调用一次规划模型，也不会被失效的规划模型卡住。
+        session.emit({
+            "type": "notice", "level": "info",
+            "message": "规划器已关闭：由执行模型直接完成本轮任务。",
+        })
+        from .executor import run_agent as run_worker_agent
+
+        run_worker_agent(session, task, worker_cfg or sub_config(cfg),
+                         registry, sandbox, context, conversation, home_node)
+        return
 
     Orchestrator(session, task, cfg, registry, sandbox, context,
                  conversation, home_node, planner_cfg=planner_cfg,
@@ -168,9 +188,14 @@ class Orchestrator:
 
 判定要点：
 - 任务需要报告 / 表格产物，而产物清单里没有 → 补 render_report / export_table；
+  补报告时把已完成聚合/对比步骤的 id 填进 **conclusion_from**，不要手写猜的数字；
 - 用户问的是结论（谁最高、哪个最好），执行记录里却没算出来 → 补 aggregate / contrast；
 - 有步骤失败且影响结论 → 补替代做法（失败原因见【失败的步骤】）；
+- `profile_data` 已经返回 `duplicate_rows` / `missing_cells`；不要补 aggregate 把全部列
+  当 group_by 去查重复（会把 metric 和分组列撞在一起，工具会报 BAD_ARGS）；
 - **用户主动跳过的步骤不要重做** —— 那是用户的明确选择，除非整份交付物因此缺失；
+- 工具 summary 里带「结论：…」「正文：…」时，那就是文档真实内容的一部分；
+  不要因为看不到 docx/html 内部就假设它没写，先按 summary 判断，避免重复导出；
 - 工具名必须来自【工具清单】，写错的步骤会被直接丢弃；
 - 措辞、样式这类小瑕疵**不算缺口** —— 每补一轮都要花真金白银，别为了完美再跑一轮；
 - 实在没得补就 ok:true。步骤格式与规划时相同（id/tool/args/title/depends_on）。"""
@@ -238,6 +263,7 @@ class Orchestrator:
             cancelled=self.session.cancelled.is_set,
             allow_write=getattr(self.session, "remote_write_allowed", True),
             remote=getattr(self.session, "remote_run", False),
+            progress=ProgressLedger(),
         )
         self.ctx.spawn = self._spawn
 
@@ -1561,6 +1587,58 @@ class Orchestrator:
                 and self.replans < int(getattr(self.cfg, "max_replans", 0) or 0)
                 and remaining > 0)
 
+    def _deliverables_satisfied(self) -> bool:
+        """交付物已存在，且工具 summary 明确带出正文/结论时，跳过复核模型。
+
+        为什么需要：docx/html/xlsx 的内容不经过模型上下文，verify 只看得到文件名和
+        “0 张表”这类摘要，容易在“里面到底有没有数字”上反复推演。现在工具 summary
+        会把结论/正文预览带出来；只要产物和预览都在，就没有必要再花一次规划调用。
+        产物缺失、summary 没有数字或没有“结论/正文”标记时仍走正常复核。
+        """
+        task = str(self.task or "").lower()
+        wants = any(k in task for k in (
+            "报告", "网页", "html", "word", "docx", "pdf", "excel", "xlsx",
+            "文档", "markdown", "md", "txt",
+        ))
+        # 工具制造/运行任务的交付物是“工具箱里的工具”，不是文件；工具已落盘就算完成。
+        if any(getattr(st, "tool", "") in ("tool_make", "tool_run")
+               and getattr(st, "status", "") == "done"
+               for st in (getattr(self, "steps", None) or [])):
+            return True
+        arts = [str(a.get("path") or "") for a in (self.session.artifacts or [])]
+        if not wants:
+            # 媒体/格式/合并这类任务，产物存在即交付；不要再用规划模型猜二进制内容。
+            artifact_task = any(k in task for k in (
+                "裁剪", "转换", "合并", "抓帧", "解出", "转成", "音频", "视频", "图片",
+            ))
+            return bool(artifact_task and arts)
+        if not arts:
+            return False
+        if not any(a.lower().endswith((".html", ".htm", ".docx", ".pdf", ".xlsx",
+                                       ".xls", ".md", ".markdown", ".txt"))
+                   for a in arts):
+            return False
+        # 合并/格式转换/图片合成：成品文件存在即交付，不再让模型猜二进制内容。
+        if any(k in task for k in ("合并", "合成", "转换", "转成")) and arts:
+            return True
+        # Excel/CSV 任务：产物有行就是完整交付，不需要模型再“猜里面有没有数据”。
+        if any(a.lower().endswith((".xlsx", ".xls", ".csv")) for a in arts):
+            for res in (self.ctx.step_results or {}).values():
+                data = getattr(res, "data", None)
+                if isinstance(data, dict):
+                    try:
+                        if int(data.get("rows") or 0) > 0:
+                            return True
+                    except (TypeError, ValueError):
+                        pass
+        for res in (self.ctx.step_results or {}).values():
+            if not getattr(res, "ok", False):
+                continue
+            s = str(getattr(res, "summary", "") or "")
+            if len(s) >= 60 and ("结论：" in s or "正文：" in s) and re.search(r"\d", s):
+                return True
+        return False
+
     def _verify_phase(self) -> None:
         """执行跑完 → 规划模型复核；有缺口就补几步重跑（至多一轮）。
 
@@ -1573,6 +1651,10 @@ class Orchestrator:
         "要不要开始"，这里负责"补多少步还放得下"（2026-11-23 修）。
         """
         if not self._verify_ok_to_run() or self.verify_rounds >= 1:
+            return
+        if self._deliverables_satisfied():
+            self.emit({"type": "notice", "level": "info",
+                       "message": "执行完成；交付物已生成且摘要含数据结论，跳过模型复核。"})
             return
         self.emit({"type": "notice", "level": "info",
                    "message": "执行完成，规划模型正在复核结果…"})

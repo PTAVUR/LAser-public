@@ -24,14 +24,19 @@
 ```python
 # 入口必须叫 run，参数是 (args, ctx)
 def run(args, ctx):
-    import openpyxl            # 只用 json/csv/pandas/openpyxl/docx/PIL 这类库
+    import openpyxl            # 只用 json/csv/pandas/openpyxl/docx/pptx/PIL 这类库
     ...
     return {"ok": True, "summary": "做了 3 张表", "data": {"rows": 120}}
 ```
 
-- **写文件**用相对路径就行：`open("结果.xlsx", "wb")` 会落在成品目录（output）里；
+- 用户要 **PPT / .pptx** 时，用 `import pptx`（python-pptx），不要用 Word/docx 冒充。
+
+- **写文件**：直接 `open("结果.xlsx", "wb")` 的相对路径会自动落在成品目录（output）；
+  但库的 `save()` / `write_text()` 要传 **`ctx.out_path("结果.pptx")` 返回的绝对路径**。
   写别的地方会被拒绝（这是刻意拦的，不要绕）。
-- 读文件用 `args` 里传进来的路径（用户在对话里给的那个）。
+- 读文件用 `args` 里传进来的路径（用户在对话里给的那个）；库（pandas/openpyxl/
+  python-docx）要打开前先 `p = ctx.sandbox.resolve(args["path"], must_exist=True)`，
+  不要硬编码 `data/xxx`——不同运行的工作区可能不在程序目录下。
 - **不许**起进程、联网、删改文件、动注册表：`subprocess` / `os.system` / `shutil` /
   `socket` / `ctypes` / `winreg` / `eval` / `exec` 这些出现就会被拦下，工具存不下来。
 - 一个工具只做一件事，名字用英文小写加下划线（`docx_tables_to_xlsx`）。

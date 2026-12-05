@@ -8,7 +8,7 @@ from __future__ import annotations
 from typing import Literal
 
 import pandas as pd
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from ..registry import Tool, ToolContext
 from ..schemas import ToolResult
@@ -98,6 +98,8 @@ def _profile(ctx: ToolContext, source: str) -> ToolResult:
         parts.append("无缺失")
     if dup:
         parts.append(f"{dup} 行重复")
+    else:
+        parts.append("无重复")
     if numeric_cols:
         first = next((c for c in cols if c["name"] == numeric_cols[0]), {})
         rng = (f" {_fmt_num(first.get('min'))}~{_fmt_num(first.get('max'))}"
@@ -127,12 +129,23 @@ def _profile(ctx: ToolContext, source: str) -> ToolResult:
 
 class AggregateArgs(BaseModel):
     source: str = Field(description="上一步 read_table 的步骤 id，或数据文件路径")
-    group_by: list[str] = Field(min_length=1, description="分组列名，1-2 个")
-    metric: str = Field(description="要统计的数值列名")
+    group_by: list[str] = Field(min_length=1, max_length=2,
+                                description="分组列名，1-2 个；不要把所有列都塞进来")
+    metric: str = Field(description="要统计的数值列名；不能同时出现在 group_by 里")
     agg: Literal["sum", "mean", "count", "max", "min"] = Field(
         default="sum", description="聚合方式"
     )
     top: int = Field(default=10, description="取前多少组，1-50")
+
+    @model_validator(mode="after")
+    def _check_columns(self):
+        # 模型偶尔会把 metric 也放进 group_by，或在核对重复行时把全部列都当分组列。
+        # pandas 在 reset_index/rename 时会直接抛 “cannot insert X, already exists”，
+        # 变成 TOOL_ERROR（不可重规划）。这里提前转成 BAD_ARGS，让执行器能改。
+        if self.metric.strip() in [c.strip() for c in self.group_by]:
+            raise ValueError("metric 不能同时出现在 group_by 里；"
+                             "要核对重复行请直接用 profile_data 的 duplicate_rows")
+        return self
 
 
 def _aggregate(
@@ -369,7 +382,8 @@ def _contrast(
 TOOLS = [
     Tool(
         name="profile_data",
-        description="数据画像：行列数、每列类型、缺失率、取值范围，判断数据能不能用",
+        description=("数据画像：行列数、每列类型、缺失率、重复行数、取值范围，"
+                     "判断数据能不能用。数据质量/重复检查先用它，不要用 aggregate 全列分组硬查。"),
         category="compute",
         args_model=ProfileArgs,
         fn=_profile,

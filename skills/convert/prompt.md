@@ -235,6 +235,9 @@ format_registry action="route" from_id=<源> to_id=<目标> route_handler=<工�
 
 ### 第四步：转完必须核对「效果一致」
 
+`format_verify` 直接吃两个文件路径（`left` / `right`），**不需要**先 read_table/read_text/转换；
+不要为了“先拿到信息”给它补读取步骤，也不要在“要不要并行”上反复权衡。
+
 `format_verify` 看的是效果，不是字节：
 
 - 音频：时长（±0.2%）、声道、采样率；**编码不同不算错**（mp3→flac 本来就不同）。

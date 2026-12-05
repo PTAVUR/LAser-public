@@ -150,6 +150,9 @@ class ToolContext:
     allow_write: bool = True
     # 这次运行是否来自远程会话：写工具调用前要动态查租约，不能只信布尔快照。
     remote: bool = False
+    # 运行期进度护栏（2026-12-04）：同一 tool+args 反复调用 / 连续无新结果时拦截。
+    # None = 不启用；老调用方与单元测试不受影响。
+    progress: Any = None
 
     def out_path(self, name: str) -> Path:
         """成品路径：把"文件名"落到写区（output/）里，返回绝对路径。
@@ -292,36 +295,79 @@ class ToolRegistry:
         # 规划器靠它拼提示词，界面靠它显示有哪些技能、各自贡献了哪些工具。
         self.skills: list = []
 
-    def skill_prompt_text(self) -> str:
-        """把技能规则拼成一段系统提示词。
+    def skill_prompt_text(self, task: str = "", compact: bool = False) -> str:
+        """技能规则提示词。
 
-        两类都要写进去，只是写法不同：
-        - 启用且可用的技能 → 完整规则；
-        - 停用 / 不可用的技能 → 只报个名字，并让模型直说"这个能力没启用"。
-
-        为什么停用的也要露面：不露面时，用户问"北京到上海怎么走"，模型不知道
-        有路线能力，就会去 web_search 抓一堆二手车次，或者干脆编。名字摆在那里，
-        它就能答"路线规划 / 旅行计划这个技能没开，去设置里勾一下"。
+        `compact=False` 保留完整规则（兼容老调用/自测）；
+        `compact=True` 只常驻一个很短的技能索引，再按任务加载 1~2 个技能的完整
+        规则。这样普通数据任务不必为 kb/convert/teach 的几千字规则付 token。
         """
-        blocks: list[str] = []
+        enabled = [s for s in self.skills
+                   if getattr(s, "enabled", False)
+                   and getattr(s, "available", False)]
         off: list[str] = []
         for s in self.skills:
-            enabled = getattr(s, "enabled", False)
-            available = getattr(s, "available", False)
-            if enabled and available:
-                if not getattr(s, "prompt", ""):
+            if s in enabled:
+                continue
+            why = "已停用" if not getattr(s, "enabled", False) \
+                else f"不可用：{getattr(s, 'reason', '未知原因')}"
+            off.append(f"- {s.name}（{getattr(s, 'id', '')}）：{why}")
+
+        selected: list = []
+        if compact and task:
+            low = "".join(str(task).lower().split())
+            scored: list[tuple[float, int, int, Any]] = []
+            for order, s in enumerate(enabled):
+                triggers = ["".join(str(x).lower().split())
+                            for x in (getattr(s, "triggers", []) or [])
+                            if str(x).strip()]
+                hits = [x for x in triggers if x in low]
+                # 用户自己造的技能可能没写 triggers：退回 name/hint/examples 的短句。
+                if not triggers:
+                    raw = " ".join([s.name, s.hint, s.route_hint] + list(s.examples or []))
+                    for x in raw.replace("，", " ").replace("、", " ").replace("。", " ").split():
+                        x = "".join(x.lower().split())
+                        if len(x) >= 2 and x in low:
+                            hits.append(x)
+                for tool in (s.tools or []):
+                    if tool.lower() in low:
+                        hits.append(tool.lower())
+                if hits:
+                    score = sum(min(len(x), 6) for x in dict.fromkeys(hits))
+                    scored.append((score, -order, len(s.prompt or ""), s))
+            scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
+            selected = [x[3] for x in scored[:2] if x[0] > 0]
+
+        index: list[str] = []
+        for s in sorted(enabled, key=lambda x: (x.order, x.id)):
+            hint = s.route_hint or s.hint or s.summary or ""
+            hint = " ".join(hint.split())
+            if len(hint) > 90:
+                hint = hint[:88] + "…"
+            tools = "、".join(f"`{n}`" for n in (s.tools or [])[:8])
+            index.append(f"- `{s.id}`｜{s.name}：{hint}" + (f"｜工具：{tools}" if tools else ""))
+
+        blocks: list[str] = []
+        for s in selected:
+            if not s.prompt:
+                continue
+            tools = "、".join(f"`{n}`" for n in (s.tools or []))
+            head = f"### 技能：{s.name}" + (f"（工具：{tools}）" if tools else "")
+            blocks.append(f"{head}\n\n{s.prompt}".strip())
+
+        text = "\n\n【技能索引】任务匹配某个技能时，优先用它提供的工具；工具参数看【工具清单】。"
+        text += "\n" + ("\n".join(index) if index else "（当前没有启用任何技能。）")
+        if not compact:
+            # 兼容老行为：需要完整规则时仍可一次拿到全部。
+            blocks = []
+            for s in enabled:
+                if not s.prompt:
                     continue
                 tools = "、".join(f"`{n}`" for n in (s.tools or []))
                 head = f"### 技能：{s.name}" + (f"（工具：{tools}）" if tools else "")
                 blocks.append(f"{head}\n\n{s.prompt}".strip())
-            else:
-                why = "已停用" if not enabled else f"不可用：{getattr(s, 'reason', '未知原因')}"
-                off.append(f"- {s.name}（{getattr(s, 'id', '')}）：{why}")
-
-        head = "\n\n【已启用技能】下面的规则只对已启用的技能有效，未列出的能力你没有。"
-        text = head + "\n\n" + "\n\n---\n\n".join(blocks) if blocks else \
-            head + "\n\n（当前没有启用任何技能。）"
-
+        if blocks:
+            text += "\n\n【本次任务加载的技能规则】\n\n" + "\n\n---\n\n".join(blocks)
         if off:
             text += (
                 "\n\n【用不了的技能】下面这些能力现在调不到。用户的需求落在这里时，"
@@ -349,6 +395,11 @@ class ToolRegistry:
         """这一步会不会停下来等用户点确认（并行调度器据此把它排除）。"""
         tool = self._tools.get(name)
         return bool(tool and tool.interactive)
+
+    def is_write(self, name: str) -> bool:
+        """这一步会不会落盘/改文件；并行排程与计划校验共用这一份元数据。"""
+        tool = self._tools.get(name)
+        return bool(tool and tool.write)
 
     def categories(self) -> dict[str, list[str]]:
         out: dict[str, list[str]] = {}
@@ -449,6 +500,21 @@ class ToolRegistry:
         return docs
 
     def call(self, name: str, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        """统一入口：先过进度护栏，再走原来的参数校验/执行。"""
+        ledger = getattr(ctx, "progress", None)
+        if ledger is not None:
+            blocked = ledger.before(name, args)
+            if blocked:
+                return ToolResult(
+                    ok=False, error_code="REPEATED_CALL", error=blocked,
+                    notes=["这是运行期护栏，不是工具参数错误；请换做法或重规划。"],
+                )
+        result = self._call_impl(name, args, ctx)
+        if ledger is not None:
+            ledger.after(name, args, result)
+        return result
+
+    def _call_impl(self, name: str, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         tool = self._tools.get(name)
         if tool is None:
             return ToolResult(

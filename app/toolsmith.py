@@ -86,7 +86,18 @@ def _tool_guard_roots(ctx) -> dict[str, list[Path]]:
                 runtime.append(q)
         except OSError:
             pass
-    return {"read": read_roots + runtime, "write": write_roots}
+    # 虚拟挂载名 -> 真实目录：生成工具常直接写 data/xxx；audit hook 只看到相对路径，
+    # 不映射的话会被判成“读沙箱外”。映射只用于解析，最终仍要过 _under_any。
+    path_map: dict[str, Path] = {}
+    try:
+        for m in (sb.mounts() if sb is not None else []):
+            name = str(m.get("name") or "").strip()
+            path = str(m.get("path") or "").strip()
+            if name and path:
+                path_map[name] = Path(path)
+    except Exception:  # noqa: BLE001
+        path_map = {}
+    return {"read": read_roots + runtime, "write": write_roots, "map": path_map}
 
 
 def _under_any(path, roots: list[Path]) -> bool:
@@ -109,6 +120,22 @@ def _install_tool_audit() -> None:
         return
     _AUDIT_INSTALLED = True
 
+    def _write_target(raw) -> Path:
+        """写操作必须是绝对路径；相对路径只由模块级 open 负责落到成品目录。
+
+        库内部（python-pptx / openpyxl / docx）用的是 builtins.open，不会经过
+        我们注入的模块级 open。如果在这里把相对路径“当成”成品目录放行，实际
+        写入仍会落到进程 cwd，既不是成品目录，也绕过了沙箱。这里直接拒绝，
+        并给出可照抄的修法。
+        """
+        p = Path(raw)
+        if not p.is_absolute():
+            raise PermissionError(
+                f"写文件请用绝对路径：out = ctx.out_path(\"{p.name}\")，"
+                f"再传给 save()/write_text()；相对路径只支持直接 open()。收到：{raw}"
+            )
+        return p
+
     def hook(event: str, args: tuple) -> None:
         guard = getattr(_TOOL_TLS, "guard", None)
         if not guard:
@@ -118,14 +145,19 @@ def _install_tool_audit() -> None:
             raise PermissionError("生成的工具不允许启动子进程、联网或加载原生库")
         if event in ("os.remove", "os.rename", "os.replace", "os.mkdir",
                      "os.rmdir", "shutil.rmtree"):
-            target = args[0] if args else ""
-            if not _under_any(target, guard["write"]):
-                raise PermissionError(f"生成的工具不能修改成品区外的路径：{target}")
+            targets = [args[0]] if args else []
+            if event in ("os.rename", "os.replace") and len(args) > 1:
+                targets.append(args[1])
+            for raw in targets:
+                if not isinstance(raw, (str, os.PathLike)):
+                    continue
+                if not _under_any(_write_target(raw), guard["write"]):
+                    raise PermissionError(f"生成的工具不能修改成品区外的路径：{raw}")
             return
         if event not in ("open", "os.open", "os.listdir", "os.scandir"):
             return
         path = args[0] if args else ""
-        if isinstance(path, int):
+        if isinstance(path, int) or not isinstance(path, (str, os.PathLike)):
             return
         mode = args[1] if len(args) > 1 else "r"
         if isinstance(mode, int):
@@ -133,7 +165,25 @@ def _install_tool_audit() -> None:
         else:
             writing = any(ch in str(mode) for ch in "wax+")
         roots = guard["write"] if writing else guard["read"]
-        if not _under_any(path, roots):
+        if writing:
+            p = Path(path)
+            if not p.is_absolute():
+                parts = p.parts
+                base = guard.get("map", {}).get(parts[0]) if parts else None
+                target = (base.joinpath(*parts[1:]) if base is not None
+                          else _write_target(path))
+            else:
+                target = p
+        else:
+            target = Path(path)
+            if not target.is_absolute():
+                parts = target.parts
+                base = guard.get("map", {}).get(parts[0]) if parts else None
+                if base is not None:
+                    target = base.joinpath(*parts[1:])
+                elif guard.get("read"):
+                    target = Path(guard["read"][0]) / target
+        if not _under_any(target, roots):
             raise PermissionError(
                 f"生成的工具{'写' if writing else '读'}不了沙箱外的路径：{path}")
 
@@ -149,8 +199,8 @@ _ALLOWED_IMPORTS = {
     "collections", "itertools", "functools", "operator", "string", "textwrap",
     "csv", "io", "base64", "hashlib", "uuid", "random", "decimal", "fractions",
     "html", "unicodedata", "difflib", "copy", "glob", "typing", "dataclasses",
-    "enum", "zipfile", "xml", "locale", "os",
-    "pandas", "numpy", "openpyxl", "docx", "docx.shared", "PIL",
+    "enum", "zipfile", "xml", "locale", "os", "pathlib", "tempfile",
+    "pandas", "numpy", "openpyxl", "docx", "docx.shared", "pptx", "pptx.util", "PIL",
 }
 _BANNED_OS_SYMBOLS = {
     "environ", "getenv", "putenv", "unsetenv", "system", "popen", "startfile",
@@ -283,24 +333,41 @@ def check_code(code: str) -> list[str]:
 
 
 # ── 运行时闸门 ──────────────────────────────────────────────────────
-def _guard_open(write_roots: list[Path]):
+def _guard_open(write_roots: list[Path], read_map: dict[str, Path] | None = None,
+                read_roots: list[Path] | None = None):
     """把模块里的 `open` 换成带闸门的版本：读不限，写只能在成品目录里。
+
+    生成工具常直接写相对路径（`open("data/sales.csv")`）。这些名字是沙箱的
+    虚拟挂载名，不是当前工作目录下的真实路径；不先映射就会“文件明明在却读不到”。
+    读仍然不限，映射只是把它指到用户真正挂进来的目录。
 
     为什么拦 `open` 而不是沙箱化整个进程：拦得住九成实际会出事的写法
     （`open("C:/Windows/...","w")`），又不需要用户装任何东西；真要绕过当然有办法，
     但那需要模型主动作恶 —— 而落盘前用户已经看过用途并点过同意了。
     """
+    read_map = read_map or {}
+    read_roots = list(read_roots or [])
+
+    def _mapped(file, writing: bool) -> Path:
+        p = Path(file)
+        if p.is_absolute():
+            return p
+        parts = p.parts
+        if parts and parts[0] in read_map:
+            return read_map[parts[0]].joinpath(*parts[1:])
+        base = write_roots[0] if writing or not read_roots else read_roots[0]
+        return base / p
+
     def _open(file, mode="r", *a, **k):
         writing = any(ch in str(mode) for ch in "wax+")
         if not writing:
-            return builtins.open(file, mode, *a, **k)
-        p = Path(file)
-        if not p.is_absolute():
-            p = write_roots[0] / p
+            target = _mapped(file, writing=False)
+            return builtins.open(target, mode, *a, **k)
+        target = _mapped(file, writing=True)
         try:
-            target = p.resolve()
+            target = target.resolve()
         except OSError:
-            target = p
+            pass
         if not any(_inside(target, r) for r in write_roots):
             raise PermissionError(
                 f"工具只能往成品目录写，不能写 {target}（成品目录：{write_roots[0]}）")
@@ -330,7 +397,9 @@ def read_meta(folder: Path) -> dict:
         return {}
 
 
-def load_module(folder: Path, write_roots: list[Path]) -> Any:
+def load_module(folder: Path, write_roots: list[Path],
+                read_map: dict[str, Path] | None = None,
+                read_roots: list[Path] | None = None) -> Any:
     """按路径加载生成的工具模块，并装上 `open` 闸门。"""
     name = f"laser_gen_tool_{folder.name}"
     spec = importlib.util.spec_from_file_location(name, folder / CODE_FILE)
@@ -338,7 +407,7 @@ def load_module(folder: Path, write_roots: list[Path]) -> Any:
         raise ImportError(f"加载不了：{folder / CODE_FILE}")
     mod = importlib.util.module_from_spec(spec)
     # 必须先装闸门再 exec：模块顶层的代码也可能写文件
-    mod.__dict__["open"] = _guard_open(write_roots)
+    mod.__dict__["open"] = _guard_open(write_roots, read_map, read_roots)
     mod.__dict__["OUT_DIR"] = str(write_roots[0])
     spec.loader.exec_module(mod)
     return mod
@@ -440,6 +509,62 @@ class _GeneratedCtx:
         raise AttributeError("生成工具不能修改宿主上下文")
 
 
+def jsonable(value):
+    """把生成工具返回的 Path / tuple / numpy 标量等转成可写进 resume 的 JSON 值。"""
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, dict):
+        return {str(k): jsonable(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple, set)):
+        return [jsonable(v) for v in value]
+    try:
+        json.dumps(value)
+        return value
+    except (TypeError, ValueError):
+        return str(value)
+
+
+_READ_PATH_KEYS = {
+    "path", "paths", "file", "files", "folder", "dir", "src", "input", "inputs",
+    "pdf", "pdfs", "image", "images", "docx", "xlsx", "audio", "video",
+}
+
+
+def _real_input_paths(args: dict, ctx) -> dict:
+    """把生成工具参数里的沙箱虚拟路径换成真实绝对路径。
+
+    生成工具经常直接 `pd.read_csv(args["path"])`；pandas 不经过模块级 `open`，
+    拿到 `"data/x.csv"` 时仍会按进程 cwd 找，文件明明在却报 FileNotFoundError。
+    这里在调用前统一换成真实路径，只动输入键，不动 `output` 这类产物名。
+    """
+    sb = getattr(ctx, "sandbox", None)
+    if sb is None:
+        return args
+
+    def one(value):
+        if not isinstance(value, str) or not value.strip():
+            return value
+        p = Path(value)
+        if p.is_absolute():
+            return value
+        try:
+            return str(sb.resolve(value, must_exist=False))
+        except Exception:  # noqa: BLE001 —— 映射失败就保持原样，让工具自己报错
+            return value
+
+    out = dict(args or {})
+    for key, value in list(out.items()):
+        if key not in _READ_PATH_KEYS:
+            continue
+        if isinstance(value, (list, tuple)):
+            out[key] = [one(v) for v in value]
+        else:
+            out[key] = one(value)
+    return out
+
+
 def run_tool(cfg, name: str, args: dict, ctx, timeout: int = 120) -> dict:
     """跑一次生成的工具，返回 {ok, summary, data, error}。
 
@@ -461,13 +586,15 @@ def run_tool(cfg, name: str, args: dict, ctx, timeout: int = 120) -> dict:
         guard["read"].append(folder)
         _TOOL_TLS.guard = guard
         try:
-            mod = load_module(folder, write_roots)
+            mod = load_module(folder, write_roots, guard.get("map"),
+                              guard.get("read"))
             fn = getattr(mod, "run", None)
             if not callable(fn):
                 box["error"] = "这个工具没有 run(args, ctx) 入口"
                 return
             with contextlib.redirect_stdout(buf):
-                box["value"] = fn(dict(args or {}), _GeneratedCtx(ctx))
+                box["value"] = fn(_real_input_paths(dict(args or {}), ctx),
+                                  _GeneratedCtx(ctx))
         except Exception as e:  # noqa: BLE001  生成代码抛什么都得兜住
             # 报错文本里必须留**标准 traceback 形式**的 `File "...", line N`：
             # 修错助手（app/fixer.py）就是靠这个正则找到"第一现场"再贴代码片段的。

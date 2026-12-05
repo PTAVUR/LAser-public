@@ -301,11 +301,22 @@ SUB_AGENT_SYSTEM = """你是 LAser 的子智能体，只负责主 AI 交给你�
 
 直接调用工具去做。看到结果后：
 - 已经能回答 → 用一两句话给出结论，**不要再调用工具**；
-- 还差一步 → 再调一个工具（前一步的数据可以用 `source` 参数引用，消息里会告诉你 id）。
+- 还差一步 → 再调一个工具（前一步的数据可以用 `source` 参数引用，消息里会告诉你 id）；
+- 目标里要报告/Word/Excel/PDF 时，最后必须真的调用 render_report / export_document /
+  export_table 生成文件，不能只给一句结论。
 
-最多 3 轮，够用就停。不要做无关的检查，也不要顺手多查几个维度 —— 主 AI 会拼装成品。"""
+最多 5 轮，够用就停。不要做无关的检查，也不要顺手多查几个维度 —— 主 AI 会拼装成品。"""
 
 _SUB_MAX_ROUNDS = 3
+_SUB_MAX_ROUNDS_DELIVERABLE = 5
+
+
+def _needs_deliverable(text: str) -> bool:
+    t = str(text or "").lower()
+    return any(k in t for k in (
+        "报告", "网页", "html", "word", "docx", "pdf", "excel", "xlsx",
+        "表格文件", "文档", "交付物",
+    ))
 
 
 def run_sub_task(goal: str, hint: str, ctx: ToolContext, registry: ToolRegistry,
@@ -342,8 +353,10 @@ def run_sub_task(goal: str, hint: str, ctx: ToolContext, registry: ToolRegistry,
     artifacts: list[str] = []
     ok_any = False
     seq = 0
+    max_rounds = (_SUB_MAX_ROUNDS_DELIVERABLE
+                  if _needs_deliverable(goal + "\n" + hint) else _SUB_MAX_ROUNDS)
 
-    for _round in range(1, _SUB_MAX_ROUNDS + 1):
+    for _round in range(1, max_rounds + 1):
         if ctx.cancelled():
             return ToolResult(ok=False, error_code="USER_CANCELLED",
                               error="你点了停止，子任务已中断")
@@ -429,10 +442,19 @@ def run_sub_task(goal: str, hint: str, ctx: ToolContext, registry: ToolRegistry,
             messages.append({"role": "tool", "tool_call_id": c.id, "content": back})
 
     if ok_any:
-        # 轮数用完了但还没收尾：用已有摘要拼一句话交回去，不再多花一次调用
+        # 轮数用完了但还没收尾：用已有摘要拼一句话交回去，不再多花一次调用。
+        # 如果目标要交付物而产物里只有图/表，没有 html/docx/xlsx/pdf，明确标 warning，
+        # 让主循环走 replan/复核，而不是把“只做了一半”当成成功。
+        artifact_list = list(dict.fromkeys(artifacts))[:8]
+        missing = []
+        if _needs_deliverable(goal + "\n" + hint):
+            finals = (".html", ".htm", ".docx", ".pdf", ".xlsx", ".xls", ".csv")
+            if not any(str(a).lower().endswith(finals) for a in artifact_list):
+                missing.append("目标要求交付文件，但子任务没有生成 html/docx/xlsx/pdf 产物")
         return ToolResult(ok=True, summary="；".join(briefs)[:500],
                           data={"agent": agent, "steps": done},
-                          artifacts=list(dict.fromkeys(artifacts))[:8])
+                          artifacts=artifact_list,
+                          warnings=missing)
     why = "；".join(f"{d['tool']}: {d['summary'][:60]}" for d in done[:3]) or "没有可执行步骤"
     return ToolResult(ok=False, error_code="SUB_ALL_FAILED",
                       error=f"子任务「{goal[:40]}」没做成：{why}")

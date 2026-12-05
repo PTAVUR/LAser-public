@@ -180,7 +180,7 @@ PLAN_SYSTEM = """你是 LAser 的规划器。你把用户的一句话任务拆�
     例外：**车次、航班时刻、票价、余票**这类数据不在"外部信息"之列 —— 搜索结果里的
     时刻表大多过期，只有专门的工具能给准。这种需求落到【用不了的技能】里时，直说
     "这个能力没启用，可以去设置里打开"，不要拿 web_search 硬凑一份时刻表。
-  · 任务落在某个**已启用技能**的范围内 → 按该技能的规则处理（见末尾【已启用技能】）。
+  · 任务落在某个**已启用技能**的范围内 → 按该技能的规则处理（见末尾【技能索引】）。
     技能里写清了什么时候触发、用哪个工具、参数怎么填；这里是通用规则，不重复。
     没有对应技能时不要硬凑：比如用户要查路线但"路线规划"技能没开，
     就直说这个能力没启用，别自己编车次。
@@ -194,70 +194,40 @@ PLAN_SYSTEM = """你是 LAser 的规划器。你把用户的一句话任务拆�
 
 硬性规则（仅当 kind=task 时适用）：
 1. 只输出一个 JSON 对象，不要 markdown 代码块，不要任何解释。
-2. **步骤按任务需要来定，1-8 步，不要为了凑数硬加**。是否出报告、出什么格式由任务决定：
-   - 用户明确要「网页报告 / 报告页」→ 最后一步用 render_report
-     （数据分析类一般要经过 read_table → aggregate，可加 make_chart）；
-   - 用户点名要「Word / docx / PDF / 文档」→ 用 export_document：把正文写在 content 里
-     （用 `## 小标题` 分节、`- ` 写列表），要嵌明细表就把前面聚合步骤的 id 放进 tables；
-     正文内容来自前面某一步的真实结果（检索到的资料、算出来的数）时，把那个步骤 id
-     填进 **from_step**（多步用 `"s1,s2"`），**不要**自己把这些内容抄进 content ——
-     规划时你还没看到它们，抄出来的只可能是猜的；
-   - 用户要「Excel / 表格文件 / 导出一份表」→ 用 export_table，source 指向
-     aggregate 或 read_table 的步骤 id；
-   - 用户要「写成一段文字 / 说明 / md / txt」→ 用 write_file，**把算结果那一步的 id
-     填进 `from_step`**，不要自己在 content 里写数字 —— 规划时你还没算过，写出来的必然是编的。
-     （执行器会把那一步的结论、汇总表、备注整理成 Markdown 再落盘。）
-   - 一次任务可以出两三个文件（例如 Excel 明细 + Word 报告），但不要把所有格式都来一遍；
-   - 只是算个数、查资料、比对信息之类 → 直接完成即可，**不需要**任何导出，
-     执行器会在收尾时把结果汇总成回答；没有文件不算失败。拿不准时优先不出。
+2. **步骤按任务需要来定，1-8 步，不要凑数**。交付物按用户点名选：
+   - 网页报告 → `render_report`；结论引用上游步骤 id 用 `conclusion_from`，不要写死数字。
+   - Word/docx/PDF → `export_document`；正文要引用真实结果时只给 `from_step`，
+     **content 可以留空**；不要在 content/from_step 之间反复比较。
+   - Excel/表格文件 → `export_table`，source 指向上游步骤。
+   - md/txt/说明 → `write_file` + `from_step`，不要自己写数字。
+   - 只是算数/查资料/比对 → 直接完成，不必导出；没文件不算失败。
+   - 任何参数都不要写死尚未算出的数字：用 `source` / `from_step` / `conclusion_from`。
+   - `aggregate.top` 默认只取 10 组；按日期画趋势或分组多时设 30~50。
+   - 数据质量/重复检查用 `profile_data`，不要用 aggregate 把全部列当 group_by。
 3. tool 必须严格取自工具清单里的 name，不能自创工具。
 4. args 必须严格匹配该工具的参数名。列名必须来自【数据环境】里给出的真实列名，严禁编造。
 5. 步骤 id 用 s1、s2、s3……。需要使用上游结果时，把 source 写成上游步骤 id（如 "source":"s2"）。
-6. source 不只用于表格：read_table / profile_data / aggregate 的产物可以作 source；
-   make_chart 的 source 指向 aggregate 的 id；trim_media / media_info / grab_frames /
-   play_media 也接受 source，直接指向上一步产物 id，**不要为了猜具体路径反复打转**。
-   另外，文件类参数（file/files/path/paths/images/pdfs/samples/target_samples）也可以直接写 "s2"，
-   执行器会换成上一步产物路径；format_convert 的 source 也可以这样写；
-   不要猜解包/转换后的文件名。
+6. source 可指 read_table / profile_data / aggregate / make_chart / 媒体步骤的 id；
+   文件类参数（file/files/path/paths/images/pdfs/samples/target_samples）也可写 "s2"，
+   执行器会换成上一步产物路径；不要猜解包/转换后的文件名。
 7. title 用中文写一句人话，让用户看得懂这一步在干什么。
 8. 【日期】要传日期时用 `YYYY-MM-DD`，并按【当前时间】换算「今天 / 明天 / 下周三」这类说法；
    算不准就**留空**（留空=今天），不要凭感觉编一个日子 —— 编错的日期会让整条计划对不上。
-9. 【目录】data/ 是用户的读区（**只读**），output/ 是写区（可写）；两个都是虚拟路径，
-   真实位置由用户在设置里指定 —— 不要猜盘符，也不要拼绝对路径。
-   用户可能挂了**多个**读区/写区：第二个是 data2/、第三个 data3/……写区同理（output2/…）。
-   不确定文件在哪个区时，先 `list_dir` 不填路径看概览（它会列出每个区和文件数）。
-   找文件用 list_dir（不填路径先看概览）或 search_files；读表格用 read_table
-   （Excel 有多个 sheet 时用 sheet 指定）；读 txt/md/json/log 用 read_text，
-   只想找某句话在哪一行就给它 grep 参数。写入时 path 直接给 output/ 下的文件名即可，
-   不要试图修改 data/ 里的原始数据。
+9. 【目录】data/ 只读，output/ 可写；多读区/写区依次是 data2/、output2/。
+   不确定文件在哪先 `list_dir` 看概览；表格用 `read_table`，文本用 `read_text`，
+   找句子用 `search_files`；不要修改 data/ 原文件，也不要拼绝对路径。
 10. 【联网】web_search / fetch_url 需要用户授权。一次任务里 1 次 web_search +
     最多 2 次 fetch_url 足够，不要堆很多次搜索。禁止访问内网或 127.0.0.1 类的地址。
-11. 【并行】判断并行看的是「这一步会不会和**同批**的其它步骤互相打架」，
-    **不是**「有没有依赖前面」。一句话记住：**依赖前一步不等于不能并行**，
-    关键是"彼此要不要对方的结果"。这两件事经常被混为一谈：
-    · 标 `"parallel": true`（可以同时跑）：都只读**同一个已经完成的步骤**、彼此不读对方的。
-      典型就是拿到同一张表后按不同维度各汇总一次（"按品类求和"和"按区域求和"）、
-      分别查几个城市 / 几个文件、分别写几份互不相干的文件。
-    · 必须 `false`（串行）：这一步要用**上一步刚算出来的东西** —— 上一步的列名、
-      上一步生成的文件或图表、上一步的结论。这类步骤的 `source` 指向紧邻的**上一步**，
-      而不是"一个更早的公共数据源"。
-    · 标 true 的步骤**参数必须写死**：它们同时开跑，拿不到同批其它步骤的任何产物。
-    · 拿不准就写 false。串行只是慢一点；误判并行会拿到还不存在的数据。
+11. 【并行】默认 `false`；只有只读同一已完成步骤、彼此不读对方结果时才 true。
+    **依赖前一步不等于不能并行**；判断标准是“彼此要不要对方的结果”，
+    不是「有没有依赖前面」。参数含步骤 id 时依赖它，写文件步骤一律 false。
+    正例：s1 读表后，s2 按品类汇总销量、s3 按区域汇总销量，可都标
+    `"parallel":true`；s4 用 s2/s3 的结果，必须 false。
 
-12. 【分工】先判断这件事**该一个人干还是几个人分头干**：
-    · 任务里有**几件彼此独立、每件都要多步才能做完**的事 —— 典型是"分别分析三个数据集
-      各出一份报告""对比三条线路各给方案"—— 给每件事各出一个 `spawn_task`，
-      args 只写 `goal`（目标 + 验收标准）和可选 `hint`（用哪个文件、要什么格式），
-      **不要写具体步骤**，子智能体会自己规划。同时派出多个会并行执行，快得多。
-    · 一条链上的活（读表 → 聚合 → 出图 → 写报告）**不要**用 spawn_task，
-      直接按顺序给 tool + args —— 拆出去只会多一次模型调用。
-    · **一件只需一两步就能做完的事，绝对不要拆**。比如"分别读三个文件各统计行数"
-      就是三个 `read_table`（标 parallel），不是三个 spawn_task —— 拆出去等于
-      多花三倍的模型时间去买几毫秒的工具时间。
-    · 一句话：**要"分头做几件重活"才拆；"顺手就能做完的几件小事"别拆**。
-
-    `spawn_task` 的开销提醒：每个子任务至少要一次模型规划、一次总结，**贵**。
-    只有当你估计"这件事拆给别人做，能省下的时间 > 多花的模型调用时间"时才拆。
+12. 【分工】只有“几件彼此独立、每件都要多步”的重活才用 `spawn_task`；
+    每件事一个子任务，args 只写 goal + 可选 hint，不写具体步骤。
+    一条链（读→算→出图→写报告）或一两步的小事，直接串行做，不要拆。
+    `spawn_task` 不在工具清单里就不能用。
 
 13. 【假设】用户的说法有歧义、但**按数据现状能定下来**的时候，别停下来反复问：
     把你按什么理解做的写进 `assumptions`（0-3 条，每条一句话，≤40 字），
@@ -268,14 +238,15 @@ PLAN_SYSTEM = """你是 LAser 的规划器。你把用户的一句话任务拆�
       **不要**用假设硬猜 —— 猜错比问一句代价大得多；
     · 这些假设会在收尾时原样告诉用户，所以每条都要能独立看懂。
 
-14. 【口径】结论是「谁最好 / 最高 / 最低 / 增长最快」这类**排名**，而且手里有表格时：
-    先接一步 `contrast`（source 指 read_table 的步骤 id，group_by 给分组列，metric 给数值列），
-    它会把同一份数据按**合计 / 均值 / 中位数**三种口径各排一次名。
-    · 回答里必须写清用的是哪种口径（"按合计""按单笔中位数"），不能只说"最好"。
-    · 它给出 `flip=true` 时说明结论会随口径翻转 —— 必须把两种口径的结果都讲出来，
-      不要只挑一个第一名当成唯一答案。
-    · 它不产出数据表，**不能**当其它步骤的 source。
-    · 数据只有一两行、或者用户只是问"一共多少"这种求和，不用调它。
+14. 【口径】只有用户明确要“排名/对比/三种口径/是否翻转”才用 `contrast`；
+    只问“谁最高/最低/哪个最好”用 `aggregate top`，不要额外加 contrast。
+    回答里写清是合计/均值/中位数；contrast 不产出表，不能当 source；
+    它给 `flip=true` 时说明排名会随口径翻转。
+
+15. 【缺列/缺文件】不要静默换成别的列或编路径；缺列会由执行器直接澄清，
+    缺文件先 `list_dir`/说明没找到。用户明确给了替代列才写进 assumptions。
+16. 【能力边界】工具只能做机械操作/元数据核对；听懂录音、看懂画面、判断内容
+    是否相同超出能力，直接说明限制，不要反复找工具或硬拆步骤。
 
 输出格式（严格遵守）—— **两种形态，都必须带 `kind`**：
 
@@ -300,7 +271,9 @@ REPLAN_SYSTEM = """你是 LAser 的重规划器。用户的任务在执行中出
 2. 只输出还没完成的步骤，不要重复已经成功的步骤；已完成的步骤 id 不要复用。
 3. 必须针对失败原因调整：字段不存在就改用真实列名或改用其它列；结果为 0 行就换分组维度或换聚合方式；文件不存在就先用 list_dir 探明真实路径。
 4. 任务需要报告且还没有产出时，补一步 render_report；否则不需要。
-   已经有报告产物、或剩余工作不需要文件产出时，直接返回空 steps 表示结束。
+   已经有报告产物、但结论缺真实数字时，补 render_report 并把聚合/对比步骤 id
+   填进 **conclusion_from**，不要手写猜的数字。已经有报告产物、或剩余工作
+   不需要文件产出时，直接返回空 steps 表示结束。
 5. tool 必须取自工具清单。步骤数 1-5 个。
 6. 【文件权限】读只限 data/ 与 output/，写只限 output/。遇到 READ_DENIED / WRITE_DENIED
    不要重试同一条路径，改成写到 output/ 下的新文件名。
@@ -424,7 +397,13 @@ def _remap_refs(value, mapping: dict[str, str]):
     return value
 
 
-def fix_deps(plan: Plan) -> None:
+_SERIAL_WRITE_TOOLS = {
+    "render_report", "export_document", "export_table", "write_file",
+    "merge_pdfs", "convert", "export_pdf", "save_workbook",
+}
+
+
+def fix_deps(plan: Plan, registry=None) -> None:
     """把依赖关系收拾干净 —— 并行执行的前提（2026-10-31）。
     三件事，顺序不能反：
     1. **剔掉不存在的依赖**：留着会让调度器永远等一个不会到来的步骤；
@@ -438,6 +417,15 @@ def fix_deps(plan: Plan) -> None:
     """
     ids = {s.id for s in plan.steps}
     for s in plan.steps:
+        is_write = False
+        if registry is not None:
+            try:
+                is_write = bool(registry.is_write(s.tool))
+            except Exception:  # noqa: BLE001
+                is_write = False
+        if is_write or str(s.tool or "") in _SERIAL_WRITE_TOOLS:
+            # 写文件步骤不去赌“它们之间不冲突”：串行最差只是慢一点。
+            s.parallel = False
         kept = [d for d in s.depends_on if d in ids and d != s.id]
         ghost = False                      # 引用了不存在的步骤：模型编的
         for ref in _arg_refs(s.args):
@@ -799,13 +787,19 @@ class Planner:
 
     @property
     def system_prompt(self) -> str:
-        """基础规则 + 已启用技能的规则 + 用户个性化提示词。
+        """基础规则 + 紧凑技能索引 + 用户个性化提示词。
 
         技能规则不在 PLAN_SYSTEM 里写死 —— 技能是用户能关的，
         关掉之后提示词里还留着"用 travel_plan"，模型就会去调一个不存在的工具。
+        真正规划时用 `system_prompt_for(task)` 按任务加载 1~2 个技能的完整规则。
         """
         return self._with_custom_prompt(
-            PLAN_SYSTEM + self.registry.skill_prompt_text())
+            PLAN_SYSTEM + self.registry.skill_prompt_text(compact=True))
+
+    def system_prompt_for(self, task: str) -> str:
+        """按任务只加载相关技能的完整规则；没匹配到的技能只留一行索引。"""
+        return self._with_custom_prompt(
+            PLAN_SYSTEM + self.registry.skill_prompt_text(task, compact=True))
 
     # ---------- 对外 ----------
     def _guard_cancel(self, on_delta, abort: PlanAbort | None = None):
@@ -856,10 +850,17 @@ class Planner:
         # v4 起把**提示词指纹**也算进来：装了/卸了插件会改规则，
         # 只按任务+数据做键的话，会拿旧计划去套新规则（计划本身没错，但规则变了）
         prompt_fp = hashlib.sha1(self.system_prompt.encode("utf-8")).hexdigest()[:16]
+        # 技能规则不进常驻提示词了，但规则文件改了缓存仍必须失效。
+        skill_fp = hashlib.sha1("|".join(
+            f"{getattr(s, 'id', '')}:{getattr(s, 'prompt', '')}"
+            for s in (getattr(self.registry, "skills", None) or [])
+        ).encode("utf-8")).hexdigest()[:16]
         # 日期敏感任务（“明天去上海”“今天的汇率”）不能跨天复用旧计划。
         from datetime import date as _date
-        ctx = {"v": 5, "spec": self.tool_spec(), "files": files,
-               "prompt": prompt_fp, "date": _date.today().isoformat()}
+        ctx = {"v": 7, "spec": self.tool_spec(), "files": files,
+               "prompt": prompt_fp, "skills": skill_fp,
+               "date": _date.today().isoformat(),
+               "model": str(getattr(self.cfg, "model", "") or "")}
         raw = json.dumps(ctx, ensure_ascii=False, sort_keys=True)
         return hashlib.sha1(raw.encode("utf-8")).hexdigest(), ctx
 
@@ -994,6 +995,25 @@ class Planner:
         if self.cfg.mock:
             self.last_source = "mock"
             return self._mock_plan(task)
+        # 缺文件/缺列是规划前就能从【数据环境】确认的事实。不要让模型先排
+        # profile/read_table 再“等结果决定要不要问”——实测这会在规划阶段反复推演。
+        missing_files = self._missing_files(task)
+        if missing_files:
+            self.last_source = "contract"
+            ask = "、".join(f"`{x}`" for x in missing_files)
+            have = "、".join(str(x) for x in (self.data_files or [])[:12]) or "（读区里没有文件）"
+            return Plan(kind="chat", steps=[], reply=(
+                f"没找到 {ask}。当前读区里有：{have}。"
+                "请确认文件名/路径，或者把文件放进来后再跑。"))
+        missing_cols = self._missing_columns(task)
+        if missing_cols and not re.search(r"(替代|代替|换成|改用|用[^，。；\n]{1,8}(列|维度))", task):
+            cols = self._known_columns(task)
+            self.last_source = "contract"
+            ask = "、".join(f"「{x}」" for x in missing_cols)
+            have = "、".join(cols[:12]) or "（未读到列名）"
+            return Plan(kind="chat", steps=[], reply=(
+                f"数据里没有 {ask} 这一列，现有列是：{have}。"
+                "请告诉我改用哪一列，或者把缺少的列补进数据后再跑。"))
         # 计划缓存：同一任务 + 同一批数据 + 同一套工具，直接复用上次的计划。
         # 只在**首轮**用：带了会话上下文/记忆时，这句话可能依赖上一轮的结论，
         # 套用旧计划会答非所问。
@@ -1016,6 +1036,9 @@ class Planner:
         guide_block = (f"【用户补充说明（优先照这个来）】\n{guide.strip()}\n\n"
                        if guide.strip() else "")
         env_block = f"【数据环境】\n{env_text(self.env, self.data_files)}\n\n"
+        contract_block = (self._task_contract_text(task)
+                          + self._metric_contract_text(task)
+                          + self._multi_dim_contract_text(task))
         tools_block = f"【工具清单】\n{self.tool_spec()}\n\n"
         # 动态段：记忆 / 时间 / 任务。这三样每次调用都在变，所以排在最后。
         dynamic = (
@@ -1026,9 +1049,11 @@ class Planner:
         if getattr(self.cfg, "prompt_cache_first", True):
             # 静态在前：工具清单 6000 字 + 数据环境一起构成稳定的前缀，
             # 同一套工具、同一批数据时，第二次调用能整段命中前缀缓存。
-            user = f"{tools_block}{env_block}{dynamic}{guide_block}请输出 Plan JSON。"
+            user = (f"{tools_block}{env_block}{contract_block}{dynamic}"
+                    f"{guide_block}请输出 Plan JSON。")
         else:
-            user = f"{dynamic}{env_block}{tools_block}{guide_block}请输出 Plan JSON。"
+            user = (f"{dynamic}{env_block}{contract_block}{tools_block}"
+                    f"{guide_block}请输出 Plan JSON。")
         try:
             # retries=1：规划一次要几十秒（长教案靠的就是这一口径），
             # 截断后重写两次会把等待拖成十分钟。给足预算后基本不会截断。
@@ -1039,7 +1064,7 @@ class Planner:
             # 想恢复硬上限就把 PLAN_TIMEOUT 设成正数，那条老路仍然在。
             budget_s = float(getattr(self.cfg, "plan_timeout", 0) or 0)
             call = lambda: self.llm.chat_json(          # noqa: E731
-                self.system_prompt, user,
+                self.system_prompt_for(task), user,
                 # 规划是一整段同步调用，中途唯一能插针的地方就是流式回调：
                 # 用户点"停止"、以及看门狗判定"该改道"都靠它。
                 on_delta=self._guard_cancel(on_delta, abort),
@@ -1141,7 +1166,12 @@ class Planner:
                 st.args = _remap_refs(st.args, mapping)
         # 把已完成步骤一起放进去算依赖：新步骤引用 s1/s2 是合法的，
         # 只拿新步骤单独 fix_deps 会把它们全当成"不存在的依赖"剔掉。
-        fix_deps(Plan(goal="", steps=[*done, *out]))
+        # 重规划/复核补出来的报告/文档也要走同一套“引用真实结果”的兜底。
+        combined = [*done, *out]
+        wire = getattr(self, "_auto_wire_deliverables", None)
+        if wire is not None:
+            wire(combined)
+        fix_deps(Plan(goal="", steps=combined), self.registry)
         return out
 
     def prepare_extra_steps(self, raw_steps, existing: list[Step],
@@ -1179,6 +1209,9 @@ class Planner:
             f"- {s.id} {s.title}（tool={s.tool}）" for s in done if s.status == "done"
         ) or "（无）"
         ctx_block = board.strip() or f"【已完成步骤】\n{done_txt}"
+        contract = (self._task_contract_text(task)
+                    + self._metric_contract_text(task)
+                    + self._multi_dim_contract_text(task))
         user = (
             f"【用户任务】\n{task}\n\n"
             f"{ctx_block}\n\n"
@@ -1187,11 +1220,12 @@ class Planner:
             f"【返回】ok={result.ok} error_code={result.error_code} "
             f"error={result.error} warnings={result.warnings}\n"
             f"【该步骤的返回摘要】{result.summary}\n\n"
+            f"{contract}"
             f"【数据环境】\n{env_text(self.env, self.data_files)}\n\n"
             f"【工具清单】\n{self.tool_spec()}\n\n"
             "请输出剩余步骤的 JSON。"
         )
-        system = REPLAN_SYSTEM + self.registry.skill_prompt_text()
+        system = REPLAN_SYSTEM + self.registry.skill_prompt_text(task, compact=True)
         # 重规划原来既没有超时也没有取消检查：一次挂住能拖到 SDK 的 900 秒。
         # 现在跟规划同一口径：PLAN_TIMEOUT=0（默认）= 不限时，靠流式回调里的
         # 取消检查兜底；设成正数就仍然按那个上限放弃。
@@ -1297,6 +1331,170 @@ class Planner:
             return ""
 
     # ---------- 内部 ----------
+    @staticmethod
+    def _numeric_claim(text: str) -> bool:
+        """正文里是否写了“还没算出来的数字结论”。
+
+        不是见数字就拦（2026、Top 10 这类常量很常见），而是
+        “数字 + 结论词”同时出现才算。用于自动补 conclusion_from/from_step。
+        """
+        t = str(text or "")
+        if not re.search(r"\d[\d,]*(?:\.\d+)?", t):
+            return False
+        return any(k in t for k in (
+            "最高", "最低", "合计", "总计", "金额", "销售额", "销量", "均价",
+            "平均", "增长", "占比", "排名", "利润", "成本", "单价", "第一",
+        ))
+
+    def _known_columns(self, task: str = "") -> list[str]:
+        """数据环境里非空表的列名（空表/坏表不参与缺列判断）。
+
+        任务点名了具体文件时只看那个文件：多文件挂载下不能拿会员表的列
+        去满足销售表的任务。
+        """
+        low = "".join(str(task or "").lower().split())
+        selected: set[str] = set()
+        if low:
+            for f in self.data_files or []:
+                name = str(f).replace("\\", "/")
+                base = name.rsplit("/", 1)[-1]
+                if name.lower() in low or (base and base.lower() in low):
+                    selected.add(name)
+        cols: list[str] = []
+        for e in self.env or []:
+            if e.get("rows") == 0:
+                continue
+            path = str(e.get("path") or "").replace("\\", "/")
+            if selected and path not in selected:
+                continue
+            for c in e.get("columns") or []:
+                name = str(c.get("name") or "") if isinstance(c, dict) else str(c)
+                if name and name not in cols:
+                    cols.append(name)
+        return cols
+
+    def _missing_files(self, task: str) -> list[str]:
+        """任务显式点名 dataN/ 下、但当前读区里不存在的文件。"""
+        text = str(task or "")
+        paths = re.findall(
+            r"(?:data\d*/)[^\s，。；,;）)\]]+\.[A-Za-z0-9]{1,8}", text)
+        if not paths:
+            return []
+        known = {str(x).replace("\\", "/") for x in (self.data_files or [])}
+        known_names = {x.rsplit("/", 1)[-1] for x in known}
+        out: list[str] = []
+        for raw in paths:
+            p = raw.replace("\\", "/")
+            if p in known or p.rsplit("/", 1)[-1] in known_names:
+                continue
+            if p not in out:
+                out.append(p)
+        return out
+
+    def _missing_columns(self, task: str) -> list[str]:
+        """任务点名、但数据环境里没有的列名（引号词 + “按 X 汇总”里的 X）。"""
+        cols = set(self._known_columns(task))
+        if not cols:
+            return []
+        quoted = re.findall(r"[「『\"“]([^」』\"”]{2,4})[」』\"”]", task or "")
+        named: list[str] = []
+        for m in re.finditer(
+                r"(?:按|每个|各个|分)\s*([\u4e00-\u9fffA-Za-z0-9_]{2,12}?)\s*"
+                r"(?:汇总|统计|分组|拆分|分析|对比)", task or ""):
+            for part in re.split(r"和|与|、|及", m.group(1)):
+                part = part.strip()
+                if 2 <= len(part) <= 4:
+                    named.append(part)
+        stop = {"报告", "文档", "表格", "文件", "数据", "结论", "分析", "汇总",
+                "图表", "最高", "最低", "排名", "网页", "结果", "明细",
+                "合计", "均值", "中位数", "统计", "分组", "对比", "占比"}
+        return [q for q in dict.fromkeys([*quoted, *named])
+                if q not in cols and q not in stop]
+
+    def _multi_dim_contract_text(self, task: str) -> str:
+        """“按 A 和 B 汇总，同时要最高 A/最高 B”时，默认分别汇总。"""
+        t = str(task or "")
+        if ("最高" in t and "汇总" in t
+                and re.search(r"按[^，。；]{0,12}(和|与|、)[^，。；]{0,12}汇总", t)):
+            return (
+                "【汇总口径提醒】任务同时要按两个维度汇总和各自最高项：报告结论分别"
+                "按两个维度各 aggregate 一次；Excel/表格明细用一次 aggregate、"
+                "`group_by:[A,B]` 生成交叉明细，交给 export_table 导成**一个**文件。"
+                "不要在“交叉表还是分别汇总 / 一张表还是两张表”上反复权衡。\n\n"
+            )
+        return ""
+
+    def _metric_contract_text(self, task: str) -> str:
+        """常见“平均单笔/客单价”口径：直接给默认，避免模型在规划阶段反复权衡。"""
+        t = str(task or "")
+        if any(k in t for k in ("平均单笔", "客单价")):
+            return (
+                "【口径提醒】“平均单笔销售额 / 客单价”默认按每行一笔，直接对 `销售额` "
+                "取 `mean`；把“平均单笔销售额=按行对销售额取均值”写进 assumptions。"
+                "不要为“除以销量/订单数”反复推演，也不要为此加 profile/read_table 试探。\n\n"
+            )
+        if "平均单价" in t:
+            return (
+                "【口径提醒】“平均单价”直接对 `单价` 列取 `mean`，写进 assumptions；"
+                "不要反复推演口径。\n\n"
+            )
+        return ""
+
+    def _task_contract_text(self, task: str) -> str:
+        """任务点名了数据里没有的短列名时，给规划器一条明确的契约提醒。
+
+        例：用户说「按渠道汇总」，但数据只有 区域/品类/日期 —— 模型容易静默换成
+        区域，既不问也不声明。这里只在**带引号的 2~4 字短词**上做检查，避免把
+        “报告/文档/平均单笔销售额”这类普通短语误判成列名。
+        """
+        missing = self._missing_columns(task)
+        if not missing:
+            return ""
+        return (
+            "【契约提醒】任务点名了「" + "、".join(missing) + "」，但【数据环境】里没有"
+            "这个列/维度。缺列在规划前就能确认：直接 `kind=chat` 问用户，"
+            "不要先排 profile/read_table 再等结果决定；用户明确给了替代列时，"
+            "才在 assumptions 里写明“用 X 列替代”。\n\n"
+        )
+
+    def _auto_wire_deliverables(self, steps: list[Step]) -> None:
+        """给报告/文档/写文件补上“真实结果引用”。
+
+        为什么在 sanitize 里做：规划时模型不知道数字，最容易在
+        “conclusion 留空 / 写死数字 / 改用别的导出工具”之间反复推演。
+        这里用结构事实兜底：前面已有 aggregate/contrast，就把它们的 id 填进
+        conclusion_from / from_step；模型即使忘了写，也不会把数字编出来。
+        """
+        prior: list[str] = []
+        for s in steps:
+            args = dict(s.args or {})
+            tool = str(s.tool or "")
+            if tool in ("aggregate", "contrast"):
+                prior.append(s.id)
+                continue
+            if not prior:
+                continue
+            if tool == "render_report":
+                if not args.get("conclusion_from"):
+                    con = str(args.get("conclusion") or "")
+                    tables = args.get("tables")
+                    want = (not con.strip()) or self._numeric_claim(con)
+                    if want:
+                        use = [str(x) for x in tables] if isinstance(tables, list) and tables \
+                            else prior[-3:]
+                        args["conclusion_from"] = list(dict.fromkeys(use))
+                        s.note = (s.note + "；" if s.note else "") + \
+                            "自动引用步骤真实结果生成结论"
+            elif tool in ("export_document", "write_file"):
+                if not args.get("from_step"):
+                    content = str(args.get("content") or "")
+                    want = (not content.strip()) or self._numeric_claim(content)
+                    if want:
+                        args["from_step"] = ",".join(prior[-3:])
+                        s.note = (s.note + "；" if s.note else "") + \
+                            "自动引用步骤真实结果生成正文"
+            s.args = args
+
     def _sanitize(self, plan: Plan) -> Plan:
         """模型偶尔会给出越界的 step id 或不存在的工具，这里统一兜住。"""
         valid_tools = self.visible_tool_names()
@@ -1315,7 +1513,8 @@ class Planner:
         plan.steps = cleaned
         if not plan.steps:
             raise ValueError("模型给出的工具全部不存在")
-        fix_deps(plan)
+        self._auto_wire_deliverables(plan.steps)
+        fix_deps(plan, self.registry)
         # 【已删除】这里原来会强行追加一步 render_report —— 那是把 agent 当报表生成器用。
         # 是否出报告由模型按任务判断；没有文件产出时执行器会汇总结果作答。
         return plan

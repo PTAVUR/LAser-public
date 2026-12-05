@@ -548,12 +548,21 @@ def _export_document(
                           error=f"生成失败：{type(e).__name__}: {e}")
 
     size = out.stat().st_size
+    # 与 render_report 同一纪律：summary 要带正文/来源，否则 verify 看不到 docx 里
+    # 到底有没有数字，只会在“导出过 / 没导出”之间反复推演。
+    body_preview = " ".join(str(args.content or "").split())[:220]
+    summary = (f"导出 {out.name}（{args.format.upper()}，{size // 1024 or 1} KB，"
+               f"{len(frames)} 张显式表）")
+    if args.from_step.strip():
+        summary += f"；正文来自步骤 {args.from_step}"
+    if body_preview:
+        summary += f"；正文：{body_preview}"
     return ToolResult(
         ok=True,
         data={"artifact": out.name, "format": args.format, "bytes": size,
-              "tables": len(frames)},
-        summary=f"导出 {out.name}（{args.format.upper()}，{size // 1024 or 1} KB，"
-                f"{len(frames)} 张表）",
+              "tables": len(frames), "from_step": args.from_step,
+              "content_chars": len(str(args.content or ""))},
+        summary=summary,
         warnings=warnings,
         notes=notes,
         artifacts=[ctx.sandbox.rel(out)],
