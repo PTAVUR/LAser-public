@@ -1070,11 +1070,23 @@ python scripts/make_sample_data.py
 | python-dotenv | 读取 .env | BSD-3-Clause | 必需 |
 | pywebview | 桌面窗口外壳（Windows 走 WebView2） | BSD-3-Clause | 仅桌面模式需要 |
 | python-docx | 导出 Word（docx） | MIT | 仅导出 Word 时需要 |
+| python-pptx / lxml / XlsxWriter | 导出 PPTX、XML 与图表/表格后端 | MIT / BSD-3-Clause / BSD-2-Clause | 仅导出 PPTX 时需要 |
+| pypdfium2 / PDFium | 内置内核导出的 PDF 逐页转图片 | Apache-2.0 / BSD-3-Clause | Office/PDF 预览需要 |
+| pycryptodome | NCM 解密（AES） | BSD-2-Clause AND Unlicense AND MIT | 仅 NCM 解密时需要 |
+| pefile | PE/EXE 格式识别 | MIT | 仅格式侦察时需要 |
+| xlrd | 旧版 .xls 读取 | BSD-3-Clause | 仅读旧 Excel 时需要 |
+| edge-tts / aiohttp | 在线语音合成及其 HTTP 客户端 | **LGPL-3.0** / Apache-2.0 | 语音朗读时需要 |
+| cryptography / qrcode | 本机 TLS 证书 / 配对二维码 | Apache-2.0 OR BSD-3-Clause / BSD-3-Clause | 远程访问时需要 |
+| libreoffice-kit / LibreOffice | Word/Excel/PPT/PDF 预览与转换 | **MPL-2.0** | 随包放在 `ext/libreoffice-kit/`；系统 LibreOffice 仅回退 |
+| ffmpeg / mpv / foobar2000 | 媒体转码与本地播放（外部程序） | 按各自构建/许可 | 可选；不随包分发 |
 | fpdf2 | 导出 PDF（纯 Python，无外部依赖） | **LGPL-3.0** | 仅导出 PDF 时需要 |
 | pyinstaller | 打包成 exe | GPL-2.0 + 例外条款 | 仅打包时需要 |
-| Pillow | 画图标（只给 scripts/ 用） | MIT-CMU | 仅改图标时需要 |
+| Pillow | 画图标（只给 scripts/ 用） | HPND | 仅改图标时需要 |
 | ext/route（路线引擎，代码在仓库） | 铁路 / 空铁联程规划 | 本项目自有；第三方数据见 NOTICE | 仅 `route_plan` 需要 |
 | [ollama](https://ollama.com)（外部程序） | 跑本地小模型的首选运行时 | MIT | 可选；没装就回落到内置服务 |
+
+> 上表是常用直接依赖摘要；完整直接依赖见 `requirements.txt`，传递依赖、构建工具和外部程序见
+> `THIRD_PARTY_NOTICES.md`。对外分发时请同时保留这两份文件。
 
 图表**不依赖任何绘图库**：由 `app/tools/chart.py` 直接生成内联 SVG，
 理由见「技术报告 · 为什么不用 matplotlib」。
@@ -1206,7 +1218,7 @@ LAser/
 
 ---
 
-## 工具清单（14 个基础工具 + 技能带来的 10 个）
+## 工具清单（基础工具 + 技能工具）
 
 | 工具 | 类别 | 作用 |
 |---|---|---|
@@ -1214,6 +1226,8 @@ LAser/
 | `read_table` | 读 | 读 csv/tsv/xlsx，返回形状、列名、类型、样本；Excel 可指定 sheet |
 | `read_text` | 读 | 读 txt/md/json/log：读开头、按行偏移续读，或只搜关键词所在行 |
 | `search_files` | 读 | 按文件名通配找文件，可在内容里搜关键词 |
+| `glob_files` | 读 | 按文件名/通配找文件，返回路径与大小 |
+| `grep_text` | 读 | 按正则搜正文，返回命中行和上下文 |
 | `profile_data` | 算 | 数据画像：缺失率、取值分布、可用数值列 |
 | `aggregate` | 算 | 参数化分组聚合，输出汇总表 |
 | `contrast` | 算 | 口径对照：按合计/均值/中位数各排一次名，回答"谁最好"之前先看结论会不会翻 |
@@ -1221,7 +1235,12 @@ LAser/
 | `render_report` | 出 | 组装成可下载的 HTML 报告 |
 | `export_document` | 出 | 导出 Word（docx）/ PDF 文档，可嵌明细表 |
 | `export_table` | 出 | 导出 Excel（xlsx）/ CSV 数据文件 |
+| `create_pptx` | 出 | 生成 PPTX：快速版式，或给 `spec` 做设计、给 `template` 套母版 |
 | `write_file` | 出 | 写文件（覆盖前需人工确认） |
+| `edit_file` | 出 | 精确替换文件内容，适合改已有文件 |
+| `run_command` | 执行 | 在本机跑命令（需人工确认） |
+| `ask_user` | 交互 | 关键选择不确定时向用户补问一句 |
+| `spawn_task` | 多智能体 | 把一整件子任务交给执行侧独立完成 |
 | `web_search` | 联网 | 搜索网页，返回标题/网址/摘要（**需用户授权**） |
 | `fetch_url` | 联网 | 抓取网页正文，用来核对细节（**需用户授权**） |
 | `route_plan` | 技能·路线规划/旅行计划 | 铁路 / 空铁联程路线规划，可顺带查余票（**需用户授权**） |
@@ -1246,10 +1265,7 @@ LAser/
 | `grab_frames` | 技能·音视频处理 | 从视频抓画面存 PNG |
 | `play_media` | 技能·音视频处理 | 在本机播放器里打开（音频 foobar2000 / 视频 mpv） |
 
-前 14 个是**基础工具**，任何情况下都在；后 10 个来自 `skills/` 里的三个技能
-（路线/旅行、格式转换、音视频处理），用户可以在设置里关掉 —— 关掉之后工具不注册、
-提示词也不给模型看。格式转换与音视频那 8 个是**调第三方程序**实现的，
-出处与商用限制见上面「转格式、处理音视频」一节。
+基础工具随程序注册，技能工具来自 `skills/`，用户可以在设置里关掉 —— 关掉之后工具不注册、提示词也不给模型看。格式转换与音视频类工具中，有一部分是**调第三方程序**实现的，出处与商用限制见上面「转格式、处理音视频」一节。
 
 ---
 
@@ -1764,9 +1780,8 @@ xlsx 则基本没有收益：openpyxl 是纯 Python 解析、全程持 GIL，6 �
   现在执行侧的每一次模型调用（自救、并行、子任务、收尾汇总）都走它；
 - **并行批 / 子任务照常工作**：开关还是那几个（`PARALLEL` / `PARALLEL_DELEGATE`），
   只是干活的从"从 AI"变成了"执行模型"；
-- **架构开关**：`AGENT_ARCH=orchestrator` 启用新主循环（`app/orchestrator.py`，
-  从 `executor_loop.py` 空壳复制填空而来，空壳原样保留）；默认 `classic`
-  走原来的 `app/executor.py`，一行没动，随时切回。
+- **架构开关**：`AGENT_ARCH=orchestrator` 启用双模型主循环 `app/orchestrator.py`；
+  默认 `classic` 走原来的 `app/executor.py`，随时切回。
 
 ### 设置
 

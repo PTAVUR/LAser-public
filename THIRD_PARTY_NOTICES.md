@@ -1,7 +1,7 @@
 # 第三方组件与许可证说明
 
-LAser 自身代码见 `LICENSE`。下面列出随程序分发的第三方组件；完整许可证文本以各项目
-仓库/发布页为准，若你重新分发本程序，请保留本文件并遵守对应许可证。
+LAser 自身代码见 `LICENSE`。下面列出随程序分发的第三方组件，以及运行时可选用到的外部程序；
+完整许可证文本以各项目仓库/发布页为准，若你重新分发本程序，请保留本文件并遵守对应许可证。
 
 | 组件 | 用途 | 许可证 | 来源 |
 |---|---|---|---|
@@ -38,6 +38,58 @@ LAser 自身代码见 `LICENSE`。下面列出随程序分发的第三方组件�
 | **LibreOffice / LibreOfficeKit** | libreoffice-kit 内置的文档内核（静态链接，不依赖系统安装） | **MPL-2.0** | https://www.libreoffice.org |
 | pypdfium2 | 把内核导出的 PDF 逐页渲染成图片 | Apache-2.0 / BSD-3-Clause | https://github.com/pypdfium2-team/pypdfium2 |
 | PDFium | pypdfium2 的 PDF 渲染引擎 | BSD-3-Clause | https://pdfium.googlesource.com/pdfium |
+
+## Python 间接依赖（随 exe / venv 分发）
+
+直接依赖见 `requirements.txt`；下面是这些包实际带入的传递依赖。许可证以各项目仓库为准。
+
+| 组件 | 用途 | 许可证 | 来源 |
+|---|---|---|---|
+| httpx2 / httpcore2 | openai 的 HTTP 客户端 | BSD-3-Clause | https://github.com/encode/httpx |
+| certifi | CA 根证书 | MPL-2.0 | https://github.com/certifi/python-certifi |
+| anyio / sniffio | 异步 I/O 与后端探测 | MIT / MIT OR Apache-2.0 | https://github.com/agronholm/anyio |
+| h11 / click | uvicorn 的 HTTP 与 CLI | MIT / BSD-3-Clause | https://github.com/python-hyper/h11 |
+| jiter | openai 的流式 JSON 解析 | MIT | https://github.com/pydantic/jiter |
+| typing_extensions / annotated-types | 类型兼容与注解 | PSF-2.0 / MIT | https://github.com/python/typing_extensions |
+| pydantic_core | pydantic 的运行时核心 | MIT | https://github.com/pydantic/pydantic |
+| python-dateutil / six | pandas 的日期解析 | Apache-2.0 OR BSD-3-Clause / MIT | https://github.com/dateutil/dateutil |
+| tzdata | 时区数据库 | Apache-2.0 | https://github.com/python/tzdata |
+| et_xmlfile | openpyxl 的 XML 写入 | MIT | https://foss.heptapod.net/openpyxl/et_xmlfile |
+| cffi / pycparser | cryptography 的 C 绑定 | MIT-0 / BSD-3-Clause | https://github.com/python-cffi/cffi |
+| aiohappyeyeballs / aiosignal / frozenlist / multidict / propcache / yarl | aiohttp / edge-tts 的异步网络栈 | PSF-2.0 / Apache-2.0 / Apache-2.0 / Apache-2.0 / Apache-2.0 / Apache-2.0 | https://github.com/aio-libs |
+| idna | 国际化域名 | BSD-3-Clause | https://github.com/kjd/idna |
+| attrs | 属性类工具 | MIT | https://github.com/python-attrs/attrs |
+| bottle / proxy_tools / websocket-client | pywebview 的本地服务与桥接 | MIT / MIT / Apache-2.0 | https://github.com/r0x0r/pywebview |
+| pywin32 / pywin32-ctypes | Windows 原生调用 | PSF / BSD-3-Clause | https://github.com/mhammond/pywin32 |
+| defusedxml | 安全 XML 解析 | PSF-2.0 | https://github.com/tiran/defusedxml |
+| fonttools | 字体处理 | MIT | https://github.com/fonttools/fonttools |
+| tabulate | 纯文本表格 | MIT | https://github.com/astanin/python-tabulate |
+| packaging | 版本与依赖解析 | Apache-2.0 OR BSD-2-Clause | https://github.com/pypa/packaging |
+| opentelemetry-api | 可选遥测接口 | Apache-2.0 | https://github.com/open-telemetry/opentelemetry-python |
+| annotated-doc / typing-inspection | FastAPI/pydantic 的注解辅助 | MIT / MIT | https://github.com/fastapi/annotated-doc |
+| colorama | Windows 终端颜色 | BSD-3-Clause | https://github.com/tartley/colorama |
+| truststore | 系统证书库接入（工具链） | MIT | https://github.com/sethmlarson/truststore |
+
+## 构建工具与运行时
+
+| 组件 | 用途 | 许可证 | 说明 |
+|---|---|---|---|
+| Python 3.14 | 运行时 | PSF-2.0 | PyInstaller 打包时会带入 exe |
+| PyInstaller | 生成单文件 exe | GPL-2.0-or-later，带 bootloader 例外 | bootloader 会嵌入 exe；允许分发由它打包的程序 |
+| altgraph | PyInstaller 的依赖 | MIT | 构建期使用 |
+| pyinstaller-hooks-contrib | PyInstaller 的第三方 hooks | Apache-2.0 | 构建期使用 |
+| ruff / vulture / pip / setuptools | 静态检查、死代码检查、安装 | MIT | 开发/构建期使用，不进入运行逻辑 |
+
+## 系统与可选外部组件
+
+| 组件 | 用途 | 许可 / 分发方式 |
+|---|---|---|
+| Microsoft Edge WebView2 Runtime | 桌面窗口渲染 | 微软专有运行时；系统已安装时由 pywebview 调用，**不随发布包分发**—— https://developer.microsoft.com/microsoft-edge/webview2/ |
+| ffmpeg / ffprobe | MKV/AVI/WMV 等媒体转码 | 可选，由用户另行安装；许可证取决于所装构建（LGPL/GPL）—— https://ffmpeg.org |
+| Tailscale | 远程访问（可选） | BSD-3-Clause；由用户安装，不随包分发—— https://tailscale.com |
+| Node.js | dsh 插件的可选运行时 | MIT；由用户安装，不随包分发—— https://nodejs.org |
+| DeepSeek Harness / dsh | 可选外部智能体运行时 | 由用户自行安装；许可随其发布 |
+| 系统 LibreOffice | 嵌入内核缺失时的文档回退 | MPL-2.0；由用户安装，不随包分发—— https://www.libreoffice.org |
 
 ## LGPL 组件（fpdf2 / edge-tts）说明
 
