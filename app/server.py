@@ -13,7 +13,7 @@ import re
 import sys
 import threading
 import time
-from urllib.parse import urlparse
+from urllib.parse import urlencode, urlparse
 
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
@@ -535,9 +535,15 @@ def desktop_entry(t: str = ""):
     """
     want = (state.DESKTOP_TOKEN or "").strip()
     got = (t or "").strip()
-    if not want or not got or not hmac.compare_digest(got.encode("utf-8"), want.encode("utf-8")):
-        raise HTTPException(404, "入口无效")
-    resp = RedirectResponse("/", status_code=302)
+    if want and got and hmac.compare_digest(got.encode("utf-8"), want.encode("utf-8")):
+        next_url = "/"
+        state.DESKTOP_TOKEN = ""
+    else:
+        # 独立预览窗走这里：token 已绑定好一个 /preview-window 跳转目标。
+        next_url = state.take_preview_token(got)
+        if not next_url:
+            raise HTTPException(404, "入口无效")
+    resp = RedirectResponse(next_url, status_code=302)
     # Cookie 的值与入口 token 分开：入口 token 用一次就作废，Cookie 用
     # 独立的长期随机值。这样入口链接即使进了历史/Referer 也不能重放。
     cookie_value = (state.DESKTOP_COOKIE_VALUE or "").strip()
@@ -547,7 +553,6 @@ def desktop_entry(t: str = ""):
         secure=False,          # 桌面窗口走 http://127.0.0.1
         max_age=7 * 86400,
     )
-    state.DESKTOP_TOKEN = ""
     resp.headers["Cache-Control"] = "no-store"
     resp.headers["Referrer-Policy"] = "no-referrer"
     return resp
@@ -598,6 +603,28 @@ def index():
             "Referrer-Policy": "no-referrer",
         },
     )
+
+
+@app.post("/api/preview/window")
+def preview_window_url(payload: dict, request: Request):
+    """给独立预览窗换一个一次性入口。
+
+    独立预览窗可能是新的 WebView 会话，不带主窗口的 HttpOnly Cookie。
+    主窗口凭桌面 Cookie 拿 token，预览窗先访问 `/__desktop?t=...` 种下
+    自己的 Cookie，再跳转到 `/preview-window`，后续 iframe/图片请求就正常了。
+    """
+    if not api_remote.desktop_ok(request):
+        raise HTTPException(403, "只有桌面窗口可以打开独立预览")
+    path = str((payload or {}).get("path") or "").strip()
+    if not path:
+        raise HTTPException(400, "缺少要预览的文件路径")
+    next_url = "/preview-window?" + urlencode({
+        "path": path,
+        "name": str((payload or {}).get("name") or ""),
+        "kind": str((payload or {}).get("kind") or ""),
+    })
+    token = state.issue_preview_token(next_url)
+    return {"url": "/__desktop?" + urlencode({"t": token})}
 
 
 @app.get("/preview-window")

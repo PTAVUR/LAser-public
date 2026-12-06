@@ -93,12 +93,12 @@ node --check mobile\android\app\src\main\assets\local_chat.js
 
 `release/` 和 `LAser.exe` 应继续被 `.gitignore` 忽略；只把二进制作为 Release 资产上传。
 
-以下为 v0.3.0 的构建校验值（2026-12-06 15:03 构建）：
+以下为 v0.3.0 的构建校验值（2026-12-06 19:33 构建）：
 
 | 产物 | SHA256 |
 |---|---|
-| `LAser.exe` | `7C26E8F662FBF6310EB7DC367A44E17995A127E43674C0249E92CFED346D73B3` |
-| `release/LAser-win64.zip` | `0FDD371E80E450CFAC14DC93AD705E5C000C0EF6FAED0DFB18523A7F2A6BF5AD` |
+| `LAser.exe` | `C211799B5BB1C69B5C5744948D69F37F5EF7C8A897218576C3B2EC53A5F19E4E` |
+| `release/LAser-win64.zip` | `013A551A6742E4A53686F9343040BDAF2700ED57CF92E45916062BF87E667AFA` |
 
 `LAser.exe --selftest` 已通过；release zip 的 `.env` 三个 Key 字段均为空。
 这些二进制不进 Git，只作为 GitHub Release 资产。

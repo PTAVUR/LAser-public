@@ -4138,6 +4138,13 @@
                   
                 </span>
               </label>
+              <label class="opt-row">
+                <input type="checkbox" id="sLaAuto">
+                <span class="opt-main">
+                  <b>打开程序时自动启动</b>
+                  <span class="sub">不勾选时，启动 LAser 不会自动拉起本地模型；可点下方「立即启动」</span>
+                </span>
+              </label>
             </div>
             <p class="sub" id="sLaReady" style="margin:7px 0 0"></p>
           </div>
@@ -4241,8 +4248,8 @@
               <label class="opt-row">
                 <input type="checkbox" id="sLaKeep">
                 <span class="opt-main">
-                  <b>关程序时保留服务</b>
-                  
+                  <b>关闭窗口时保留服务</b>
+                  <span class="sub">不勾选时，关闭窗口会停止本地模型</span>
                 </span>
               </label>
             </div>
@@ -8588,16 +8595,28 @@ function nativePreviewAvailable(){
   return !!(window.pywebview && window.pywebview.api
     && typeof window.pywebview.api.open_preview_window === "function");
 }
-function openNativePreview(a, name, kind){
+async function openNativePreview(a, name, kind){
   const q = new URLSearchParams();
   q.set("path", a.path || "");
   q.set("name", name || a.name || "");
   q.set("kind", kind || "");
-  const url = new URL("/preview-window?" + q.toString(), location.href).href;
+  let href = "/preview-window?" + q.toString();
   try{
-    return Promise.resolve(window.pywebview.api.open_preview_window(url, name || "预览"));
+    // 独立预览窗可能是新的 WebView 会话，要先换一个带桌面 Cookie 的入口。
+    const r = await fetch("/api/preview/window", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({path: a.path || "", name: name || a.name || "", kind: kind || ""})
+    });
+    if(r.ok){
+      const d = await r.json();
+      if(d && d.url) href = d.url;
+    }
+  }catch(e){}
+  const url = new URL(href, location.href).href;
+  try{
+    return await Promise.resolve(window.pywebview.api.open_preview_window(url, name || "预览"));
   }catch(e){
-    return Promise.resolve(false);
+    return false;
   }
 }
 function openNativePreviewFor(a, kind, name){
@@ -15590,6 +15609,7 @@ async function loadLocalAi(pct, threads, target, pollOnly){
     if($("#sLaThrMax")) $("#sLaThrMax").textContent = `${maxThr} · 最多`;
     if($("#sLaWeights")) $("#sLaWeights").textContent = laGb(d.curve.weights_gb || 7.6);
     if($("#sLaKeep")) $("#sLaKeep").checked = !!d.keep_alive;
+    if($("#sLaAuto")) $("#sLaAuto").checked = !!d.autostart;
     laRenderTarget(d);
   }
   laRenderPlan(d.plan);
@@ -15639,6 +15659,7 @@ async function saveLocalAi(){
         target: $("#sLaTarget") ? $("#sLaTarget").value : "auto",
         backend: $("#sLaBe") ? $("#sLaBe").value : "auto",
         ollama_model: $("#sLaBeModel") ? $("#sLaBeModel").value.trim() : "",
+        autostart: $("#sLaAuto") ? $("#sLaAuto").checked : false,
         keep_alive: $("#sLaKeep") ? $("#sLaKeep").checked : false
       })
     });
@@ -15698,6 +15719,9 @@ async function laService(action){
     }
     if(action === "start" && d.error){
       sMsg("起不来：" + d.error, "err");
+    }
+    if(action === "stop" && d.ok){
+      sMsg("已停止本地模型服务", "ok");
     }
   }catch(e){
     sMsg("操作失败：" + e.message, "err");

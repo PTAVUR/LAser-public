@@ -1563,6 +1563,29 @@ def shutdown() -> None:
     stop()
 
 
+def _kill_tree(pid: int) -> bool:
+    """终止进程及其子进程。
+
+    Windows 上 venv 的 python.exe 往往只是启动器，真正加载模型的是它再 spawn
+    的 uv Python；只 terminate 启动器会留下子进程继续占着端口/显存。
+    """
+    pid = int(pid or 0)
+    if pid <= 0:
+        return False
+    try:
+        if os.name == "nt":
+            r = subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                capture_output=True, timeout=15,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            return r.returncode == 0
+        os.kill(pid, 15)
+        return True
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
 def stop() -> None:
     """停服务。句柄丢了（上次崩溃留下的孤儿）也能停 —— 靠服务自己报的 pid。
 
@@ -1571,13 +1594,6 @@ def stop() -> None:
     """
     with _LOCK:
         proc = _STATE.get("proc")
-    if backend()["kind"] == "ollama" and proc is None:
-        # ollama 是用户自己的常驻服务，**不能**替人家停掉（别的程序可能也在用）。
-        # 但我们之前 spawn 的内置服务如果还活着（proc 不为空），下面照停 ——
-        # 否则从 service 切到 ollama 会白留一个占 4 GB 显存的进程。
-        log.info("localai/stop", "当前用 ollama，未停止任何进程")
-        return
-    with _LOCK:
         logfh = _STATE.get("logfh")
         _STATE.update({"proc": None, "ready": False, "starting": False,
                        "phase": "", "logfh": None})
@@ -1586,28 +1602,44 @@ def stop() -> None:
             logfh.close()          # 子进程已经继承了这个句柄，父进程这份可以放掉
         except OSError:
             pass
+
+    from .config import CONFIG
+
+    be = backend()
+    h = _get("/health", timeout=1.5) or {}
+    if be["kind"] == "ollama" and proc is None and "layers_total" not in h:
+        # ollama 是用户自己的常驻服务，不能替人家停掉；但如果内置服务还活着，
+        # 下面照样按 health 里的 pid 停，避免切后端后白留一个占显存的进程。
+        log.info("localai/stop", "当前用 ollama，未停止任何进程")
+        return
+
     killed = False
-    if proc is not None and proc.poll() is None:
-        try:
-            proc.terminate()
-            proc.wait(timeout=8)
-        except (OSError, subprocess.TimeoutExpired):
-            try:
-                proc.kill()
-            except OSError:
-                pass
-        killed = True
-    else:
-        h = _get("/health", timeout=1.5) or {}
-        pid = int(h.get("pid") or 0)
-        if pid and "layers_total" in h:      # 认得出是自家服务，才杀
-            try:
-                subprocess.run(["taskkill", "/PID", str(pid), "/F"],
-                               capture_output=True, timeout=10,
-                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-                killed = True
-            except (OSError, subprocess.TimeoutExpired):
-                pass
+    pids: list[int] = []
+    if proc is not None:
+        pids.append(int(proc.pid))
+        if proc.poll() is None:
+            killed = _kill_tree(proc.pid) or killed
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=8)
+                    killed = True
+                except (OSError, subprocess.TimeoutExpired):
+                    try:
+                        proc.kill()
+                        killed = True
+                    except OSError:
+                        pass
+    pid = int(h.get("pid") or 0)
+    if pid and "layers_total" in h and pid not in pids:
+        killed = _kill_tree(pid) or killed
+
+    # 等端口真的释放：前端点完“停止”会立刻刷新状态，不能还显示运行中。
+    port = int(getattr(CONFIG, "local_ai_port", 8791) or 8791)
+    for _ in range(25):
+        if not _port_busy(port):
+            break
+        time.sleep(0.2)
     if killed:
         log.info("localai/stop", "已停本地小模型服务")
 

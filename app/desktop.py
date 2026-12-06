@@ -102,8 +102,9 @@ class NativeApi:
     def open_preview_window(self, url: str, title: str = "预览") -> bool:
         """打开一个真正的桌面窗口，可以拖到主程序窗口外面。
 
-        只允许打开同源的 `/preview-window` 页面，避免 JS 侧把任意地址
-        （包括 file://、外部网站或内网接口）交给原生窗口。
+        只允许打开同源的 `/preview-window`，或带一次性预览 token 的
+        `/__desktop` 入口（后者先给预览窗种自己的 Cookie）；避免 JS 侧把
+        任意地址（包括 file://、外部网站或内网接口）交给原生窗口。
         """
         import webview
 
@@ -114,7 +115,12 @@ class NativeApi:
             return False
         if (target.scheme, target.netloc) != (base.scheme, base.netloc):
             return False
-        if target.path.rstrip("/") != "/preview-window":
+        target_path = target.path.rstrip("/")
+        # 普通预览直接开 /preview-window；独立 WebView 没有主窗口 Cookie 时，
+        # 先开同源 /__desktop?t=... 种 Cookie，再 302 到 /preview-window。
+        if target_path not in ("/preview-window", "/__desktop"):
+            return False
+        if target_path == "/__desktop" and not target.query:
             return False
         name = " ".join(str(title or "预览").split())[:80] or "预览"
         try:
@@ -319,11 +325,15 @@ class ServerThread(threading.Thread):
             object.__setattr__(CONFIG, "remote_bound", False)
             await http_task
 
-    def stop(self) -> None:
+    def stop(self, timeout: float = 10.0) -> None:
         with self._lock:
             servers = list(self.servers)
         for server in servers:
             server.should_exit = True
+        # 等 lifespan/shutdown 真正跑完：localai/scheduler 的清理都在那里。
+        # join 超时只是兜底，不能让关窗口永久卡住。
+        if self.is_alive() and threading.current_thread() is not self:
+            self.join(timeout=timeout)
 
 
 def wait_ready(url: str, timeout: float = 30.0) -> bool:
@@ -587,6 +597,14 @@ def _shutdown() -> None:
         from . import remote_confirm
 
         remote_confirm.cancel_all()
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        # 关窗口时直接停一次；FastAPI 的 shutdown 还会再调一次，幂等。
+        # 不依赖 server 线程是否来得及跑完 lifespan，避免留下 7.6 GB 的孤儿服务。
+        from . import localai
+
+        localai.shutdown()
     except Exception:  # noqa: BLE001
         pass
 

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextvars
 import secrets
+import threading
 import time
 
 from .config import BASE_DIR, CONFIG, RESOURCE_DIR
@@ -36,6 +37,37 @@ SERVER_PORT = 0
 DESKTOP_TOKEN = secrets.token_urlsafe(32)          # 一次性入口 token
 DESKTOP_COOKIE = "laser_desktop"
 DESKTOP_COOKIE_VALUE = secrets.token_urlsafe(32)   # Cookie 里的长期值（与入口 token 分离）
+
+# 独立预览窗：它可能是新的 WebView 会话，不一定带主窗口的 HttpOnly Cookie。
+# 主窗口用桌面 Cookie 换一个一次性、短时的预览 token，预览窗先访问
+# `/__desktop?t=...&next=...` 拿到自己的 Cookie，再跳转到预览页。
+_PREVIEW_TOKENS: dict[str, tuple[str, float]] = {}
+_PREVIEW_LOCK = threading.Lock()
+PREVIEW_TOKEN_TTL = 300.0
+
+
+def issue_preview_token(next_url: str) -> str:
+    if not next_url.startswith("/") or next_url.startswith("//"):
+        raise ValueError("预览跳转只能走本机相对路径")
+    token = secrets.token_urlsafe(32)
+    now = time.time()
+    with _PREVIEW_LOCK:
+        for key, (_url, exp) in list(_PREVIEW_TOKENS.items()):
+            if exp <= now:
+                _PREVIEW_TOKENS.pop(key, None)
+        _PREVIEW_TOKENS[token] = (next_url, now + PREVIEW_TOKEN_TTL)
+    return token
+
+
+def take_preview_token(token: str) -> str:
+    token = (token or "").strip()
+    if not token:
+        return ""
+    with _PREVIEW_LOCK:
+        item = _PREVIEW_TOKENS.pop(token, None)
+    if not item or item[1] <= time.time():
+        return ""
+    return item[0]
 
 # 当前 HTTP 请求是不是“远程来源”。中间件在每个请求进入时设置；同步端点
 # 在线程池里运行时 anyio 会复制 contextvars，定时任务/启动运行据此决定

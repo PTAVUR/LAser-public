@@ -833,7 +833,7 @@ class Config:
     # 服务端口。换端口时要和 Sub-LAser 那边一致，这里只存不猜。
     local_ai_port: int = _int("LOCAL_AI_PORT", 8791, 1024, 65535)
     # 启动程序时要不要顺手把服务拉起来（用户没开总开关时无效）。
-    local_ai_autostart: bool = (os.getenv("LOCAL_AI_AUTOSTART") or "1").strip() in ("1", "true", "yes")
+    local_ai_autostart: bool = (os.getenv("LOCAL_AI_AUTOSTART") or "0").strip() in ("1", "true", "yes")
     # 关程序时保留服务？留着的话下次启动秒级复用（省掉 30 秒读权重），
     # 代价是 LAser 关掉后它仍占着 3~4 GB 显存。默认不留。
     local_ai_keep_alive: bool = (os.getenv("LOCAL_AI_KEEP_ALIVE") or "0").strip() in ("1", "true", "yes")

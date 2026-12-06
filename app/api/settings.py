@@ -1,4 +1,4 @@
-﻿"""`/api/settings` 相关路由。"""
+"""`/api/settings` 相关路由。"""
 from __future__ import annotations
 
 import ipaddress
@@ -400,24 +400,33 @@ def save_local_ai(payload: dict):
            CONFIG.local_ai_target, CONFIG.local_ai_backend)
     note = ""
     if CONFIG.local_ai:
-        if (not was_enabled) or now != old:
-            # 换后端时先把旧的那条停掉：从 service 切到 ollama 还留着一个
-            # 占 4 GB 显存的进程，等于白占。
-            localai.stop()
-            got = localai.start(CONFIG.local_ai_cpu_pct, wait=False,
-                                threads=CONFIG.local_ai_threads,
-                                target=CONFIG.local_ai_target)
-            if got.get("ok"):
-                note = got.get("note") or "正在启动，首次要 40~120 秒"
+        service = localai.status()
+        running = bool(service.get("running"))
+        changed = (not was_enabled) or now != old
+        if changed:
+            # 换后端/参数时，只有服务原本就在跑，或用户开了“打开程序时自动启动”，
+            # 才自动重启；否则只保存设置，等用户点「立即启动」再拉起。
+            if running or CONFIG.local_ai_autostart:
+                if running:
+                    localai.stop()
+                got = localai.start(CONFIG.local_ai_cpu_pct, wait=False,
+                                    threads=CONFIG.local_ai_threads,
+                                    target=CONFIG.local_ai_target)
+                if got.get("ok"):
+                    note = got.get("note") or "正在启动，首次要 40~120 秒"
+                else:
+                    note = f"没起来：{got.get('error')}"
+                    if got.get("hint"):
+                        note += f"（{got['hint']}）"
             else:
-                note = f"没起来：{got.get('error')}"
-                if got.get("hint"):
-                    note += f"（{got['hint']}）"
-        elif localai.status().get("ready"):
+                note = "已保存；当前未自动启动，点「立即启动」才会拉起服务"
+        elif running:
             note = "服务已在跑"
+        else:
+            note = "已保存；当前未启动"
     else:
         localai.stop()
-        note = "已关闭，后台进程已退出"
+        note = "已关闭，后台服务已停止"
 
     return {"ok": True, "note": note, "service": localai.status(),
             "plan": localai.plan(CONFIG.local_ai_cpu_pct,
