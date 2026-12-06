@@ -191,7 +191,7 @@ python scripts\\make_dev_kit.py          :: 重新打"给同伴"的源码包（�
 | 想改的东西 | 去哪 |
 |---|---|
 | 规划提示词、步骤拆解规则 | `app/planner.py`（`PLAN_SYSTEM`） |
-| 执行循环、等待提示、事件流 | `app/executor.py` |
+| 执行循环、等待提示、事件流 | `app/executor_loop.py` |
 | 模型调用、超时、JSON 容错 | `app/llm.py` |
 | 技能加载 / 依赖补齐 / 卸载与回收站 | `app/skills.py` |
 | 接口（HTTP） | `app/server.py` |

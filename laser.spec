@@ -63,9 +63,9 @@ hiddenimports += [
     # 私有格式那四个工具一调就 ImportError，而技能本身加载完全正常。
     "app.formats",
     # 多机器人（2026-11-22）：`app/api/runs.py` / `app/cli.py` 里是函数内
-    # `from ..orchestrator import run_agent`——只有切到新架构那一轮才走到。
+    # `from ..orchestrator_loop import run_agent`——只有切到新架构那一轮才走到。
     # 不写进来，打包版一切「多机器人」就 ModuleNotFoundError。
-    "app.orchestrator",
+    "app.orchestrator_loop",
     # 技能模块 research.py 里的运行时 import，静态分析看不见
     "app.identify",
     "app.semantics",

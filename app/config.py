@@ -750,8 +750,8 @@ class Config:
     parallel_net: bool = (os.getenv("PARALLEL_NET") or "0").strip() in ("1", "true", "yes")
 
     # ── 多机器人（2026-11-22）：Orchestrator 式「规划 / 执行」双模型分工 ──
-    # classic      = 原来的「主 AI + 从 AI」多智能体（app/executor.py）
-    # orchestrator = 新架构（app/orchestrator.py）：规划/复核走主模型，
+    # classic      = 原来的「主 AI + 从 AI」多智能体（app/executor_loop.py）
+    # orchestrator = 新架构（app/orchestrator_loop.py）：规划/复核走主模型，
     #                执行侧的模型调用（步骤自救、并行批、子任务、收尾汇总）
     #                统一走 SUB_* 那套凭据。接线在 api/runs.py::_run_thread。
     # 注意：这是**架构开关**不是凭据开关 —— 执行模型就是「从 AI 的凭据」那一栏，

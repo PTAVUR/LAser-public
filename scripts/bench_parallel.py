@@ -144,7 +144,7 @@ def bench_direct(runs: int = 4) -> dict:
     from dataclasses import replace
 
     from app.config import CONFIG
-    from app.executor import run_agent
+    from app.executor_loop import run_agent
     from app.planner import Planner
     from app.runtime import RunSession
     from app.sandbox import Sandbox

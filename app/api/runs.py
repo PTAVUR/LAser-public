@@ -16,7 +16,8 @@ from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 
 from .. import log, media_preview, restore as restore_mod, state
 from ..config import BASE_DIR, CONFIG, RESOURCE_DIR, snapshot_config
-from ..executor import _remember_turn, run_agent
+from ..loop_common import _remember_turn
+from ..executor_loop import run_agent
 from ..model_check import OrchestratorConfigError
 from ..preview import preview_html
 from ..remote_policy import LEASE
@@ -81,10 +82,10 @@ def _run_thread(session: RunSession, task: str, context: list[dict],
         sandbox = Sandbox(cfg.read_dirs, cfg.write_dirs, cfg.runs_dir,
                           own_roots=(BASE_DIR, RESOURCE_DIR))
         # 多机器人（2026-11-22）：切到 orchestrator 架构时，新一轮走新主循环。
-        # 懒加载 + 单点切换：不开这个模式就不 import `app/orchestrator`，
-        # 老的 `executor.run_agent` 路径一行没动，想退回去把开关关了就行。
+        # 懒加载 + 单点切换：不开这个模式就不 import `app/orchestrator_loop`，
+        # 经典 `executor_loop.run_agent` 路径保持不变，想退回经典架构把开关关了就行。
         if getattr(cfg, "agent_arch", "classic") == "orchestrator":
-            from ..orchestrator import run_agent as run_agent_orch
+            from ..orchestrator_loop import run_agent as run_agent_orch
 
             run_agent_orch(session, task, cfg, state.REGISTRY, sandbox,
                            context, conversation, home_node)

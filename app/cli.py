@@ -9,7 +9,7 @@ import sys
 import time
 
 from .config import BASE_DIR, CONFIG, RESOURCE_DIR
-from .executor import run_agent
+from .executor_loop import run_agent
 from .runtime import RunSession
 from .sandbox import Sandbox
 from .skills import build_registry, seed_default_skills
@@ -130,7 +130,7 @@ def main() -> int:
     # 多机器人（2026-11-22）：与 api/runs.py 同一条分流规则 —— 命令行自测
     # 也得能跑新架构（AGENT_ARCH=orchestrator），否则 README 里的验证命令是假的。
     if getattr(CONFIG, "agent_arch", "classic") == "orchestrator":
-        from .orchestrator import run_agent as run_agent_orch
+        from .orchestrator_loop import run_agent as run_agent_orch
 
         run_agent_orch(session, task, CONFIG, build_registry(CONFIG), sandbox)
     else:

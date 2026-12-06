@@ -19,7 +19,7 @@
 
     2026-10-29 15:20:31.123 [ERR] thread=agent-2026... NameError: name 'x' is not defined
         Traceback (most recent call last):
-          File "app/executor.py", line 210, in run_agent
+          File "app/executor_loop.py", line 210, in run_agent
         ...
 
 ## 两条自我约束

@@ -28,8 +28,8 @@ from app.config import CONFIG, FREE_FIX_BASE, FREE_FIX_MODEL  # noqa: E402
 from app.conversation import (Conversation, ConversationStore, MAX_TURNS,  # noqa: E402
                               Turn)
 from app import music  # noqa: E402
-from app.executor import WaitHint  # noqa: E402
-from app.executor import run_agent  # noqa: E402
+from app.loop_common import WaitHint  # noqa: E402
+from app.executor_loop import run_agent  # noqa: E402
 from app.llm import parse_json  # noqa: E402
 from app.registry import ToolContext  # noqa: E402
 from app.runtime import RunSession  # noqa: E402
@@ -1380,7 +1380,7 @@ class _AllowSession(QuietSession):
 
 def _travel_need_input_flow() -> bool:
     """travel_plan 缺出发地时，执行器不该重规划，而应直接回一句话问用户。"""
-    import app.executor as ex
+    import app.executor_loop as ex
     from app.schemas import Plan, Step
 
     class StubPlanner:
@@ -1879,7 +1879,7 @@ def _deps_and_batch() -> bool:
       2. **依赖前一步不等于不能并行** —— s2/s3 都依赖 s1 但彼此独立，可以同批；
       3. 引用不存在的步骤（模型编 id）那一步禁止并行。
     """
-    from app.executor import pick_parallel_batch
+    from app.loop_common import pick_parallel_batch
     from app.planner import fix_deps
 
     plan = Plan(steps=[
@@ -1949,7 +1949,7 @@ def _parallel_skill_compat() -> bool:
 
     这条用例既守"标记对不对"，也守"调度器真的会排除"。
     """
-    from app.executor import pick_parallel_batch
+    from app.loop_common import pick_parallel_batch
 
     reg = build_registry(CONFIG)              # 真实注册表（含已启用的技能）
     names = set(reg.names())
@@ -2333,7 +2333,7 @@ def _plan_watchdog() -> bool:
     """
     import types
 
-    from app.executor import _Run
+    from app.executor_loop import _Run
     from app.planner import PlanAbort, PlanProgress, PlanRedirected, RunCancelled
     from app.schemas import Plan, Step
 
@@ -2588,7 +2588,7 @@ def _internal_error_points_to_file() -> bool:
     """
     import asyncio
 
-    import app.executor as ex
+    import app.executor_loop as ex
     from app.planner import Planner
     from app.registry import Tool
     from app.runtime import RunSession
@@ -2659,7 +2659,7 @@ def _batch_fail_no_loop() -> bool:
     """
     import asyncio
 
-    import app.executor as ex
+    import app.executor_loop as ex
     from app.planner import Planner
     from app.runtime import RunSession
     from app.schemas import Plan, Step
@@ -3746,7 +3746,7 @@ def _conv_compaction(tmp: Path) -> bool:
 
     # 接线：压缩必须在规划**之前**调用，记忆也必须走带预算的那条路。
     # 否则模块写得再对，运行时也不会发生 —— 这类"写好了没接上"最容易漏。
-    src = (Path(__file__).resolve().parent.parent / "app" / "executor.py").read_text(
+    src = (Path(__file__).resolve().parent.parent / "app" / "executor_loop.py").read_text(
         encoding="utf-8")
     ok_wire = ("self._compact_context()" in src
                and src.index("self._compact_context()")
@@ -3986,7 +3986,7 @@ def _conv_branch_ui() -> bool:
     3. 分支树能列出全部节点、点击能跳（data-jump）。
     """
     html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
-    exe = (ROOT / "app" / "executor.py").read_text(encoding="utf-8")
+    exe = (ROOT / "app" / "executor_loop.py").read_text(encoding="utf-8")
 
     i = html.find("function turnActsHtml(")
     acts = html[i:html.find("\n}", i)] if i >= 0 else ""
@@ -4138,7 +4138,7 @@ def _branch_switch_while_running(tmp: Path) -> bool:
     """
     import threading
 
-    import app.executor as ex
+    import app.executor_loop as ex
     from app.conversation import Conversation, Turn
 
     read, write, ws = tmp / "br_read", tmp / "br_write", tmp / "br_ws"
@@ -4265,7 +4265,7 @@ def _resume_after_stop(tmp: Path) -> bool:
       4. 已完成的步骤一步都不重做 —— 用"删掉它产出的文件"来验：
          重做就会把文件写回来，没重做则仍然没有。
     """
-    import app.executor as ex
+    import app.executor_loop as ex
     from app.conversation import Conversation, Turn
 
     read, write, ws = tmp / "resume_read", tmp / "resume_write", tmp / "resume_ws"
@@ -4554,7 +4554,7 @@ def _fixer_digest() -> bool:
     # fixer._DIGEST_MUST），以后新模块只会挤掉可选行，不会再把这几个 key 弄丢。
     # 所以这里的长度上限只是兜底，真正守的是下面那串 key。
     return (0 < len(d) <= 8400
-            and "app/llm.py" in d and "app/executor.py" in d
+            and "app/llm.py" in d and "app/executor_loop.py" in d
             and "web/index.html" in d
             and "app/tools/" in d and "chart.py" in d   # 工具实现要能被点名
             and "parse_json" in d            # 关键约定：脏 JSON 一律走容错
@@ -7445,7 +7445,7 @@ def _step_fail_choice(pick: str) -> bool:
     break —— 用户在第 3 步崩掉时，前两步跑出来的报告跟着一起扔，而他没法自救，
     只能整句重说。
     """
-    from app.executor import _Run
+    from app.executor_loop import _Run
     from app.schemas import Plan, Step
 
     cfg = replace(CONFIG, mock=True)
@@ -8557,7 +8557,7 @@ def _music_icon_flat() -> bool:
     # 按真实标签的开头（带 viewBox）定位。
     start = html.find('<symbol id="netease-mark" viewBox')
     block = html[start:html.find("</symbol>", start)] if start >= 0 else ""
-    exe = (ROOT / "app" / "executor.py").read_text(encoding="utf-8")
+    exe = (ROOT / "app" / "executor_loop.py").read_text(encoding="utf-8")
     return (bool(block)
             and "<rect" not in block                 # 没有红底了
             and 'fill="currentColor"' in block       # 颜色由 CSS 决定
@@ -9217,7 +9217,7 @@ def _ux_shell(tmp: Path) -> bool:
     html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
     script = (ROOT / "app" / "scheduler.py").read_text(encoding="utf-8")
     llm_src = (ROOT / "app" / "llm.py").read_text(encoding="utf-8")
-    exe_src = (ROOT / "app" / "executor.py").read_text(encoding="utf-8")
+    exe_src = (ROOT / "app" / "executor_loop.py").read_text(encoding="utf-8")
 
     # 用量：LLM 要真的累加，执行器要把它带进收尾事件
     usage_ok = ("self.usage" in llm_src and '"prompt"' in llm_src
@@ -9568,7 +9568,7 @@ def _evidence_chain() -> bool:
     from app.planner import RUN_SUMMARY_SYSTEM
 
     root = Path(__file__).resolve().parent.parent
-    exe_src = (root / "app" / "executor.py").read_text(encoding="utf-8")
+    exe_src = (root / "app" / "executor_loop.py").read_text(encoding="utf-8")
 
     # ① 记录带编号：少了它，模型只能编一个引用
     assert 'f"[{st.id}] {st.title}：{text}"' in exe_src, \
@@ -9770,7 +9770,7 @@ def _sanity_gate() -> bool:
     cross = sanity.check(base)
     assert any(c["name"] == "交叉核对" and c["status"] == "warn" for c in cross["checks"]), cross
 
-    from app.executor import _sanity_block
+    from app.loop_common import _sanity_block
     assert _sanity_block({"checks": [
         {"status": "ok", "name": "a", "detail": "x"},
         {"status": "warn", "name": "b", "detail": "y"}]}) == "- [warn] b：y"
@@ -9779,7 +9779,7 @@ def _sanity_gate() -> bool:
         encoding="utf-8")
     for needle in ('id="sanity"', "function renderSanity(", 'case "sanity":'):
         assert needle in html, f"前端缺 {needle}"
-    exe_src = (Path(__file__).resolve().parent.parent / "app" / "executor.py").read_text(
+    exe_src = (Path(__file__).resolve().parent.parent / "app" / "executor_loop.py").read_text(
         encoding="utf-8")
     assert "_sanity.check(self)" in exe_src and "sanity=_sanity_block(sanity)" in exe_src
     return True
@@ -11029,7 +11029,7 @@ def _missing_arg_escalation(reg, c) -> bool:
     这条守的是**不要瞎猜用户没说过的信息**：模型漏填一次就重规划可能补上，
     补一次还缺就是用户真没说 —— 这时候必须把话问回去，而不是编一个值。
     """
-    from app.executor import _Run
+    from app.executor_loop import _Run
     from app.schemas import Step
 
     class Fake:
@@ -11868,7 +11868,7 @@ def _orchestrator_cases() -> None:
     行为由 `docs/主循环契约.md` 的分支表 + 代码评审兜住。
     """
     from app.config import ENV_PATH, apply_orch_settings
-    from app.orchestrator import run_agent as orch_run_agent
+    from app.orchestrator_loop import run_agent as orch_run_agent
 
     old_mock, old_arch, old_verify = CONFIG.mock, CONFIG.agent_arch, CONFIG.orch_verify
     old_planner, old_worker = CONFIG.orch_planner_model, CONFIG.orch_worker_model
@@ -11970,8 +11970,8 @@ def _orchestrator_cases() -> None:
         def self_fix_not_counted():
             from types import SimpleNamespace
 
-            from app.orchestrator import Orchestrator
-            import app.orchestrator as orch
+            from app.orchestrator_loop import Orchestrator
+            import app.orchestrator_loop as orch
 
             class _Reg:
                 def names(self):
@@ -12036,7 +12036,7 @@ def _orchestrator_cases() -> None:
         def verify_prompt_has_facts():
             from types import SimpleNamespace
 
-            from app.orchestrator import Orchestrator
+            from app.orchestrator_loop import Orchestrator
 
             stub = SimpleNamespace(
                 task="做一份报告",
@@ -12071,7 +12071,7 @@ def _orchestrator_cases() -> None:
         def verify_budget_guard():
             from types import SimpleNamespace
 
-            from app.orchestrator import Orchestrator
+            from app.orchestrator_loop import Orchestrator
 
             class _Cfg:
                 mock = False
@@ -12232,7 +12232,7 @@ def _orchestrator_cases() -> None:
             import time as _t
             from types import SimpleNamespace
 
-            from app.orchestrator import Orchestrator
+            from app.orchestrator_loop import Orchestrator
 
             stub = SimpleNamespace(
                 cfg=SimpleNamespace(max_wall_s=1.0, max_cost=0.0),
@@ -12376,7 +12376,7 @@ def _orchestrator_cases() -> None:
             """步骤失败时，它在产物目录里留下的半成品要被清掉。"""
             from pydantic import BaseModel
 
-            from app.orchestrator import run_agent as orch_run
+            from app.orchestrator_loop import run_agent as orch_run
             from app.planner import Planner
             from app.registry import Tool
 

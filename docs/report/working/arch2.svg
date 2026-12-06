@@ -61,7 +61,7 @@
   <!-- 内核层 -->
   <rect class="ly" x="20" y="318" width="1060" height="292" rx="10"/>
   <text class="lbl" x="42" y="350">内核层</text>
-  <text class="sub" x="176" y="350">app/executor.py　自研主循环，不使用任何 Agent 编排框架</text>
+  <text class="sub" x="176" y="350">app/executor_loop.py　自研主循环，不使用任何 Agent 编排框架</text>
 
   <rect class="box" x="42" y="368" width="222" height="66" rx="7"/>
   <text class="boxt" x="60" y="396">① Planner 规划</text>

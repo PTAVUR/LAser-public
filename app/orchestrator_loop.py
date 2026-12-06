@@ -1,35 +1,11 @@
 # -*- coding: utf-8 -*-
-"""Orchestrator 主循环 —— 「规划 / 执行」双模型分工的全新架构（2026-11-22）。
+# ruff: noqa: F401
+"""Orchestrator 主循环：规划模型 + 执行模型 + 复核。
 
-从哪来：`app/executor_loop.py` 是项目给"人工重写主循环"预留的空壳，
-**那个文件保持原样**（留给手写循环用）；本文件是复制出来之后的填空实现。
-契约见 `docs/主循环契约.md`：入口签名、事件表、9 个分支、收尾清单全部照办，
-所以它与原程序共用同一个前端，切换由 `AGENT_ARCH=orchestrator` 控制
-（接线在 `app/api/runs.py::_run_thread`，老路径一行没动）。
-
-## 与 Antigravity Orchestrator 的对照（这就是同一个分工）
-
-| Antigravity | 本文件 |
-|---|---|
-| Carbon/Argon（重推理）规划：先只读探索、给具体计划、定好重规划触发器 | 规划模型 = **当前主模型**：环境探测（Planner 自带）→ make_plan；触发器就是执行侧的错误码分流表（见 `_run_steps`） |
-| Hydrogen（轻快）执行：写代码、跑测试 | 执行模型 = **「多智能体」里那套 SUB_* 凭据**（留空逐项继承主模型）：步骤碰壁先自救一次（`_exec_self_fix`）、并行批、spawn_task 子任务、收尾汇总（`summarize_run(llm=执行模型)`） |
-| 执行遇摩擦 → 交回规划模型检查现场、修计划、再继续 | 自救失败 → `planner.replan`（ThinkPump 相位 replan）→ 计划修好接着跑 —— 双向动态换手，单轮内自动交接 |
-| planner steps back in：跑完复核，测试挂了就回来修 | `_verify_phase`：执行模型跑完后，规划模型复核一遍结果，发现缺报告 / 缺结论就补几步再跑（至多一轮，避免复核自己烧成无底洞） |
-| 快路径不浪费重模型 | 串行步骤照旧是**确定性工具调用**，一次模型都不调；执行模型的调用只发生在"碰壁、并行、子任务、汇总"这四个地方 |
-
-## 与原多智能体（2026-10-31）的区别 —— 这是"替换"而不是"叠加"
-
-原来的从 AI 只在"并行批 / spawn"时出场，串行路径上根本见不到它，纠错也只为自己那一步。
-本架构把执行侧**所有**的模型调用统一收到执行模型一个通道上，规划侧与执行侧在每一轮里
-成对出现、随时换手 —— 用户看到的是同一个界面、同一份事件流（事件契约没加新类型）。
-
-## 复用纪律（照契约第 9 节执行）
-
-辅助函数一律从 `app.executor` / `app.planner` / `app.subagent` **import，不复制**：
-`_remember_turn` / `_fact_line` / `_diagnose` / `_ensure_network` / `pick_parallel_batch` /
-`ThinkPump` / `WaitHint` / `memory_for_prompt` 等等。只有 `_Run` 的**方法**（它们挂在
-实例状态上）按契约"参考实现的位置"逐段移植，移植处都标了原位置。
+规划侧负责拆解、重规划和复核；执行侧负责并行、自救、子任务和收尾汇总。
+本模块只实现一次运行的完整状态机。
 """
+
 from __future__ import annotations
 
 import json
@@ -42,11 +18,10 @@ from . import attempts, board, evidence, log, resume
 from .atomic import atomic_write_json
 from .config import Config
 from .context_window import info as context_info
-from .executor import (DELIVERABLE_KINDS, DIAG_LABELS, INTERNAL_ERROR_CODES,
+from .loop_common import (DELIVERABLE_KINDS, DIAG_LABELS, INTERNAL_ERROR_CODES,
                        NEED_INPUT_CODES, TITLE_SYSTEM, ThinkPump, WaitHint,
                        _diagnose, _ensure_network, _fact_line, _now,
-                       _remember_turn, memory_for_prompt,
-                       pick_parallel_batch)
+                       _remember_turn, memory_for_prompt, pick_parallel_batch)
 from .llm import TIMEOUT, LLM, call_with_timeout
 from .planner import (PlanAbort, PlanFailed, PlanProgress, PlanRedirected,
                       Planner, RunCancelled, _arg_refs, answer_insufficient,
@@ -57,9 +32,6 @@ from .runtime import RunSession
 from .sandbox import Sandbox
 from .schemas import KIND_MAP, Plan, Step, ToolResult
 from .subagent import _FIXABLE, _ask, sub_config, run_step, run_sub_task
-
-
-# ──────────────────────────────────────────────────────────── 入口
 
 
 def run_agent(session: RunSession, task: str, cfg: Config,
@@ -108,9 +80,9 @@ def run_agent(session: RunSession, task: str, cfg: Config,
             "type": "notice", "level": "info",
             "message": "规划器已关闭：由执行模型直接完成本轮任务。",
         })
-        from .executor import run_agent as run_worker_agent
+        from .executor_loop import run_agent as run_worker_agent
 
-        run_worker_agent(session, task, worker_cfg or sub_config(cfg),
+        run_worker_agent(session, task, worker_cfg or sub_config(cfg),  # noqa: F821
                          registry, sandbox, context, conversation, home_node)
         return
 
@@ -130,15 +102,17 @@ class Orchestrator:
       · `self._fix_attempts` —— 自救一共试了几次（**不占 MAX_STEPS**，见 `_exec_self_fix`）。
     """
 
-    # 标题提示词与 `executor._Run` 共用一份（2026-11-23 从 executor 提到模块级，
-    # 免得改文案时两处对不上）。
-    _TITLE_SYSTEM = TITLE_SYSTEM
+    # ── 常量：与双模型架构的原始常量保持一致；数值不要随手改 ──
+    # 标题提示词与 executor.TITLE_SYSTEM 保持一致。
+    _TITLE_SYSTEM = (
+        "把用户这句话缩成一个标题，用来认出这段对话。"
+        "只输出标题：8–16 个汉字，不要引号、不要标点、不要解释。"
+        "去掉「帮我」「关于」这类空话，说清做什么、对什么。"
+    )
 
-    # 看门狗与失败询问的选项 —— 与 executor._Run 同一套约定：
-    # value 回传后端、label 给前端，两边不共享措辞。
     _PLAN_CHOICES = [
         {"value": "wait", "label": "继续等"},
-        {"value": "quick", "label": "先给个粗计划"},
+        {"value": "quick", "label": "先给个简略计划"},
         {"value": "stop", "label": "停下来，我换个说法"},
     ]
     _FAIL_CHOICES = [
@@ -147,24 +121,11 @@ class Orchestrator:
         {"value": "stop", "label": "停下来"},
     ]
     _MAX_STEP_RETRY = 2
-    # 一次运行里最多允许几次"自救"。同一步已经只救一次（`_fix_seen`），
-    # 这里再兜一层总量：自救不占 MAX_STEPS 之后，得有一个自己的闸门，
-    # 免得某个反复失败的流程把执行模型调用刷爆。
     _MAX_SELF_FIX = 8
-    # 同一个「工具 + 错误码」出现几次之后就不再重规划（2026-11-23）。
-    # 为什么需要：`_retry_count` 按步骤 id 计，**跨重规划会重置**（新步骤新 id），
-    # 于是"换个说法、同一个错"这条路径只能靠 MAX_REPLANS 兜，而它兜的是次数、
-    # 不是"是不是同一个错"。3 次 = 首次 + 换一次 + 再确认一次。
     _FAIL_SIG_MAX = 3
-    # 自救提示词里最多列几个工具。全量清单 6003 字（约 3~4k token），
-    # 而失败九成是"列名/参数不对"，能修的通常就是本步工具或同类工具 ——
-    # 给 10 个足够，一次自救能省下 2/3 的 prompt。
     _FIX_SPEC_TOOLS = 10
-    # 执行侧单次交接的提示词字数上限（含前置结论/列名/用户任务）。
     _HANDOFF_CHARS = 700
-    # 规划侧投影（复核 / 重规划）的字数上限。旧版是 10 条 × 800 = 8000 字。
     _PLAN_HANDOFF_CHARS = 1600
-    # 复核要判断"结论对不对"，多给一点（失败原因 + 产物 + 表结构都在里面）。
     _VERIFY_HANDOFF_CHARS = 2200
     _QUICK_GUIDE = (
         "先给一个最小可行的计划：最多 3 步，第一步就要是能直接执行的工具调用，"
@@ -172,13 +133,7 @@ class Orchestrator:
     )
     _PLAN_REDIRECT_MAX = 3
 
-    # 复核阶段的提示词。这是 Antigravity 里 "planner steps back in" 的那一步：
-    # 执行模型干完了，规划模型回来对一眼"任务兑现了没有"，缺什么补什么。
-    #
-    # 【2026-11-23 修】原来这里只有判定规则、不给工具清单，模型补步只能猜工具名，
-    # 而 `_prepare_replan_steps` 对未知工具是**静默丢弃**的 —— 结果是每次都花钱、
-    # 大概率一步也补不出来。现在工具清单由 `_verify_user` 提供，提示词里明确要求
-    # 只能从清单里选；同时把"用户主动跳过的步骤不要重做"写进规则（那是用户的决定）。
+    # 复核提示词：与双模型架构原始的 VERIFY_SYSTEM 保持一致。
     VERIFY_SYSTEM = """你是 LAser 的规划模型。执行模型刚按你的计划把活干完，现在由你复核。
 只输出一个 JSON 对象，不要任何解释文字：
 
@@ -329,12 +284,10 @@ class Orchestrator:
                            "message": "读区与写区重叠：原有文件改写前会先备份到运行记录，"
                                       "收尾会列出改动了哪几个。"})
 
-    # ──────────────────────────────────────────────────── 事件与落盘
+
 
     def emit(self, event: dict) -> None:
-        """与 executor._Run.emit 同一契约：回话捕获 + trace 落盘 + session.emit。"""
         if event.get("type") == "assistant_reply":
-            # 回复有三个出口（复核 / 执行汇总 / 成品播报），统一在这里抓一次。
             self.answer_text = str(event.get("text") or "")
         event["ts_iso"] = _now()
         with self._emit_lock, self.trace_path.open("a", encoding="utf-8") as f:
@@ -342,7 +295,6 @@ class Orchestrator:
         self.session.emit(event)
 
     def write_meta(self, **fields) -> None:
-        """运行一开始就写 running（移植自 executor.py:578）。"""
         payload = {
             "task": self.task,
             "status": "running",
@@ -362,25 +314,12 @@ class Orchestrator:
             pass
 
     def new_exec_llm(self) -> LLM:
-        """给执行侧（自救 / 并行批 / 子任务 / 收尾汇总）单独造一个 LLM 实例。
-
-        与 executor.new_sub_llm 同职责：实例隔离（last_finish_reason）+ 用量可加总。
-        """
         llm = LLM(self.exec_cfg)
         with self._agent_lock:
             self._sub_llms.append(llm)
         return llm
 
-    # ── 两个模型之间的「黑板」（共享上下文 + 交接成本）──────────────────
-    #
-    # 现状：两侧不共享对话，只共享现场。现场以前靠"前 6 条摘要各 300 字"手搓，
-    # 既带无关信息（第 3 步塞给第 7 步），又漏掉关键信息（失败步没有摘要、
-    # 表有哪些列从来没有）。`app/board.py` 把现场做成两套**不对称投影**：
-    # 规划侧看全局（有预算上限），执行侧只看本步依赖（约 700 字）。
-    # 这里负责调用与记账。
-
     def _snap(self) -> board.Snap:
-        """当前现场的快照。纯读，随时可调。"""
         return board.snapshot(
             steps=getattr(self, "steps", None) or [],
             results=self.ctx.step_results,
@@ -399,14 +338,8 @@ class Orchestrator:
                 int(raw.get("completion", 0) or 0),
                 int(raw.get("calls", 0) or 0))
 
-    def _note_handoff(self, phase: str, llm, chars: int = 0,
-                      before: tuple[int, int, int] | None = None) -> None:
-        """记一次「交接」：发了多少字、模型回了多少 token。
-
-        为什么记：Orchestrator 的全部卖点是"高频摩擦交给便宜模型消化"，
-        但这个说法必须能用数字回答"每轮给执行侧发了多少 prompt、占总量多少"。
-        没有这层记账，成本对比只能靠估。失败一律吞掉 —— 统计不该影响任务。
-        """
+    def _note_handoff(self, phase: str, llm, chars: int=0,
+                      before: tuple[int, int, int] | None=None) -> None:
         try:
             prompt, comp, calls = self._usage_snap(llm)
             if before is not None:
@@ -424,7 +357,6 @@ class Orchestrator:
             pass
 
     def _handoff_report(self) -> dict:
-        """交接成本汇总：按阶段分，另给一个总数。"""
         keys = ("calls", "prompt", "completion", "chars")
         by: dict[str, dict] = {}
         for r in getattr(self, "_handoffs", []):
@@ -437,16 +369,8 @@ class Orchestrator:
                 total[k] += d[k]
         return {"total": total, "by_phase": by}
 
-    def _spawn(self, goal: str, hint: str = "") -> ToolResult:
-        """`spawn_task` 的落地：一整件事交给**执行模型**独立做完。
 
-        与 executor._spawn 的唯一区别：这里的子智能体天然就是执行侧 ——
-        Orchestrator 架构下不存在"另一个从 AI"，只有规划 / 执行这一对。
-        闸门与老架构同口径（parallel OR delegate）：PARALLEL=1 但没开
-        delegate 时，重规划仍可能产出 spawn 步骤（工具清单只在规划时
-        按 delegate 过滤，重规划校验认的是全量注册表），老架构能跑、
-        这里就不能更严，否则同一个计划两边行为不一样。
-        """
+    def _spawn(self, goal: str, hint: str="") -> ToolResult:
         if not (getattr(self.cfg, "parallel", False)
                 or getattr(self.cfg, "parallel_delegate", False)):
             return ToolResult(ok=False, error_code="NO_SPAWN",
@@ -460,10 +384,7 @@ class Orchestrator:
         self._note_handoff("spawn", llm, chars=len(goal) + len(hint))
         return out
 
-    # ──────────────────────────────────────────────────── 生命周期
-
     def _init_state(self) -> None:
-        """计数器清零；闲聊在这里直接把话回掉（移植自 executor.py:500）。"""
         if self.plan is None:
             return
 
@@ -501,6 +422,7 @@ class Orchestrator:
                        "text": self.plan.reply or "我在，你说。"})
             self.replied = True
 
+
     def execute(self) -> None:
         """规划 → 执行 → 复核 → 收尾（契约第 6 节：finally 里必须收尾）。"""
         state_ready = False
@@ -508,17 +430,15 @@ class Orchestrator:
         try:
             self.plan = self._try_resume() or self._plan_phase()
             if self.plan is None:
-                return                    # 规划阶段已经自己写过 meta、发过事件了
+                return
             self._init_state()
             state_ready = True
             self._run_steps()
-            # ── Orchestrator 特有：执行模型跑完 → 规划模型复核（缺则补步重跑）──
-            # 内部自带开关判断与轮次上限，status 不是 done（失败/取消/缺输入）就不进。
             if self.status == "done" and self.plan.kind == "task" and not self.need_input:
                 self._verify_phase()
         except BaseException as e:  # noqa: BLE001 —— 兜底，不让异常带走收尾
             crashed = e
-            log.exc(f"orchestrator/{self.run_id}", e)
+            log.exc(f"orchestrator/{self.run_id}", e)  # noqa: F821
             if getattr(self, "status", "") != "cancelled":
                 self.status = "cancelled" if self.session.cancelled.is_set() else "failed"
             self.message = (getattr(self, "message", "")
@@ -532,13 +452,11 @@ class Orchestrator:
                 try:
                     self._finish()
                 except BaseException as e:  # noqa: BLE001
-                    log.exc(f"orchestrator/{self.run_id}/finish", e)
+                    log.exc(f"orchestrator/{self.run_id}/finish", e)  # noqa: F821
                     self._finish_fallback(e)
             elif crashed is not None:
                 self._finish_fallback(crashed)
             try:
-                # 兜底关掉原件保护：规划阶段就失败时不会走到 `_finish`，
-                # 留着 guard 会让下一轮的备份目录指到一个已经结束的 run。
                 self.sandbox.end_run()
             except Exception:  # noqa: BLE001
                 pass
@@ -553,21 +471,18 @@ class Orchestrator:
             return
         message = f"运行失败：{type(e).__name__}: {e}"
         try:
-            self.write_meta(status="failed", message=message, finished_at=_now())
+            self.write_meta(status="failed", message=message, finished_at=_now())  # noqa: F821
         except Exception:  # noqa: BLE001
             pass
         try:
             self.emit({"type": "run_finished", "run_id": self.run_id, "status": "failed",
                        "kind": getattr(self.plan, "kind", "task"), "message": message,
-                       "node_id": "", "duration_ms": int((time.time() - self.started) * 1000),
+                       "node_id": "", "duration_ms": int((time.time() - self.started) * 1000),  # noqa: F821
                        "artifacts": [], "replans": 0, "steps": 0})
         except Exception:  # noqa: BLE001
             pass
 
-    # ──────────────────────────────────────────────────── 规划阶段（规划模型）
-
     def _compact_context(self) -> None:
-        """规划前压缩旧历史（移植自 executor.py:669，行为一致）。"""
         conv = self.conversation
         if conv is None or self.cfg.mock:
             return
@@ -584,10 +499,6 @@ class Orchestrator:
             log.warn("orchestrator/compact", f"压缩没做成（不影响这一轮）：{type(e).__name__}: {e}")
 
     def _kick_title(self) -> None:
-        """第一轮给会话起名（移植自 executor.py:874）。
-
-        同步放在规划前、单独一个 LLM 实例 —— 理由见原注释：网关单并发 + 实例属性隔离。
-        """
         conv = self.conversation
         if conv is None or self.cfg.mock:
             return
@@ -621,7 +532,6 @@ class Orchestrator:
             log.warn("orchestrator/title", f"起标题失败：{type(e).__name__}: {e}")
 
     def _plan_with_checks(self, think) -> Plan:
-        """跑一次规划，中途按 PLAN_CHECK_S 查方向（移植自 executor.py:691）。"""
         guide = ""
         for attempt in range(self._PLAN_REDIRECT_MAX):
             progress = PlanProgress()
@@ -659,14 +569,13 @@ class Orchestrator:
             "按你的说明重排了几次，还是没定下来。"
             "先把范围缩小一点（比如只做第一章），再试一次。")
 
+
     def _plan_tap(self, think, progress: PlanProgress):
         def tap(kind: str, text: str) -> None:
             progress.feed(kind, text)
             think(kind, text)
         return tap
-
     def _watch_plan(self, th, box, progress: PlanProgress, abort: PlanAbort):
-        """等规划结果并按点巡检（移植自 executor.py:742）。"""
         check_s = float(getattr(self.cfg, "plan_check_s", 240.0) or 0)
         next_check = time.time() + check_s if check_s > 0 else 0.0
         while th.is_alive():
@@ -689,7 +598,6 @@ class Orchestrator:
         return "ok", box["plan"]
 
     def _check_plan_progress(self, progress: PlanProgress, abort: PlanAbort, th):
-        """到点：有方向就放行，没方向就问用户（移植自 executor.py:769）。"""
         waited = time.time() - self._plan_t0
         direction = progress.direction()
         if direction:
@@ -717,7 +625,6 @@ class Orchestrator:
         return None
 
     def _ask_plan_stall(self, waited: float, progress: PlanProgress, th) -> str:
-        """问用户"还等不等"；计划出来了立刻收弹窗（移植自 executor.py:797）。"""
         request = {
             "kind": "plan_stall", "tool": "", "target": "",
             "title": "还在拆解步骤",
@@ -750,7 +657,6 @@ class Orchestrator:
         return str(box.get("v") or "wait")
 
     def _plan_phase(self) -> Plan | None:
-        """规划阶段（移植自 executor.py:934，三条出口都在这里收干净）。"""
         self._kick_title()
         think = ThinkPump(self.emit, "plan", "规划模型正在理解任务、检查数据并拆解步骤")
         hint = WaitHint(self.emit, self.cfg.wait_hint_s if self.cfg.wait_hint else 0,
@@ -830,10 +736,8 @@ class Orchestrator:
         atomic_write_json(self.run_dir / "plan.json", self.plan.public(), indent=2)
         return self.plan
 
-    # ──────────────────────────────────────────────────── 断点续跑（契约第 5 节）
 
-    def _save_resume(self, status: str | None = None) -> dict:
-        """每步都落一份断点（移植自 executor.py:1035）。"""
+    def _save_resume(self, status: str | None=None) -> dict:
         if self.plan is None or self.plan.kind != "task" or not self.steps:
             return {}
         done = [st.id for st in self.steps if st.status == "done"]
@@ -862,7 +766,6 @@ class Orchestrator:
         return payload
 
     def _crashed_run(self) -> str:
-        """找上一轮没能正常收尾的运行（移植自 executor.py:1074）。"""
         conv = self.conversation
         if conv is None:
             return ""
@@ -890,7 +793,6 @@ class Orchestrator:
         return ""
 
     def _try_resume(self) -> Plan | None:
-        """「继续」接着旧计划跑（移植自 executor.py:1108）。"""
         conv = self.conversation
         if conv is None:
             return None
@@ -960,10 +862,7 @@ class Orchestrator:
         self.write_meta(kind=plan.kind)
         return plan
 
-    # ──────────────────────────────────────────────────── 执行阶段（执行模型为主）
-
     def record_step(self, st: Step, res: ToolResult, tool: str, args: dict) -> None:
-        """一步结果登记四处（移植自 executor.py:1195）。"""
         if res.ok and (res.summary or res.warnings):
             text = (res.summary or "；".join(res.warnings))[:1200]
             ev = ""
@@ -1033,7 +932,7 @@ class Orchestrator:
                 out[j] = r
 
         first_bad: int | None = None
-        claimed: set[str] = set()       # 被成功步骤认领的产物文件名
+        claimed: set[str] = set()
         for j in idxs:
             st = self.steps[j]
             r = out.get(j)
@@ -1053,8 +952,6 @@ class Orchestrator:
                 self.ctx.data_store[st.id] = res.frame
             st.status = "done" if res.ok else "failed"
             self.executed += 1
-            # 自救换过工具时把实际调用写回 Step，否则 plan/manifest/board
-            # 看到的还是旧工具，后续重规划会照着错误方向修。
             if r.fixed:
                 st.tool, st.args = r.tool, dict(r.args)
             self.emit({
@@ -1071,8 +968,6 @@ class Orchestrator:
             elif first_bad is None:
                 first_bad = j
 
-        # 批里有失败：把"这批新出现、又不属于任何成功步骤"的文件清掉。
-        # 并行时无法精确归到某一步，但"没人认领的产物"只可能来自失败的那几步。
         if first_bad is not None:
             touched = attempts.touched(files_before, attempts.snapshot(self.out_dir))
             dropped = attempts.discard(
@@ -1091,18 +986,6 @@ class Orchestrator:
         return first_bad
 
     def _fixable_tools(self) -> set[str]:
-        """自救时允许换上的工具：排除 spawn_task / 联网 / 要确认的三类。
-
-        与 `subagent.sub_tools()` 的三条硬排除同口径，但**不**收窄到那份常用清单 ——
-        串行路径上失败的可能就是 export_table / write_file 这类不在清单里的工具，
-        把候选砍到 6 个反而让它无路可走。
-
-        为什么联网工具必须排除：调它之前要经 `_ensure_network` 拿用户授权，而
-        `_ask` 这条路上没有确认流程；工具自己会拒绝（`ctx.network_allowed` 仍是 False），
-        结果只是白试一次。要联网就让规划模型重排一步 —— 那条路才有授权弹窗。
-
-        结果缓存一次：注册表在一次运行内不变，而自救可能发生很多次。
-        """
         cached = getattr(self, "_fix_tools", None)
         if cached is not None:
             return cached
@@ -1116,19 +999,7 @@ class Orchestrator:
         self._fix_tools = out
         return out
 
-    def _fix_candidates(self, step: Step, code: str | None,
-                        allowed: set[str] | None = None) -> set[str]:
-        """自救时**实际塞进提示词**的工具集：本步工具 + 同类工具，最多 10 个。
-
-        为什么要再收一层：`_fixable_tools()` 还有 35 个左右，全量清单 6003 字
-        （约 3~4k token），而一次自救的其余内容只有几百字 —— 工具清单是这笔
-        账的绝对大头。而这些失败九成是"列名/参数不对"，能修的通常是本步工具
-        或同类工具，给 10 个足够。
-
-        `UNKNOWN_TOOL` 是唯一例外：模型编了个不存在的名字，必须看到真实菜单，
-        否则它下一次还是编。`sort` 是为了让提示词**逐字稳定**（利于前缀缓存，
-        也让复现问题时两次 prompt 完全一致）。
-        """
+    def _fix_candidates(self, step: Step, code: str | None, allowed: set[str] | None=None) -> set[str]:
         allowed = allowed if allowed is not None else self._fixable_tools()
         if (code or "") == "UNKNOWN_TOOL":
             return set(allowed)
@@ -1153,24 +1024,6 @@ class Orchestrator:
         return set(picked)
 
     def _exec_self_fix(self, step: Step, result: ToolResult) -> tuple[ToolResult, str, str | None, dict | None]:
-        """执行模型自救：碰壁的步骤先由执行侧改做法重试一次。
-
-        这是 Antigravity "Hydrogen hits friction" 的对应物 —— 便宜的执行模型
-        先消化一次摩擦，消化不了才把控制权交回规划模型（重规划）。
-        同一步一轮内只救一次：救两次还救不回来就该换算法了，那是规划的活。
-
-        **自救不占 `MAX_STEPS`**（2026-11-23 修）：`executed` 的口径是"跑了几步"，
-        自救是"同一步多试一次"。原来这里也 `executed += 1`，于是一个 10 步计划
-        只要自救 3 次，就会在 MAX_STEPS=12 时被强制停掉；界面上还写着"共 13 步"，
-        而步骤卡只有 10 张。现在改记 `_fix_attempts`，另用 `_MAX_SELF_FIX` 兜总量。
-
-        另外三条闸门（同一轮修复）：
-          · 用户点了停止就不再花执行模型的调用；
-          · 并行批里失败过的步（`retry_solo`）不再救 —— `run_step` 内部已经救过；
-          · 候选工具先过 `_fixable_tools`，避免模型改叫联网/交互工具白试一次。
-
-        返回 (新 result, 事件用 note, 实际用的 tool|None, 实际用的 args|None)。
-        """
         allowed = self._fixable_tools()
         if (result.ok or self.cfg.mock
                 or (result.error_code or "") not in _FIXABLE
@@ -1185,8 +1038,6 @@ class Orchestrator:
                    "message": f"第 {step.id} 步碰壁（{result.error_code}），"
                               "执行模型正在调整做法重试…"})
         llm = self.new_exec_llm()
-        # 给执行侧的现场：用户任务 + 本步依赖的结论 + 要用的列（约 700 字封顶），
-        # 不再是"前 6 条摘要各 300 字"——那既带无关步骤，又漏掉最关键的列名。
         hints = board.step_lines(
             self._snap(), step, budget=self._HANDOFF_CHARS,
             extra=board.fault_patch(self.ctx.step_results, step, result.error_code))
@@ -1201,9 +1052,7 @@ class Orchestrator:
             return result, "", None, None
         new_tool, new_args = fix["tool"], fix["args"]
         if new_tool == step.tool and new_args == step.args:
-            return result, "", None, None          # 原样重发不算修正
-        # 真正要改了才算"救过"：`_ask` 失败/放弃时别占用这一轮唯一的机会，
-        # 否则用户手动点「重试这步」也救不了了。
+            return result, "", None, None
         self._fix_seen.add(step.id)
         self._fix_attempts += 1
         if getattr(self.session, "remote_run", False):
@@ -1213,14 +1062,11 @@ class Orchestrator:
         retry = self.registry.call(new_tool, new_args, self.ctx)
         note = f"改了做法：改用 {new_tool}" + (f"（{fix.get('why') or ''}）"
                                               if fix.get("why") else "")
-        # 把实际用的工具/参数写回步骤：后面若交回 replan，提示词里的「出问题的步骤」
-        # 必须与真实报错的来源一致，否则规划模型照着旧工具去修，方向就错了。
         step.tool, step.args = new_tool, dict(new_args)
         step.note = note
         return retry, note, new_tool, new_args
 
     def _missing_escalate(self, step, result) -> str | None:
-        """缺必填参数两段式（移植自 executor.py:1315）。"""
         if result.error_code != "MISSING_ARGS" or not result.notes:
             return None
         key = f"{step.tool}:{','.join(result.notes)}"
@@ -1250,7 +1096,6 @@ class Orchestrator:
         return f"要往下做，还差一点信息：{need}。能说一下具体是什么吗？"
 
     def _ask_step_fail(self, step, result) -> str:
-        """问用户重试 / 跳过 / 停（移植自 executor.py:839）。"""
         request = {
             "kind": "step_fail", "tool": step.tool,
             "target": step.title or step.tool, "step_id": step.id,
@@ -1264,14 +1109,6 @@ class Orchestrator:
             return "stop"
 
     def _over_budget(self) -> str:
-        """墙钟 / 金额两道闸门（0 = 不限）。返回"为什么停"，没超就返回空串。
-
-        为什么要有：步数和重规划次数管不住"一步挂很久"——网关慢、模型空转、
-        网络请求卡到 `LLM_TIMEOUT`（默认 900 秒）都可能发生。演示现场最怕的
-        不是慢，而是"停不下来、也不知道还要多久"。
-
-        超了按 `aborted` 收尾（不是 failed）：断点快照照常写，说「继续」能接着做。
-        """
         wall = float(getattr(self.cfg, "max_wall_s", 0) or 0)
         if wall > 0:
             spent = time.time() - self.started
@@ -1290,7 +1127,6 @@ class Orchestrator:
         return ""
 
     def _run_steps(self) -> None:
-        """执行阶段（契约第 5 节的 9 个分支 + Orchestrator 的执行侧自救）。"""
         while self.idx < len(self.steps):
             while self.idx < len(self.steps) and self.steps[self.idx].status == "done":
                 self.idx += 1
@@ -1568,15 +1404,7 @@ class Orchestrator:
                 self.done_ids.add(step.id)
             self.idx += 1
 
-    # ──────────────────────────────────────────────────── 复核阶段（规划模型）
-
     def _verify_ok_to_run(self) -> bool:
-        """复核要不要跑：开关 + 状态 + **预算**。
-
-        `replans < max_replans` 与"还剩几步预算"都放在这里（2026-11-23）：
-        原来这两条在复核模型调用**之后**才判 —— 白烧一次 20~60 秒的规划调用，
-        然后什么也不做地收尾。
-        """
         max_steps = int(getattr(self.cfg, "max_steps", 0) or 0)
         remaining = max_steps - (self.executed - self._resume_credit)
         return (not self.cfg.mock
@@ -1589,13 +1417,6 @@ class Orchestrator:
                 and remaining > 0)
 
     def _deliverables_satisfied(self) -> bool:
-        """交付物已存在，且工具 summary 明确带出正文/结论时，跳过复核模型。
-
-        为什么需要：docx/html/xlsx 的内容不经过模型上下文，verify 只看得到文件名和
-        “0 张表”这类摘要，容易在“里面到底有没有数字”上反复推演。现在工具 summary
-        会把结论/正文预览带出来；只要产物和预览都在，就没有必要再花一次规划调用。
-        产物缺失、summary 没有数字或没有“结论/正文”标记时仍走正常复核。
-        """
         task = str(self.task or "").lower()
         wants = any(k in task for k in (
             "报告", "网页", "html", "word", "docx", "pdf", "excel", "xlsx",
@@ -1640,17 +1461,8 @@ class Orchestrator:
                 return True
         return False
 
+
     def _verify_phase(self) -> None:
-        """执行跑完 → 规划模型复核；有缺口就补几步重跑（至多一轮）。
-
-        这是"planner steps back in"。为什么有轮次上限：复核本身是一次规划模型的
-        调用，补步之后理论上可以再复核、再补……无底洞。一轮（补一次、跑一次、
-        不再复核）能盖住真实任务里最常见的缺口（报告没出、结论没算），
-        代价封顶在"每轮至多多两次规划模型调用"。
-
-        预算类判断（重规划次数、剩余步数）全部前移：`_verify_ok_to_run` 负责
-        "要不要开始"，这里负责"补多少步还放得下"（2026-11-23 修）。
-        """
         if not self._verify_ok_to_run() or self.verify_rounds >= 1:
             return
         if self._deliverables_satisfied():
@@ -1778,18 +1590,7 @@ class Orchestrator:
         parts.append("请复核并输出 JSON。")
         return "\n\n".join(parts)
 
-    # ──────────────────────────────────────────────────── 收尾（契约第 6 节全清单）
-
     def _usage_report(self) -> dict:
-        """这一轮用了多少 token。规划侧 / 执行侧**分开算**（2026-11-23 修）。
-
-        为什么要分：Orchestrator 的两侧可能配的是不同模型、不同单价（SUB_* 那套）。
-        原来把两边 token 一加、套上主模型单价，金额必然不准；台账里也只记了
-        `cfg.model` 一个名字，用量面板按模型聚合时完全看不出执行侧花了多少。
-
-        `price_in_sub` / `price_out_sub` 留空（-1）= 沿用主模型单价；
-        显式填 0 表示"这一侧不花钱"（校内额度、包月）。
-        """
         seen: set[int] = set()
 
         def _sum(llms) -> tuple[int, int, int, int, int, int, int, int, int]:
@@ -1812,7 +1613,6 @@ class Orchestrator:
                 breakdown += int(raw.get("breakdown", 0) or 0)
             return (prompt, comp, calls, cached, cache_write, cache_seen,
                     reasoning, total_only, breakdown)
-
         def _price(name: str, fallback: float) -> float:
             try:
                 v = float(getattr(self.cfg, name, -1.0))
@@ -1889,10 +1689,10 @@ class Orchestrator:
                 merged["text"] = f"{merged['text']}；{text}" if merged["text"] else text
         return merged
 
+
     def _sanity_block(self, sanity: dict) -> str:
-        """自检结果压成给收尾模型看的一段（与 executor._sanity_block 同构）。"""
         try:
-            from .executor import _sanity_block
+            from .loop_common import _sanity_block
 
             return _sanity_block(sanity)
         except Exception:  # noqa: BLE001

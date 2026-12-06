@@ -65,7 +65,7 @@
   <!-- 内核层 -->
   <rect class="ly" x="40" y="348" width="1160" height="336" rx="10"/>
   <text class="lbl" x="64" y="378">内核层</text>
-  <text class="sub" x="140" y="378">app/executor.py ｜ 自研主循环，不使用任何 Agent 编排框架</text>
+  <text class="sub" x="140" y="378">app/executor_loop.py ｜ 自研主循环，不使用任何 Agent 编排框架</text>
 
   <!-- 主循环上排 -->
   <rect class="box" x="64" y="400" width="200" height="66" rx="7"/>
