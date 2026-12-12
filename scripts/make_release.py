@@ -301,14 +301,8 @@ def build(with_route: bool, with_scripts: bool, with_key: bool = False) -> int:
         print(f"  复制 ext/route/ 代码（{n} 个文件；数据/缓存不随包分发）")
 
     # 文档预览/PDF 转换的内核：DeepSeek libreoffice-kit（约 182 MB）。
-    # 它是发布包的一部分，不依赖用户另装 LibreOffice。
-    kit = ROOT / "ext" / "libreoffice-kit"
-    if kit.is_dir():
-        n = _copy_tree(kit, DIST / "ext" / "libreoffice-kit")
-        print(f"  复制 ext/libreoffice-kit/（{n} 个文件，"
-              f"{(sum(p.stat().st_size for p in (DIST / 'ext' / 'libreoffice-kit').rglob('*') if p.is_file()) / 1048576):.1f} MB）")
-    else:
-        print("  ! 没找到 ext/libreoffice-kit，发布包将回退系统 LibreOffice")
+    # 它不随发布包分发，需要时由用户按 docs/LOCAL_OFFICE_KIT.md 自行下载。
+    print("  ext/libreoffice-kit 不随包分发（需要时按 docs/LOCAL_OFFICE_KIT.md 下载）")
 
     if (ROOT / "LICENSE").is_file():
         shutil.copy2(ROOT / "LICENSE", DIST / "LICENSE")
@@ -457,13 +451,6 @@ def verify(with_route: bool) -> list[str]:
 
     if with_route and not (DIST / "ext" / "route" / "planner.py").is_file():
         bad.append("要带路线程序，但 ext/route/planner.py 不在包里")
-
-    if (ROOT / "ext" / "libreoffice-kit").is_dir():
-        helper = DIST / "ext" / "libreoffice-kit" / "bin" / "libreoffice-kit.exe"
-        if not helper.is_file():
-            bad.append("带了 ext/libreoffice-kit，但发布包里缺少 bin/libreoffice-kit.exe")
-        elif not (DIST / "ext" / "libreoffice-kit" / "program" / "program").is_dir():
-            bad.append("带了 ext/libreoffice-kit，但发布包里缺少 program/program")
 
     total = sum(p.stat().st_size for p in DIST.rglob("*") if p.is_file()) / 1048576
     print(f"\n包内合计 {total:.1f} MB")

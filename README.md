@@ -38,7 +38,7 @@ LAser 是一个装在你自己电脑上的本地智能体。你只要用大白�
   3. 别把程序放在 OneDrive 这类实时同步盘里，文件被占用会拖慢启动。
   - 如果弹出缺少 **WebView2 运行时** 的提示，按弹窗给的地址装一下微软的 WebView2 即可（装过 Edge 的电脑一般自带）。
 - **怎么看自己用的是哪一版**：点右上角 **设置 → 关于 → 界面版本**。打包版会显示打包时间，源码启动会显示页面文件修改时间。
-- **内置文档预览内核**：软件自带了嵌入式的 `libreoffice-kit`（在 `ext/libreoffice-kit/` 目录，约 182 MB），不用你额外去装 LibreOffice 就能直接看 Word / PPT / Excel 和导出 PDF。如果这个目录丢了，它会退回去找你系统里装的 LibreOffice；都没有的话也能做基础的结构预览和基础 PDF 导出。想自定义内核路径，可以在 `.env` 里加 `LIBREOFFICE_KIT_EXE=你的路径\bin\libreoffice-kit.exe`。
+- **文档预览内核（可选）**：Word / PPT / Excel 转 PDF 需要 `libreoffice-kit`。它约 182 MB，**不随发布包内置**，需要时按 [`docs/LOCAL_OFFICE_KIT.md`](docs/LOCAL_OFFICE_KIT.md) 自行下载并放到 `ext/libreoffice-kit/`。没有它会回退系统 LibreOffice；都没有时仍可做基础结构预览和基础 PDF 导出。也可以用 `.env` 的 `LIBREOFFICE_KIT_EXE` 指向别处。
 
 ### 2. 接入大模型（全在界面里点点鼠标就行）
 
@@ -143,7 +143,7 @@ LAser 是一个装在你自己电脑上的本地智能体。你只要用大白�
 - 支持的应用内预览效果：
   - **HTML / SVG**：直接渲染原文件，里面的图表都能看；
   - **PDF**：调用原生阅读器，翻页缩放很顺滑；
-  - **Word / PPT / Excel**：由内置 `libreoffice-kit` 转 PDF 后**逐页渲染成图片**，版式、母版、字体、表格、所有 Sheet 都能尽量还原（不再只截前 200 行）；
+  - **Word / PPT / Excel**：由 `libreoffice-kit`（需自行下载，见 [`docs/LOCAL_OFFICE_KIT.md`](docs/LOCAL_OFFICE_KIT.md)）转 PDF 后**逐页渲染成图片**，版式、母版、字体、表格、所有 Sheet 都能尽量还原；未安装时回退系统 LibreOffice；
   - **CSV / Markdown / 文本 / JSON**：表格用斑马纹展示（最多显示前 200 行 30 列），文本类等宽展示（超长内容截断防卡顿）；
   - **图片**：居中带投影展示（超过 8 MB 只给提示防卡死）；
   - **音频 / 视频**：原生播放器；网易云加密的 **`.ncm`** 点开会自动无损解密出里面的 MP3/FLAC 直接放；MKV/AVI/WMV 等格式如果你电脑装了 `ffmpeg` 也会自动转成可播放格式再放。
@@ -498,7 +498,7 @@ ollama create laser-state -f Modelfile
 
 想把源码打包成别人不用装 Python 就能用的包：
 - 只生成 `LAser.exe`：运行 `build_exe.bat`
-- 生成完整发布压缩包（含 exe、技能、路线程序、文档引擎 `ext/libreoffice-kit/`、空配置模板和说明）：运行 `python scripts/make_release.py`（会自动过滤掉你自己的 `.env` Key 和个人日志/数据）。
+- 生成完整发布压缩包（含 exe、技能、路线程序、空配置模板和说明；**不含** `ext/libreoffice-kit/`，用户按 [`docs/LOCAL_OFFICE_KIT.md`](docs/LOCAL_OFFICE_KIT.md) 自行下载）：运行 `python scripts/make_release.py`（会自动过滤掉你自己的 `.env` Key 和个人日志/数据）。
 
 ### 3. 卸载程序
 
@@ -522,7 +522,7 @@ LAser/
 ├── web/                       前端界面与启动动画资源
 ├── skills/                    技能目录（一个子目录就是一个技能，可在设置勾选/卸载）
 ├── plugins/                   插件目录（原生插件与 dsh 插件，详见 plugins/README.md）
-├── ext/                       外部附带程序（libreoffice-kit 文档内核、route 路线程序）
+├── ext/                       外部附带程序（route 路线程序；libreoffice-kit 需自行下载）
 ├── scripts/                   辅助脚本（生成样例数据、图标、打包发布等）
 ├── docs/                      说明文档（远程、Tailscale、双模型协作说明等）
 └── workspace/                 默认工作区
@@ -573,7 +573,7 @@ LAser/
   - **FlyingMouse Format**（`skills/convert/`）：开源但**非商用许可**，个人免费，**商用前需取得作者书面许可或关闭该技能**；
   - **mpv**（`skills/media/`）：开源 **GPL-2.0-or-later**，自用无限制，若随程序一起对外打包分发需履行源码告知义务；
   - **foobar2000**（`skills/media/`）：闭源免费软件，**仅限个人免费使用**；
-  - **libreoffice-kit**：**MPL-2.0** 协议，随包置于 `ext/libreoffice-kit/`；
+  - **libreoffice-kit**：**MPL-2.0** 协议，不随 LAser 分发；需要时由用户自行下载到 `ext/libreoffice-kit/`；
   - **OpenDesign**（可选）：**Apache-2.0**，不随 LAser 分发；只有用户本机安装并在设置里关联后，才通过本地 MCP 调用；
   - **OpenFlights / OpenStreetMap / Photon / OSRM**：**ODbL 1.0** 协议，对外展示或分发相关结果需署名；
   - **12306 / 火车票网 / 飞常准 / 网易云音乐接口**：属于非授权页面或网页端接口，仅限个人本机研究与试听，接口随时可能失效，请勿高频请求或再分发；
