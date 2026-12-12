@@ -124,8 +124,6 @@ LAser 只调用 helper 的本地命令行，不修改其代码。
 
 - `web/splash/audio/`：第三方真人语音片段，`web/splash/NOTICE.md` 已注明权利不清晰；
   本项目不声称拥有其版权。对外分发前请替换为自有/已授权素材，或删除该目录。
-- `data/splash/ref-original.wav`、`data/splash/takes/`：声音克隆参考音频，文档写明
-  “仅本地演示、不再分发”。源码包已排除这些文件。
 - `ext/route/cache/web/station_name.js`、`ext/route/data/schedule/`：路线程序抓取数据，
   `ext/route/NOTICE.md` 明确不得再分发。源码包已排除这些文件。
 - `demo-550c-boot/`：UEG 标识与示例脚本，已从工作区删除；历史提交中的副本不在本项目

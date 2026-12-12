@@ -1043,8 +1043,8 @@
       if (C.voiceSource === 'tts') return Promise.resolve(false)
       /* 素材地址：优先用 Host 内联进来的 data URI。
          原插件靠 Host 挂 `/dsh-startup/asset/…` 这条路由；我们是**单页内联**
-         （窗口出来时后端还没监听，取不到任何外部文件），所以旁白是用
-         `scripts/make_splash_audio.py` 预合成、再 base64 塞进 C.assets 的。 */
+         （窗口出来时后端还没监听，取不到任何外部文件），所以旁白先预合成，
+         再 base64 塞进 C.assets。 */
       var url = (C.assets && C.assets[name]) || ('/dsh-startup/asset/' + name + '.mp3')
       pending[name] = new Promise(function (resolve) {
         try {

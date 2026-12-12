@@ -36,7 +36,7 @@ _PRIVATE_SETTING_KEYS = (
     "env_path", "base_url", "sub_base_url", "fix_base_url",
     "message", "skills_root", "runs_root", "workspace",
     "read_dir", "write_dir", "read_dirs", "write_dirs", "default_paths",
-    "local_ai_home", "local_ai_ollama_url", "voice_home", "voice_service",
+    "local_ai_home", "local_ai_ollama_url",
     "doc_engine",
 )
 

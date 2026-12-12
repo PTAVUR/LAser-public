@@ -475,7 +475,7 @@ SYSTEM = """你是 LAser 的「修错助手」。LAser 是一个本地桌面 AI 
 
     app/tools/chart.py:114  →  现在是 `zip(labels, values)`，改成 `_pairs(labels, values)`
 
-- 路径写 `app/...` / `skills/...` 这种相对路径。**不要**写 `F:\\LAser\\...` 全路径，
+- 路径写 `app/...` / `skills/...` 这种相对路径。**不要**写程序目录的绝对路径，
   也**不要**只写 `chart.py` —— 用户要在编辑器里搜得到。
 - 行号优先用报错里「位置：File "…", line N」给的那个 N；没给就用下面代码片段里
   真实的行号（片段左侧那列数字就是行号）。
@@ -530,7 +530,7 @@ def internal_hint(error_text: str, root: Path | None = None) -> str:
     raw_path, lineno = m.group(1), int(m.group(2))
     base = root or _root()
     # 只允许读程序自己的源码目录。报错文本是用户/模型可控的，
-    # 不能让它借 `File "F:\\LAser\\.env"` 把配置逐行读出来，也不能去连 UNC。
+    # 不能让它借 `File "D:\\path\\.env"` 把配置逐行读出来，也不能去连 UNC。
     if raw_path.startswith(("\\\\", "//", "\\?\\", "\\\\.\\")):
         return ""
     try:

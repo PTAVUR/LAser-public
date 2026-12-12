@@ -122,15 +122,16 @@ def home() -> Path:
     except Exception:  # noqa: BLE001 —— 配置没加载时退回环境变量
         raw = ""
     raw = raw or (os.getenv("LOCAL_AI_HOME") or "").strip()
-    if raw:
-        cands.append(Path(raw).expanduser())
     try:
-        from .config import BASE_DIR
+        from .config import BASE_DIR, _user_path
+        if raw:
+            cands.append(_user_path(raw))   # 相对路径按程序目录解析，不跟 cwd 走
         cands += [BASE_DIR / "sub-LAser" / "Sub-LAser",
-                  BASE_DIR.parent / "sub-LAser" / "Sub-LAser",
-                  Path("F:/sub-LAser/Sub-LAser")]
-    except Exception:  # noqa: BLE001
-        cands.append(Path("F:/sub-LAser/Sub-LAser"))
+                  BASE_DIR.parent / "sub-LAser" / "Sub-LAser"]
+    except Exception:  # noqa: BLE001 —— 配置没加载时只能按环境变量原样找
+        if raw:
+            cands.append(Path(raw).expanduser())
+        cands.append(Path(__file__).resolve().parent.parent / "sub-LAser" / "Sub-LAser")
     for c in cands:
         try:
             if (c / "tools" / "state_service.py").is_file():

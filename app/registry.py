@@ -51,7 +51,7 @@ def where_from(e: BaseException, root: Path | None = None) -> str:
 
 
 def _short_path(filename: str, root: Path | None) -> str:
-    """尽量给相对路径：`app/tools/chart.py` 比 `F:\\LAser\\app\\tools\\chart.py` 好读，
+    """尽量给相对路径：`app/tools/chart.py` 比程序目录的绝对路径好读，
     换台机器装到别的目录也还认得出来。"""
     if not filename:
         return "?"

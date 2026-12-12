@@ -212,11 +212,7 @@ LAser 会把你的每一段对话存成独立记录（保存在 `workspace/conve
 
 每条回复下面都有一个 **朗读** 按钮（也可以在 `设置 → 语音` 里打开「新回复自动念」），默认只念前 300 字以免整篇长报告念好几分钟。
 
-声音有两种来源：
-- **微软 Edge 在线声线**：联网就能用，提供 5 条预设声线（晓晓 / 晓伊 / 云希 / 云扬 / Aria），设置里还能展开「Edge 在线声线（调试）」查全部 322 个在线音色并自己调语速/音高/音量。
-- **本地克隆声线（GPT-SoVITS + RVC）**：如果你在本地搭了配套的 QQ 机器人语音服务（默认监听 `9880` 和 `9885` 端口），LAser 会直接读取那套配置和参考音频。
-  - 在 `设置 → 语音` 里可以一键 **启动 GPT+RVC** 或 **停用**（注意：点停用会把 QQ 机器人的语音服务也一起停掉）。
-  - **如果声音听起来“不像 / 发闷 / 有电流声”**：先检查 9885 的 RVC 服务有没有起来（只开 9880 会退回近似音色）；**别随便把语速改成 1.0**（那套音色是按特定参数和 `speed_factor 0.85` 调好的，乱改会破坏音色还增加电流声）；如果 RVC 窗口一闪就关，检查一下 `tts\app\RVC\rvc_service.py` 里的路径是不是写死了旧盘符。
+声音来自 **微软 Edge 在线声线**：联网就能用，提供 5 条预设声线（晓晓 / 晓伊 / 云希 / 云扬 / Aria），设置里还能展开「Edge 在线声线（调试）」查全部在线音色并自己调语速 / 音高 / 音量。
 
 不需要语音功能，去 `设置 → 语音` 或在 `.env` 里设 `VOICE=off`，界面上的朗读按钮就会收起来。
 
@@ -361,8 +357,8 @@ winget install Ollama.Ollama
 # 2. 拉一个底模（以 Gemma 4 E2B 为例）
 ollama pull gemma4:e2b
 
-# 3.（可选，但建议）把仓库 Release 里的 LoRA 适配器烘进去，判定更准
-#    新建一个文本文件叫 Modelfile，里面写两行：
+# 3.（可选，但建议）把 Hugging Face 上的 LoRA 适配器烘进去，判定更准
+#    适配器地址见 docs/LOCAL_MODEL.md；新建一个文本文件叫 Modelfile，里面写两行：
 #      FROM gemma4:e2b
 #      ADAPTER ./state-tag-v1
 ollama create laser-state -f Modelfile
@@ -373,7 +369,7 @@ ollama create laser-state -f Modelfile
 #### 备用方式：用内置服务（Sub-LAser，可手动调显存/内存比例）
 
 如果不装 ollama，或者你想把部分模型层放到内存、按实测精度来打分，可以走内置服务：
-1. 下载底模：必须是 **`bnb-4bit`** 预量化版（`unsloth/gemma-4-E2B-it-bnb-4bit`，原版 fp16 塞不进 8 GB 显存），放到 `Sub-LAser\models\base\gemma-4-E2B-it-bnb4bit`。
+1. 下载底模：必须是 **`bnb-4bit`** 预量化版（`unsloth/gemma-4-E2B-it-unsloth-bnb-4bit`，原版 fp16 塞不进 8 GB 显存），放到 `Sub-LAser\models\base\gemma-4-E2B-it-bnb4bit`。
 2. 放适配器：从 Hugging Face 下载 `state-tag-v1` 和 `failure-v2`（链接见 `docs/LOCAL_MODEL.md`），解压/复制到 `models/lora/` 下（里面直接就是 `adapter_config.json` 和 `adapter_model.safetensors`，别多套一层文件夹）。
 3. 在 `Sub-LAser` 目录建一个 Python 3.11+ 虚拟环境并装好 `requirements.txt` 里的依赖，然后打开 LAser → **设置 → 本地小模型** 点启用并保存（如果 `Sub-LAser` 不在默认位置，在 `.env` 里用 `LOCAL_AI_HOME=...` 指一下路径）。
 

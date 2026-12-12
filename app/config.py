@@ -47,6 +47,22 @@ BASE_DIR = _base_dir()
 ENV_PATH = BASE_DIR / ".env"
 LOG_PATH = BASE_DIR / "laser.log"
 
+
+def _user_path(raw: str) -> Path:
+    """用户填的目录/文件：绝对路径原样用，相对路径按**程序目录**解析。
+
+    不能按进程工作目录（cwd）解析：从快捷方式、别的目录或资源管理器启动时，
+    cwd 不一定是 exe 所在目录，同一个 `workspace/data` 会忽有忽无。
+    """
+    p = Path(str(raw or "")).expanduser()
+    return p if p.is_absolute() else (BASE_DIR / p)
+
+
+def _opt_user_path(name: str) -> str:
+    """读一个可选路径环境变量：空值保持空串，非空按程序目录解析。"""
+    raw = (os.getenv(name) or "").strip()
+    return str(_user_path(raw)) if raw else ""
+
 # 联网策略与搜索后端的合法取值：`apply_network` 和设置接口共用一份，
 # 免得"校验在 A 处、写入在 B 处"各写一遍再漂开。
 NET_CONSENT_CHOICES = ("ask", "always", "never")
@@ -93,21 +109,20 @@ MAX_REPLANS=2
 WAIT_HINT_S=6
 
 # 路线程序（铁路/空铁联程规划）目录，默认 ext/route；缺了只是少一个工具
-# ROUTE_HOME=F:\\LAser\\ext\\route
+# 相对路径按程序目录解析。
+# ROUTE_HOME=ext/route
 
 # 技能（skills/ 目录下每个子目录一个）：留空=用各技能自己的默认值；
 # 写成 none 表示全部关闭；否则逗号分隔。界面「设置 → 技能」里勾选后以界面为准
 # SKILLS=travel
 
 # 工作区：读区只读、写区可写；界面「设置 → 工作区」改过之后以界面为准
-# READ_DIR=F:\\LAser\\workspace\\data
-# WRITE_DIR=F:\\LAser\\workspace\\output
+# READ_DIR=workspace/data
+# WRITE_DIR=workspace/output
 
-# 5) 朗读：把回复念出来（本机的 GPT-SoVITS 克隆服务，就是你给 QQ 机器人搭的那个）
-#    服务没起时点「朗读」会提示怎么启动它；声线直接读机器人的配置，不复制
+# 5) 朗读：把回复念出来（Microsoft Edge 在线语音，需要联网）
 # VOICE=on
-# VOICE_HOME=F:\\dsh\\plugins\\napcat
-# VOICE_STYLE=缇宝
+# VOICE_STYLE=晓晓
 # VOICE_AUTO=0
 # VOICE_MAX_CHARS=300
 """
@@ -276,40 +291,7 @@ def _route_home() -> Path:
     而 PyInstaller 的临时解压目录退出即删 —— 打进去等于每次启动都重新抓一遍数据。
     """
     raw = (os.getenv("ROUTE_HOME") or "").strip()
-    return Path(raw).expanduser() if raw else BASE_DIR / "ext" / "route"
-
-
-def _voice_home() -> Path:
-    """语音服务（GPT-SoVITS + QQ 机器人配置）的安装根目录。
-
-    和路线程序一样，**只找不装**：那是用户自己搭的 13.9GB 服务，本程序只调用
-    它的 HTTP 接口、只读它的声线配置。定位顺序：
-
-    1. `VOICE_HOME` —— 搬家了就写这个，别的都不用改
-    2. `BASE_DIR/voice` —— 便携用法：把 qqbot/tts 两个目录拷到程序旁边
-    3. `F:/dsh/plugins/napcat` —— 本机实际的装法（QQ 机器人插件目录）
-
-    三个都不存在时返回第一个候选：界面上会显示"没找到声线配置"，
-    比让程序起不来强。
-    """
-    raw = (os.getenv("VOICE_HOME") or "").strip()
-    if raw:
-        return Path(raw).expanduser()
-    for cand in (BASE_DIR / "voice", Path("F:/dsh/plugins/napcat")):
-        if cand.is_dir():
-            return cand
-    return BASE_DIR / "voice"
-
-
-def _voice_config_path() -> Path:
-    """声线配置：默认读机器人那份（`<VOICE_HOME>/qqbot/config.json`）。
-
-    单独给一个 `VOICE_CONFIG` 是为了"只想换一份声线表、不动机器人"的场景。
-    """
-    raw = (os.getenv("VOICE_CONFIG") or "").strip()
-    if raw:
-        return Path(raw).expanduser()
-    return _voice_home() / "qqbot" / "config.json"
+    return _user_path(raw) if raw else BASE_DIR / "ext" / "route"
 
 
 def _flyingmouse_exe() -> Path:
@@ -647,16 +629,10 @@ class Config:
     # 闪任务栏不吵人，所以一直保留。
     notify_sound: bool = (os.getenv("NOTIFY_SOUND") or "1").strip() in ("1", "true", "yes")
 
-    # ── 朗读：把回复交给本机的 GPT-SoVITS 语音克隆服务（2026-11-01）──
-    # 那套服务不是本项目的：是用户给 QQ 机器人搭的（见 app/voice.py 开头）。
-    # 默认开 —— 装了就是想要；服务没起时点「朗读」会直接说清怎么启动它。
+    # ── 朗读：Microsoft Edge 在线语音（edge-tts，需要联网）──
+    # 默认开；没装 edge-tts 时朗读按钮会静默隐藏，其他功能不受影响。
     voice_enabled: bool = (os.getenv("VOICE") or "on").strip().lower() not in (
         "0", "off", "no", "false")
-    voice_service: str = (os.getenv("VOICE_SERVICE")
-                          or "http://127.0.0.1:9880").strip().rstrip("/")
-    # 机器人的安装根目录（下面有 qqbot/config.json 与 tts/refs）。声线配置**不复制**，
-    # 直接读它的 —— 换录音、调推理参数两边同时生效。
-    voice_home: Path = _voice_home()
 
     # ── 出网脱敏（2026-11-05）──
     # 默认开：手机号/身份证/银行卡/邮箱先换成 <P1> 再发给模型，回答回来再还原。
@@ -666,30 +642,21 @@ class Config:
         "0", "off", "no", "false")
     # 额外的敏感词表（客户名、公司名、项目代号…），一行一个，长的优先匹配。
     # 空 = 只用内置的四类规则。
-    redact_extra: str = (os.getenv("REDACT_EXTRA") or "").strip()
-    voice_config: Path = _voice_config_path()
-    # 默认声线：留空 = 用机器人配置里的 clone.default_style
+    redact_extra: str = _opt_user_path("REDACT_EXTRA")
+    # 默认声线：留空 = 用预置列表里的第一条可用声线
     voice_style: str = (os.getenv("VOICE_STYLE") or "").strip()
     # 新回复自动朗读（默认关：突然出声比点一下烦）
     voice_auto: bool = (os.getenv("VOICE_AUTO") or "0").strip() in ("1", "true", "yes")
     # 一次最多念多少字。整篇报告念出来要好几分钟，前几百字足够听个概要
     voice_max_chars: int = _int("VOICE_MAX_CHARS", 300)
-    # 语速：0 = 跟随语音服务配置里的 speed_factor（qqt 那边调好的值），
-    # 否则用这个数（0.5~1.5）。**默认 0 是有意的**：那套参数是按参考音频调过的，
-    # 我们一上来改成 1.0 就会把音色和节奏一起改掉。
-    voice_speed: float = _float("VOICE_SPEED", 0.0)
     # 播放音量 0~100（只影响本机播放，不改合成的音频）
     voice_volume: int = _int("VOICE_VOLUME", 100, 0, 100)
-    # 合成失败自动重试几次。只对"临时故障"重试（服务 5xx / 连断 / 超时），
-    # 参考音频不合格这种 400 重试一百次也一样，不白等。
+    # 合成失败自动重试几次。只对"临时网络故障"重试（超时 / 连接断 / 空音频）。
     voice_retry: int = _int("VOICE_RETRY", 1)
-    # 服务没在跑时，写唤醒文件请 watchdog 拉起它（机器人那边实现了这个握手）
-    voice_wake: bool = (os.getenv("VOICE_WAKE") or "1").strip() in ("1", "true", "yes")
-    voice_wake_wait: float = _float("VOICE_WAKE_WAIT", 90.0)
-    # 合成结果缓存：同一句话重播不再占几秒显存
+    # 合成结果缓存：同一句话重播不再联网
     voice_cache_dir: Path = BASE_DIR / "data" / "voice"
 
-    # ── edge-tts（微软在线合成，另一条链路）──────────────────────────────
+    # ── edge-tts 调试覆盖（微软在线合成）──────────────────────────────────
     # 这几项是**调试区的全局覆盖**：留空 = 用每条声线自己的预置值。
     # 填了就对所有 edge 声线生效（音色本身仍按声线选，见 app/edge.py）。
     voice_edge_voice: str = (os.getenv("VOICE_EDGE_VOICE") or "").strip()
@@ -809,8 +776,8 @@ class Config:
     # 手动 REMOTE_TLS_CERT/KEY 仍然优先，保留高级用户覆盖能力。
     remote_tls_auto: bool = (os.getenv("REMOTE_TLS_AUTO") or "1").strip() in (
         "1", "true", "yes")
-    remote_tls_cert: str = (os.getenv("REMOTE_TLS_CERT") or "").strip()
-    remote_tls_key: str = (os.getenv("REMOTE_TLS_KEY") or "").strip()
+    remote_tls_cert: str = _opt_user_path("REMOTE_TLS_CERT")
+    remote_tls_key: str = _opt_user_path("REMOTE_TLS_KEY")
     # LAN 直连的固定端口。随机端口会让手机保存的地址下次启动失效。
     remote_lan_port: int = _int("REMOTE_LAN_PORT", 8443, 1024, 65535)
     # auto = 同网优先 LAN，跨网切 Tailscale；lan = 只 LAN；tailscale = 只 Tailscale
@@ -865,7 +832,7 @@ class Config:
     # 关程序时保留服务？留着的话下次启动秒级复用（省掉 30 秒读权重），
     # 代价是 LAser 关掉后它仍占着 3~4 GB 显存。默认不留。
     local_ai_keep_alive: bool = (os.getenv("LOCAL_AI_KEEP_ALIVE") or "0").strip() in ("1", "true", "yes")
-    # Sub-LAser 仓库位置。留空 = 自动找（程序旁边 → 上级目录 → F:/sub-LAser/Sub-LAser）。
+    # Sub-LAser 仓库位置。留空 = 自动找（程序旁边 → 上级目录）；相对路径按程序目录解析。
     local_ai_home: str = (os.getenv("LOCAL_AI_HOME") or "").strip()
 
     # 跨支线跳转的滚动动效（2026-10-30）。关掉就退回"直接跳过去"。
@@ -1302,17 +1269,14 @@ class Config:
             "read_exists": self.read_dir.is_dir(),
             "write_exists": self.write_dir.is_dir(),
             "skills_root": str(self.skills_root),
-            # 朗读：只给开关/地址/声线名这类非敏感项。声线清单要探测服务是否在跑，
-            # 走 /api/voice/status（那里还能给出"缺参考音频/没装 edge-tts"的原因）
+            # 朗读：只给开关/声线名这类非敏感项。声线清单要走
+            # /api/voice/status（那里还能给出"没装 edge-tts"的原因）
             "voice_enabled": self.voice_enabled,
-            "voice_service": self.voice_service,
             "voice_style": self.voice_style,
             "voice_auto": self.voice_auto,
             "voice_max_chars": self.voice_max_chars,
-            "voice_speed": self.voice_speed,
             "voice_volume": self.voice_volume,
             "voice_retry": self.voice_retry,
-            "voice_home": str(self.voice_home),
             "voice_edge_voice": self.voice_edge_voice,
             "voice_edge_rate": self.voice_edge_rate,
             "voice_edge_pitch": self.voice_edge_pitch,
@@ -1368,7 +1332,7 @@ def _protected_workspace_roots() -> tuple[Path, ...]:
     """工作区不能碰的目录：程序代码、插件、技能、运行时记录。
 
     允许 `workspace/data`、`workspace/output` 这类正常数据目录；
-    但 `F:\\LAser` 本身、`workspace`（含 runs/conversations）、`app/` 都不行。
+    但程序根目录本身、`workspace`（含 runs/conversations）、`app/` 都不行。
     """
     return tuple(BASE_DIR / name for name in (
         "app", "web", "skills", "plugins", "mobile", ".plugin-data",
@@ -1589,30 +1553,24 @@ def apply_ui_settings(wait_hint: bool | None = None,
         _env_hot_update(updates, attrs)
 
 
-def apply_voice_settings(enabled: bool | None = None, service: str | None = None,
+def apply_voice_settings(enabled: bool | None = None,
                          style: str | None = None, auto: bool | None = None,
-                         max_chars: int | None = None, speed: float | None = None,
+                         max_chars: int | None = None,
                          volume: int | None = None, retry: int | None = None) -> None:
     """「设置 → 语音」保存：写 .env 并热更新，不用重启。
 
-    每个参数为 None 表示"这次不改" —— 只切开关不该把填好的服务地址抹掉
-    （和提醒开关、并行设置同一套约定）。`style` 传空字符串是"清空"，
-    也就是回到机器人配置里的默认声线，那不是 None 的意思。
-    `speed` 传 0 才是"跟随语音服务配置"。
+    每个参数为 None 表示"这次不改"（和提醒开关、并行设置同一套约定）。
+    `style` 传空字符串表示清空，之后用第一条可用的在线声线。
     """
     updates: dict[str, str] = {}
     if enabled is not None:
         updates["VOICE"] = "on" if enabled else "off"
-    if service is not None:
-        updates["VOICE_SERVICE"] = (service or "").strip().rstrip("/")
     if style is not None:
         updates["VOICE_STYLE"] = (style or "").strip()
     if auto is not None:
         updates["VOICE_AUTO"] = "1" if auto else "0"
     if max_chars is not None:
         updates["VOICE_MAX_CHARS"] = str(max(20, min(int(max_chars), 4000)))
-    if speed is not None:
-        updates["VOICE_SPEED"] = f"{max(0.0, min(float(speed), 2.0)):.2f}".rstrip("0").rstrip(".")
     if volume is not None:
         updates["VOICE_VOLUME"] = str(max(0, min(int(volume), 100)))
     if retry is not None:
@@ -1621,17 +1579,12 @@ def apply_voice_settings(enabled: bool | None = None, service: str | None = None
     attrs: dict[str, object] = {}
     if enabled is not None:
         attrs["voice_enabled"] = bool(enabled)
-    if service is not None:
-        attrs["voice_service"] = (service or "").strip().rstrip("/") \
-            or "http://127.0.0.1:9880"
     if style is not None:
         attrs["voice_style"] = (style or "").strip()
     if auto is not None:
         attrs["voice_auto"] = bool(auto)
     if max_chars is not None:
         attrs["voice_max_chars"] = max(20, min(int(max_chars), 4000))
-    if speed is not None:
-        attrs["voice_speed"] = max(0.0, min(float(speed), 2.0))
     if volume is not None:
         attrs["voice_volume"] = max(0, min(int(volume), 100))
     if retry is not None:

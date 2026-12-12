@@ -1,6 +1,9 @@
 # 本地小模型与 LoRA 适配器
 
-> 状态：适配器权重**不随本仓库分发**。`failure-v2` 已发布到 Hugging Face（私有仓，公开前会补链接）；`state-tag-v1` 待发布。
+> 状态：适配器权重**不随本仓库分发**。两个适配器均已公开发布到 Hugging Face：
+> - 状态压缩 `state-tag-v1`：<https://huggingface.co/AUVR/sublaser-state-tag-v1>
+> - 失败归因 `failure-v2`：<https://huggingface.co/AUVR/sublaser-failure-v2>
+> - 统一入口（Collection）：<https://huggingface.co/collections/AUVR/sub-laser-6b1caa6a12c6bd26d138cc56>
 
 ## 它是什么
 
@@ -14,7 +17,7 @@ LAser 的本地小模型是可选项，底座是 **Gemma 4 E2B（4bit）**。它
 
 两个适配器都是 **LoRA**：
 
-- 基座：`unsloth/gemma-4-E2B-it-bnb-4bit`
+- 基座：`google/gemma-4-E2B-it`（实际按 `unsloth/gemma-4-E2B-it-unsloth-bnb-4bit` 4bit 加载）
 - rank / alpha / dropout：`16 / 16 / 0.05`
 - 任务类型：`CAUSAL_LM`
 - 每个 `adapter_model.safetensors` 约 **115 MB**
@@ -22,7 +25,7 @@ LAser 的本地小模型是可选项，底座是 **Gemma 4 E2B（4bit）**。它
 
 ## 为什么不在 GitHub
 
-`adapter_model.safetensors` 超过 GitHub 单文件 100 MiB 的上限；而且权重是 Gemma 4 的衍生作品（Apache 2.0），与代码仓的 MIT 分开授权更清楚。计划用 Hugging Face 托管权重，GitHub 只保留说明和代码。
+`adapter_model.safetensors` 超过 GitHub 单文件 100 MiB 的上限；而且权重是 Gemma 4 的衍生作品（Apache 2.0），与代码仓的 MIT 分开授权更清楚。权重已托管在 Hugging Face，GitHub 只保留说明和代码。
 
 ## 目录结构
 
@@ -47,7 +50,7 @@ from transformers import AutoModelForCausalLM
 from peft import PeftModel
 
 base = AutoModelForCausalLM.from_pretrained(
-    "unsloth/gemma-4-E2B-it-bnb-4bit",
+    "unsloth/gemma-4-E2B-it-unsloth-bnb-4bit",
     device_map="auto",
 )
 model = PeftModel.from_pretrained(base, "<adapter-repo-or-local-dir>")

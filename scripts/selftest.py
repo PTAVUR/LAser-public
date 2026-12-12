@@ -631,9 +631,7 @@ def main() -> int:
     case("PLUGIN_ENV：解析规则对，值也真的进了插件子进程")(lambda: _ok(_plugin_env_passthrough()))
     case("启动动画：页面自包含、可关、卡住也能进界面")(lambda: _ok(_splash_page()))
     case("启动动画的旁白：不叠音、不压词头、跳过就停")(lambda: _ok(_splash_voice_clean()))
-    case("朗读：声线读 QQ 配置、参数拼对、缓存命中、失败说人话")(lambda: _ok(_voice_service()))
     case("朗读：edge 在线声线能选、能念、失败说人话")(lambda: _ok(_voice_edge()))
-    case("朗读：RVC 和 GPT 各自独立报状态，不互相牵连")(lambda: _ok(_voice_rvc_standalone()))
     case("证据链：答案里的数字能点回那一步，存库前标记必须清掉")(lambda: _ok(_evidence_chain()))
     case("口径对照：三种口径各排一次，翻转要报出来且不触发重规划")(lambda: _ok(_contrast_tool()))
     case("运行底账：输入/产物指纹可对比，重跑能说清差在哪")(lambda: _ok(_manifest_diff()))
@@ -7226,11 +7224,11 @@ def _splash_page() -> bool:
 
     # ③ 旁白：六段预合成素材必须**内联**进来（启动时后端没起，取不到外部文件），
     #    并且 voice 要开着 —— 关掉的话每一拍都干等，观众只看到画面在走。
-    #    这几段是 scripts/make_splash_audio.py 用本机克隆声线合成的，改声线要重跑。
+    #    这几段是预合成好的素材，改台词或改声音都要重新生成。
     audio_ok = ('"voice": true' in html and '"assets"' in html
                 and html.count("data:audio/") >= 6)
 
-    # ③b 每段时长都要在正常范围：跨语种克隆偶尔会拖腔，实测出现过 9 个字念
+    # ③b 每段时长都要在正常范围：合成偶尔会拖腔，实测出现过 9 个字念
     #    7.4 秒 —— 动画跟着拖，40 秒兜底会在第 5 拍把画面切掉。这里按
     #    48 kbps 的码率反推时长（std 库解不了 mp3，别为此引依赖）。
     #    程序只带英文那一套（2026-11-01 定的），所以只查 en。
@@ -7435,489 +7433,6 @@ def _voice_edge() -> bool:
             object.__setattr__(CONFIG, k, v)
         voice.reset_cache()
     return True
-
-
-def _voice_rvc_standalone() -> bool:
-    """RVC 是独立进程：GPT-SoVITS 没起来时它照样可能在监听（2026-11-03）。
-
-    守的是"状态如实"。以前 `rvc_online` 写成 `port_open if (enabled and up)`，
-    GPT 一挂就把 RVC 也报成"没在跑" —— 界面于是催用户再去点一次 RVC，
-    可它明明已经在监听。真实场景很常见：GPT 冷启动要十几秒才 listen，
-    RVC 十秒内就绪，这中间界面显示的就是谎报。
-    """
-    import tempfile
-
-    from app import voice
-    from app.config import CONFIG
-
-    tmp = pathlib.Path(tempfile.mkdtemp(prefix="mwb_rvc_"))
-    conf = tmp / "config.json"
-    conf.write_text("{}", encoding="utf-8")
-
-    style = {
-        "name": "测试RVC", "engine": "rvc", "usable": True, "problem": "",
-        "ref": "x.wav", "ref_name": "x.wav", "prompt_text": "p", "prompt_lang": "zh",
-        "infer": {"speed_factor": 0.85}, "sovits": "", "gpt": "", "source": "config",
-        "rvc": {"url": "http://127.0.0.1:9885"},
-    }
-    keep = {k: getattr(CONFIG, k) for k in ("voice_enabled", "voice_config")}
-    real = (voice.styles, voice.online, voice.port_open, voice.default_style)
-    try:
-        object.__setattr__(CONFIG, "voice_enabled", True)
-        object.__setattr__(CONFIG, "voice_config", str(conf))
-        voice.styles = lambda: [style]
-        voice.default_style = lambda items=None: "测试RVC"
-        voice.online = lambda *a, **k: False            # GPT 还没 listen
-        voice.port_open = lambda url, timeout=0.4: str(url).endswith(":9885")
-
-        st = voice.status()
-        assert st["online"] is False
-        assert st["rvc_online"] is True, "RVC 明明在监听，却被报成没在跑"
-        assert "RVC 换音色已经在监听" in st["hint"], st["hint"]
-
-        # 反过来：两个都没起来时，提示必须说"没在跑"，不能谎称 RVC 正常
-        voice.port_open = lambda url, timeout=0.4: False
-        st2 = voice.status()
-        assert st2["rvc_online"] is False and "没在跑" in st2["hint"], st2["hint"]
-
-        # GPT 起来了、RVC 刚点过启动：这段时间要说"正在加载"，别急着判死
-        voice.online = lambda *a, **k: True
-        voice._LAUNCHED["rvc"] = time.time()
-        h1 = voice.status()["hint"]
-        assert "正在加载" in h1, h1
-
-        # 两分钟还没监听 = 起不来了：再让人"等十来秒"是骗人，要指向窗口里的报错
-        voice._LAUNCHED["rvc"] = time.time() - 200
-        h2 = voice.status()["hint"]
-        assert "控制台窗口" in h2, h2
-
-        # 没点过（用户自己双击的）：回到常规提示
-        voice.reset_start_state()
-        h3 = voice.status()["hint"]
-        assert "双击" in h3, h3
-        return True
-    finally:
-        voice.styles, voice.online, voice.port_open, voice.default_style = real
-        voice.reset_start_state()
-        for k, v in keep.items():
-            object.__setattr__(CONFIG, k, v)
-        shutil.rmtree(tmp, ignore_errors=True)
-
-
-def _voice_service() -> bool:
-    """朗读：声线读 QQ 机器人那份配置、请求参数拼得对、缓存真省掉第二次合成。
-
-    全离线：起一个假的 9880（`http.server`）当替身，**不碰真的 GPT-SoVITS** ——
-    自测不能因为显卡被占、模型没加载就红，也不该为了测一行 URL 去烧十几秒显存。
-    替身会把收到的查询串存下来，断言"我们发了什么"，这比断言"听起来对不对"可靠。
-    """
-    import http.server
-    import json
-    import socket
-    import tempfile
-    import threading
-    from urllib.parse import parse_qs, urlparse
-
-    from app import voice
-    from app.config import CONFIG
-
-    hits: list[tuple[str, dict]] = []
-    rvc_hits: list[dict] = []
-    flag = {"fail": False, "fail500": 0}
-    # 中途断言失败也要还原（下面按需把 port_open 换成假实现）
-    real_port_open = voice.port_open
-
-    class Stub(http.server.BaseHTTPRequestHandler):
-        def do_GET(self):  # noqa: N802 —— 覆盖基类方法，名字是标准库定的
-            u = urlparse(self.path)
-            hits.append((u.path, {k: v[0] for k, v in parse_qs(u.query).items()}))
-            if u.path == "/cache_info":
-                return self._send(200, "application/json",
-                                  json.dumps({"t2s_weights_path": "",
-                                              "vits_weights_path": ""}).encode())
-            if u.path in ("/set_sovits_weights", "/set_gpt_weights"):
-                return self._send(200, "text/plain", b"ok")
-            if u.path == "/tts":
-                if flag["fail"]:
-                    return self._send(400, "application/json", json.dumps(
-                        {"message": "参考音频在 3~10 秒范围外，请更换"},
-                        ensure_ascii=False).encode("utf-8"))
-                if flag["fail500"] > 0:      # 模拟"服务这会儿不行了"（值得重试）
-                    flag["fail500"] -= 1
-                    return self._send(500, "application/json", json.dumps(
-                        {"message": "CUDA out of memory"}).encode())
-                import io
-                import wave
-
-                buf = io.BytesIO()
-                with wave.open(buf, "wb") as w:
-                    w.setnchannels(1)
-                    w.setsampwidth(2)
-                    w.setframerate(32000)
-                    w.writeframes(b"\x01\x00" * 8000)
-                return self._send(200, "audio/wav", buf.getvalue())
-            return self._send(404, "text/plain", b"nope")
-
-        def _send(self, code, ctype, body):
-            self.send_response(code)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        def log_message(self, *a):
-            pass
-
-    class RvcStub(http.server.BaseHTTPRequestHandler):
-        """9885 的替身：只认 /convert，记下参数和**送来的源音频帧数**。
-
-        帧数要断言，是因为 RVC 会裁掉输入两端 —— LAser 必须先垫静音，
-        否则起音和尾音会被削掉，听起来像"吞字"。
-        """
-
-        def do_GET(self):  # noqa: N802
-            u = urlparse(self.path)
-            q = {k: v[0] for k, v in parse_qs(u.query).items()}
-            if u.path != "/convert":
-                return self._send(404, b"nope")
-            import wave
-
-            frames = -1
-            try:
-                with wave.open(str(q.get("input") or ""), "rb") as w:
-                    frames = w.getnframes()
-            except (OSError, wave.Error, EOFError):
-                pass
-            rvc_hits.append({**q, "_frames": frames})
-            # 前缀故意和源音频不同：断言"返回的真是转换结果，不是源"
-            return self._send(200, b"RIFF\x02" + b"\x00" * 6000)
-
-        def _send(self, code, body):
-            self.send_response(code)
-            self.send_header("Content-Type", "audio/wav")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        def log_message(self, *a):
-            pass
-
-    probe = socket.socket()
-    probe.bind(("127.0.0.1", 0))
-    port = probe.getsockname()[1]
-    probe.close()
-    srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), Stub)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    base = f"http://127.0.0.1:{port}"
-
-    probe2 = socket.socket()
-    probe2.bind(("127.0.0.1", 0))
-    rvc_port = probe2.getsockname()[1]
-    probe2.close()
-    rvc_srv = http.server.ThreadingHTTPServer(("127.0.0.1", rvc_port), RvcStub)
-    threading.Thread(target=rvc_srv.serve_forever, daemon=True).start()
-    rvc_base = f"http://127.0.0.1:{rvc_port}"
-
-    tmp = Path(tempfile.mkdtemp(prefix="laser-voice-"))
-    refs = tmp / "tts" / "refs"
-    refs.mkdir(parents=True, exist_ok=True)
-    ref = refs / "测试.wav"
-    ref.write_bytes(b"RIFF" + b"\x00" * 200)
-    solo = refs / "只有录音.wav"
-    solo.write_bytes(b"RIFF" + b"\x00" * 200)
-    (refs / "只有录音.txt").write_text("这句是旁注来的", encoding="utf-8")
-    cfg_path = tmp / "config.json"
-    cfg_path.write_text(json.dumps({"voice": {"clone": {
-        "default_style": "测试",
-        "url": base,
-        "infer": {"speed_factor": 0.9, "temperature": 0.7, "text_split_method": "cut3"},
-        # RVC：全局层给一个和声线层不同的 index_rate，用来验证"声线层赢"
-        "rvc": {"url": rvc_base, "index_rate": 0.75, "protect": 0.5},
-        "source_pad_pre_ms": 100,
-        "source_pad_post_ms": 200,
-        "styles": {
-            "测试": {"engine": "clone", "ref": str(ref),
-                     "prompt_text": "配置里写的原话", "prompt_lang": "zh",
-                     "sovits": "S2.pth", "gpt": "S1.ckpt",
-                     "infer": {"temperature": 0.65}},
-            "缇宝RVC": {"engine": "rvc", "ref": str(ref),
-                        "prompt_text": "配置里写的原话", "prompt_lang": "zh",
-                        "sovits": "", "gpt": "",
-                        "infer": {"temperature": 0.8},
-                        "rvc": {"f0_up_key_gpt": 1, "index_rate": 0.66}},
-            "坏声线": {"engine": "edge",
-                       "edge": {"voice": "zh-CN-YunxiNeural", "rate": "+4%"}},
-            "测试_温柔": {"engine": "clone", "ref": str(ref)},   # 情绪变体：不该被列出来
-            "缺音频": {"ref": str(tmp / "不在了.wav")},
-        }}}}, ensure_ascii=False), encoding="utf-8")
-
-    # 快照 → 跑完必须还原。CONFIG 是全局单例，漏一个后面所有用例都会受影响
-    # （和 models.json/切换模型那次踩的是同一类坑）。
-    keep = {k: getattr(CONFIG, k) for k in
-            ("voice_enabled", "voice_service", "voice_config", "voice_cache_dir",
-             "voice_style", "voice_auto", "voice_max_chars", "voice_wake",
-             "voice_wake_wait", "voice_home", "voice_speed", "voice_volume",
-             "voice_retry")}
-    try:
-        object.__setattr__(CONFIG, "voice_enabled", True)
-        object.__setattr__(CONFIG, "voice_service", base)
-        object.__setattr__(CONFIG, "voice_home", tmp)
-        object.__setattr__(CONFIG, "voice_config", cfg_path)
-        object.__setattr__(CONFIG, "voice_cache_dir", tmp / "cache")
-        object.__setattr__(CONFIG, "voice_style", "")
-        object.__setattr__(CONFIG, "voice_max_chars", 300)
-        voice.reset_cache()
-
-        items = {x["name"]: x for x in voice.styles()}
-        assert items["测试"]["usable"] is True, "配了参考音频的声线应当可用"
-        # engine=edge 的配置项现在能真用了（走 app/edge.py），参数要照它的 edge 块取
-        assert items["坏声线"]["usable"] is True, "engine=edge 的声线应当可用"
-        assert items["坏声线"]["voice"] == "zh-CN-YunxiNeural"
-        assert items["坏声线"]["rate"] == "+4%", items["坏声线"]
-        assert "不在了" in items["缺音频"]["problem"], "参考音频丢了要说清是哪个文件"
-        # 只留正常声线：情绪变体（名字带下划线）不该出现在列表里
-        assert "测试_温柔" not in items, "情绪变体不该再列出来"
-        assert "只有录音" in items, "refs/ 里的录音没进声线表"
-        assert items["只有录音"]["prompt_text"] == "这句是旁注来的", "同名 .txt 没被当成参考文本"
-
-        data, info = voice.synthesize("喂，**你好**。看 https://a.b 🎉", "测试")
-        assert len(data) > 1000 and info["cached"] is False
-
-        tts = [h for h in hits if h[0] == "/tts"]
-        assert len(tts) == 1, f"/tts 应当只被调一次，实际 {len(tts)} 次"
-        q = tts[0][1]
-        assert q["ref_audio_path"] == str(ref), "参考音频路径没传对"
-        assert q["prompt_text"] == "配置里写的原话", "参考文本没传对"
-        assert q["text_lang"] == "zh" and q["media_type"] == "wav"
-        assert float(q["speed_factor"]) == 0.9, "全局推理参数没带上"
-        assert float(q["temperature"]) == 0.65, "声线自己的推理参数没盖住全局"
-        assert q["text_split_method"] == "cut3"
-        assert ("https" not in q["text"] and "*" not in q["text"]
-                and "🎉" not in q["text"]), f"文本清洗没做干净：{q['text']}"
-        assert any(h[0] == "/set_sovits_weights" for h in hits), "没切 SoVITS 权重"
-        assert any(h[0] == "/set_gpt_weights" for h in hits), "没切 GPT 权重"
-
-        count = len([h for h in hits if h[0] == "/tts"])
-        data2, info2 = voice.synthesize("喂，**你好**。看 https://a.b 🎉", "测试")
-        assert info2["cached"] is True and data2 == data, "第二次应当命中缓存"
-        assert len([h for h in hits if h[0] == "/tts"]) == count, "命中缓存还在请求服务"
-
-        # 服务返回 400：把它写的原话透出来 —— 那句"参考音频 3~10 秒"才是能改的信息
-        flag["fail"] = True
-        try:
-            voice.synthesize("这一句会让服务报错", "测试")
-            raise AssertionError("服务返回 400 时应当抛错")
-        except voice.VoiceError as exc:
-            assert exc.code == "synth" and "3~10 秒" in exc.message, \
-                f"错误没透传：{exc.message}"
-            assert exc.transient is False, "4xx 被判成可重试 —— 会白等好几轮"
-
-        # 4xx 不重试：一次请求就该结束（重试也还是同样的拒绝）
-        flag["fail"] = True
-        n0 = len([h for h in hits if h[0] == "/tts"])
-        try:
-            voice.synthesize("400 不重试", "测试")
-            raise AssertionError("应当抛错")
-        except voice.VoiceError:
-            pass
-        assert len([h for h in hits if h[0] == "/tts"]) - n0 == 1, "4xx 不该重试"
-        flag["fail"] = False
-
-        # 5xx 要重试：服务刚崩在重启时，第二下往往就成了
-        flag["fail500"] = 1
-        n1 = len([h for h in hits if h[0] == "/tts"])
-        data3, info3 = voice.synthesize("第一下会 500", "测试")
-        assert len([h for h in hits if h[0] == "/tts"]) - n1 == 2, "临时故障没重试"
-        assert len(data3) > 1000 and info3["cached"] is False
-
-        # 语速覆盖：设置里非 0 时，请求里的 speed_factor 要跟着换
-        object.__setattr__(CONFIG, "voice_speed", 1.2)
-        voice.synthesize("语速覆盖这一句", "测试")
-        q2 = [h for h in hits if h[0] == "/tts"][-1][1]
-        assert float(q2["speed_factor"]) == 1.2, \
-            f"语速没覆盖：{q2['speed_factor']}"
-        object.__setattr__(CONFIG, "voice_speed", 0.0)
-        voice.synthesize("语速跟随配置这一句", "测试")
-        q3 = [h for h in hits if h[0] == "/tts"][-1][1]
-        assert float(q3["speed_factor"]) == 0.9, "0 应当回到配置里的 0.9"
-
-        # 服务没起：要告诉人"去双击 bat"，不是干巴巴一个超时
-        object.__setattr__(CONFIG, "voice_wake", False)
-        object.__setattr__(CONFIG, "voice_service", "http://127.0.0.1:9")
-        voice.reset_cache()
-        try:
-            voice.synthesize("离线时的一句话", "测试")
-            raise AssertionError("服务不在时应当抛错")
-        except voice.VoiceError as exc:
-            assert exc.code == "offline" and "启动语音服务" in exc.hint, \
-                f"离线提示不具体：{exc.hint}"
-
-        # 开着"唤醒"但没有 watchdog 值守时，必须**很快**认输：
-        # 照原样等满 90 秒的话，用户就是对着转圈干等（这是设计上的坑，守住它）。
-        import time as _t
-
-        object.__setattr__(CONFIG, "voice_wake", True)
-        object.__setattr__(CONFIG, "voice_wake_wait", 90.0)
-        t0 = _t.monotonic()
-        try:
-            voice.synthesize("没有人值守时的一句话", "测试")
-            raise AssertionError("没人值守时也应当抛错")
-        except voice.VoiceError as exc:
-            spent = _t.monotonic() - t0
-            assert exc.code == "offline", exc.code
-            assert spent < 12, f"没有 watchdog 时白等了 {spent:.1f} 秒"
-        object.__setattr__(CONFIG, "voice_service", base)
-
-        # 「启动服务」：在跑的时候什么都不做（不能又拉一份）
-        started = voice.start_service()
-        assert started["started"] is False and started["online"] is True, started
-
-        # 不在线 + 目录里没有启动脚本 → 结构化报错，而且**绝不真去执行文件**
-        object.__setattr__(CONFIG, "voice_service", "http://127.0.0.1:9")
-        object.__setattr__(CONFIG, "voice_wake", False)
-        try:
-            voice.start_service()
-            raise AssertionError("没有启动脚本时应当报错")
-        except voice.VoiceError as exc:
-            assert exc.code == "no_launcher", exc.code
-
-        # 有脚本时：把 Popen 换掉，只验证"调了、参数对、不等它跑完"。
-        # 两个脚本都要被点到 —— 用户要求"GPT 和 RVC 同时启动"。
-        bat = tmp / "tts" / "启动语音服务.bat"
-        bat.write_text("@echo off\n", encoding="utf-8")
-        rvc_bat = tmp / "tts" / "启动RVC服务.bat"
-        rvc_bat.write_text("@echo off\n", encoding="utf-8")
-        calls = []
-
-        def _fake_popen(args, **kw):
-            calls.append((args, kw))
-            return object()
-
-        real_popen = voice.subprocess.Popen
-        # 本机可能真的开着 9885（用户平时就在用这套语音）：那样 start_service
-        # 会正确地说"RVC 已经在跑"而**不点火**，用例就永远等不到第二个脚本。
-        # 把端口探测按下去，测的才是"两个都该被点到"这件事，而不是用户此刻
-        # 碰巧开没开服务。
-        real_port_open = voice.port_open
-        voice.port_open = lambda url, timeout=0.4: False
-        voice.reset_start_state()          # 前面的用例可能已经记过"点过了"
-        voice.subprocess.Popen = _fake_popen
-        try:
-            res = voice.start_service()
-        finally:
-            voice.subprocess.Popen = real_popen
-        assert res["started"] is True and res["online"] is False, res
-        names = [str(c[0][-1]) for c in calls]
-        assert len(calls) == 2, names
-        assert any("启动语音服务.bat" in n for n in names), names
-        assert any("启动RVC服务.bat" in n for n in names), names
-
-        # 模型加载那 20 秒里 online() 还是 False：连点第二下不能再拉一个进程，
-        # 否则两个模型同时往显存里塞（轻则白等，重则 OOM 一起死）
-        voice.subprocess.Popen = _fake_popen
-        try:
-            again = voice.start_service()
-        finally:
-            voice.subprocess.Popen = real_popen
-            voice.port_open = real_port_open
-        assert again["started"] is False and len(calls) == 2, (again, calls)
-        assert "刚才已经点过" in again["message"], again
-        voice.reset_start_state()
-        assert res["message"], "要说清'还在加载，稍等'"
-
-        # 停用：写 stop.flag（不让 watchdog 再拉起）+ 按端口 taskkill。
-        # 少任何一半都会出现"点了停用，几秒后服务又回来了"。
-        object.__setattr__(CONFIG, "voice_service", "http://127.0.0.1:9880")
-        stop_flag = tmp / "qqbot" / "data" / "stop.flag"
-        ran: list[list[str]] = []
-        real_run, real_pid = voice.subprocess.run, voice._port_pid
-        real_is_voice = voice._pid_is_voice
-        voice._port_pid = lambda port: {9880: 111, 9885: 222}.get(int(port), 0)
-        voice._pid_is_voice = lambda pid, name: True
-        assert voice._local_port("http://10.0.0.5:9880") == 0
-        assert voice._local_port("http://127.0.0.1:9880") == 9880
-
-        def _fake_run(args, **kw):
-            ran.append([str(x) for x in args])
-            return type("R", (), {"returncode": 0, "stdout": b"", "stderr": b""})()
-
-        voice.subprocess.run = _fake_run
-        try:
-            stopped = voice.stop_service()
-        finally:
-            voice.subprocess.run, voice._port_pid = real_run, real_pid
-        voice._pid_is_voice = real_is_voice
-        assert stop_flag.is_file(), "停用没写 stop.flag —— watchdog 会把服务再拉起来"
-        kills = [r for r in ran if r and r[0] == "taskkill"]
-        assert len(kills) == 2, kills
-        assert "GPT-SoVITS" in stopped["message"] and "RVC" in stopped["message"], stopped
-        object.__setattr__(CONFIG, "voice_service", base)
-        object.__setattr__(CONFIG, "voice_wake", True)
-
-        # 接口层：wav 直出、空文本 400、状态字段齐
-        flag["fail"] = False        # 上面那条 400 是故意的，这里要回到正常服务
-        from fastapi.testclient import TestClient
-
-        import app.server as _srv
-
-        c = TestClient(_srv.app)
-        r = c.post("/api/voice/speak", json={"text": "接口层的一句话", "style": "测试"})
-        assert r.status_code == 200 and r.headers["content-type"].startswith("audio/wav"), \
-            f"接口没回 wav：{r.status_code} {r.headers.get('content-type')}"
-        r2 = c.post("/api/voice/speak", json={"text": "   "})
-        assert r2.status_code == 400 and r2.json()["code"] == "empty", r2.text
-        # 停用端点：返回结构里要有 stopped/failed（界面据此说清停了什么）。
-        # 这里必须屏蔽真实 PID 探测：stub 服务就在本进程里，真按端口杀会杀掉
-        # 自测自己（表现是"无输出 exit 1"，极难查）。
-        real_pid = voice._port_pid
-        voice._port_pid = lambda port: 0
-        try:
-            rs = c.post("/api/voice/stop")
-        finally:
-            voice._port_pid = real_pid
-        assert rs.status_code == 200 and "stopped" in rs.json(), rs.text
-        st = c.get("/api/voice/status").json()
-        assert st["service"] == base and st["enabled"] is True
-        assert any(x["name"] == "测试" for x in st["styles"])
-
-        # 界面入口：消息上的朗读按钮、状态条、设置分组
-        html = (Path(__file__).resolve().parent.parent / "web" / "index.html").read_text(
-            encoding="utf-8")
-        assert "data-speak=" in html and 'id="voicePill"' in html, "消息上缺朗读按钮/状态条"
-        assert 'data-pane="voice"' in html and 'id="sVoiceStyle"' in html, "设置里缺语音分组"
-        assert "/api/voice/speak" in html
-
-        # RVC：`engine: rvc` 的声线必须先 clone 出源，再交 9885 换音色。
-        # 直接当 clone 用会少一层换色 —— 音高和明亮度都不对，用户听出来就是"不像"。
-        data_rvc, info_rvc = voice.synthesize("这句要走 RVC", "缇宝RVC")
-        assert info_rvc["engine"] == "rvc" and not info_rvc.get("fallback"), info_rvc
-        assert data_rvc.startswith(b"RIFF\x02"), "返回的不是 RVC 转换后的音频"
-        assert rvc_hits, "RVC 服务没被调用"
-        h = rvc_hits[-1]
-        assert h["f0_up_key"] == "1", f"GPT 源应当只 +1 半音：{h}"
-        assert abs(float(h["index_rate"]) - 0.66) < 1e-6, "声线自己的 rvc 参数没盖住全局"
-        # 源 8000 帧（0.25s）+ 100ms + 200ms = 17600 帧 @32k：
-        # 不垫的话 RVC 会把起音和最后一个字的余音一起裁掉。
-        assert abs(int(h["_frames"]) - 17600) <= 8, f"源侧静音没垫对：{h['_frames']}"
-
-        # RVC 不在线：回退 clone 并标出来，不能整句失败（朗读是附带功能）
-        entry_rvc = {x["name"]: x for x in voice.styles()}["缇宝RVC"]
-        entry_rvc = {**entry_rvc, "rvc": {**(entry_rvc.get("rvc") or {}),
-                                          "url": "http://127.0.0.1:9"}}
-        data_fb, info_fb = voice._render_rvc("RVC 离线这一句", entry_rvc, False)
-        assert info_fb.get("fallback") == "clone", info_fb
-        assert data_fb and not data_fb.startswith(b"RIFF\x02"), "回退时不该拿转换结果"
-        return True
-    finally:
-        voice.port_open = real_port_open
-        for k, v in keep.items():
-            object.__setattr__(CONFIG, k, v)
-        voice.reset_cache()
-        srv.shutdown()
-        srv.server_close()
-        rvc_srv.shutdown()
-        rvc_srv.server_close()
-        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def _plugin_model_config() -> bool:
@@ -10049,7 +9564,6 @@ def _splash_voice_clean() -> bool:
       4. 正在播的源要留引用，`voice.stop()` 要能真的停掉它。
     """
     js = (ROOT / "web" / "splash" / "splash.js").read_text(encoding="utf-8")
-    script = (ROOT / "scripts" / "make_splash_audio.py").read_text(encoding="utf-8")
 
     a = js.find("line: function (en, zh, asset)")
     b = js.find("tts: function (en, zh)", a)
@@ -10071,14 +9585,11 @@ def _splash_voice_clean() -> bool:
             and "playing = src" in play                  # 留引用才能停
             and "stopVoice: stopVoice" in js
             and "audio.stopVoice()" in stopd             # 跳过/揭幕时真的掐断
-            # 素材是原声（2026-11-01 从上游 GitHub 取的真人录音），编码它得走
-            # `--native`：不校速、按 LUFS 对齐。开关本身别被改掉。
-            and '"--native"' in script
             and _splash_clips_sane())
 
 
 def _splash_trimmed_seconds(wav_path: Path) -> float:
-    """take 剪掉首尾静音之后有多长 —— 和 make_splash_audio._trim 同一套口径。"""
+    """take 剪掉首尾静音之后有多长（与旁白生成时的裁剪口径一致）。"""
     import array
     import wave
 
@@ -10111,7 +9622,7 @@ def _splash_clips_sane() -> bool:
     if len(clips) != 6:
         return False
     takes_dir = ROOT / "data" / "splash" / "takes" / "en"
-    # 公开仓库不带克隆参考音频（授权不清晰）；没有 take 时只能查时长范围，
+    # 公开仓库不带原始录音（授权不清晰）；没有 take 时只能查时长范围，
     # 不能把“文件不在”误判成旁白有问题。
     have_takes = takes_dir.is_dir()
     for clip in clips:
@@ -15332,7 +14843,7 @@ def _remote_hardening_privacy() -> bool:
     d = api_settings._redacted_public(api_settings.CONFIG.public())
     for key in ("env_path", "base_url", "sub_base_url", "read_dir", "read_dirs",
                 "write_dir", "write_dirs", "default_paths", "skills_root",
-                "message", "local_ai_home", "voice_service"):
+                "message", "local_ai_home"):
         if key in d:
             return False
     if not d.get("remote"):

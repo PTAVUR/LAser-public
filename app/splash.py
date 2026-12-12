@@ -23,10 +23,10 @@
 ## 旁白
 
 原插件带 6 段真人台词，那批 mp3 没有随本程序分发（版权没写明）。
-现在用本机的语音克隆**预合成**了一份：`scripts/make_splash_audio.py` 生成
-`web/splash/audio/line-1..6.mp3`，这里把它们 base64 内联进 `config.assets`，
-运行时经 `fetch(data:…)` 解码播放 —— 和后端起没起、有没有网络都无关。
-前五段对应五步的旁白，`line-6` 是终幕那句（名字是运行时才定的，所以不带名字）。
+现在的 6 段旁白已预合成好 `web/splash/audio/line-1..6.mp3`，这里把它们 base64
+内联进 `config.assets`，运行时经 `fetch(data:…)` 解码播放 —— 和后端起没起、
+有没有网络都无关。前五段对应五步的旁白；`line-6` 是终幕那句（名字是运行时才定的，
+所以不带名字），**这一句使用克隆声线合成**。
 
 ## 揭幕之后
 
@@ -322,7 +322,7 @@ def render(target: str, *, preview: bool = False) -> str:
         # 界面音效（转场那几声，WebAudio 合成，没有音频文件）
         "sound": _flag("SPLASH_SOUND", True),
         "soundVolume": 0.5,
-        # 旁白：素材由 scripts/make_splash_audio.py 预合成，见文件头的「旁白」。
+        # 旁白：素材已预合成，见文件头的「旁白」。
         # 拿不到素材时运行时会回落浏览器 TTS（zh），再不行就静音 —— 都不会卡住时间线。
         "voice": voice_on,
         "voiceVolume": _volume(),

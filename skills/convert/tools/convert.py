@@ -231,7 +231,7 @@ def _display(rel: str) -> str:
 
     **入参必须是已经转好的虚拟路径**（`_collect` 里转的），不能再丢给
     `sandbox.rel()` 一次：相对路径进 `Path.resolve()` 会按**进程工作目录**解析，
-    `output/x.pdf` 会变成 `F://LAser//output//x.pdf` —— 看起来像"少了 workspace"，
+    `output/x.pdf` 会变成 `D://程序目录//output//x.pdf` —— 看起来像"少了 workspace"，
     实际是多算了一次（2026-11-01 实测踩到）。
     """
     text = str(rel).replace("\\", "/")

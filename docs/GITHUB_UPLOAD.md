@@ -47,7 +47,6 @@ git ls-files | Select-String -Pattern '(^|/)(\.env|models\.json|workspace/|relea
 以下内容不是 MIT，上传/分发前需要确认授权，不能直接当成本项目代码发布：
 
 - `web/splash/audio/`：第三方真人语音，`web/splash/NOTICE.md` 已注明权利不清晰。
-- `data/splash/ref-original.wav`、`data/splash/takes/`：克隆参考音频，文档写明“不分发”。
 - `skills/.trash/teach__*`：用户课程内容。
 - `demo-550c-boot/` 中的 UEG 标识/脚本（工作区已删除，但历史提交仍可能保留）。
 - `ext/route/cache/web/station_name.js`、`ext/route/data/schedule/`：路线程序抓取数据，NOTICE 明确不得再分发；当前工作区未跟踪，源码包也已排除。
@@ -96,15 +95,8 @@ node --check mobile\android\app\src\main\assets\local_chat.js
 
 `release/` 和 `LAser.exe` 应继续被 `.gitignore` 忽略；只把二进制作为 Release 资产上传。
 
-以下为当前工作区构建校验值（2026-12-08 15:49）：
-
-| 产物 | SHA256 |
-|---|---|
-| `LAser.exe` | `BEC8F449D1AB50C9982AA52B9C14FDBAF49D62F2D4C0367372275C8B33BC9580` |
-| `release/LAser-win64.zip` | `D14731281274DE48C784C4B030DAA8E72881CA3EFBDD82E7ABFACC4C0877905E` |
-
-`LAser.exe --selftest` 已通过；release zip 的 `.env` 三个 Key 字段均为空。
-这些二进制不进 Git，只作为 GitHub Release 资产。
+`LAser.exe --selftest` 通过后，以本次构建输出的 SHA256 为准；release zip 的
+`.env` 三个 Key 字段必须为空。这些二进制不进 Git，只作为 GitHub Release 资产。
 
 ## 6. 提交前最后一眼
 

@@ -650,7 +650,7 @@ def _real_input_paths(args: dict, ctx, portable: bool = False) -> dict:
       相对路径会按进程 cwd 找，文件明明在却报 FileNotFoundError。
     - 工具代码自己用了 `ctx.sandbox.resolve/rel`：保持 `data/...`、`output/...`
       这类虚拟相对路径，运行时由沙箱解析。这样生成工具源码/对话里不会出现
-      `F:\\LAser\\...`，别人从 GitHub 拉下来也能用。
+      程序目录的绝对路径，别人从 GitHub 拉下来也能用。
     """
     sb = getattr(ctx, "sandbox", None)
     if sb is None:
@@ -680,7 +680,7 @@ def _real_input_paths(args: dict, ctx, portable: bool = False) -> dict:
             try:
                 # 先让沙箱按 data/、output/ 解析成真实路径，再 rel 回虚拟路径。
                 # 直接 sb.rel(Path("data/x")) 会按进程 CWD 解析，生成工具拿到的
-                # 就是 F:\LAser\data\x，与沙箱根不一致。
+                # 就是程序目录下的 data\x，与沙箱根不一致。
                 return str(sb.rel(sb.resolve(value, must_exist=False)))
             except Exception:  # noqa: BLE001
                 return value

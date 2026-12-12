@@ -1,13 +1,12 @@
 """`/api/voice` 相关路由：朗读。
 
-为什么要经过后端、不让前端直连 9880：
+为什么要经过后端、不让前端直连：
 
-1. **跨域**：9880 是别人起的 FastAPI，没给本站开 CORS；
-2. **路径**：`ref_audio_path` 要传服务那侧的绝对路径，这本机路径不该出现在前端；
-3. **错误**：服务失败返回 400 + `{"message": …}`，得翻译成"下一步该怎么办"。
+1. `edge-tts` 是 Python 包，浏览器里没有现成的等价物；
+2. 合成一次要几秒，失败原因要翻译成"下一步该怎么办"；
+3. 本机缓存和后端日志不该暴露给前端。
 
-合成一次要几秒（冷启动十几秒），所以这里的超时给得很宽；前端在等的时候
-显示"合成中"，不是卡死。
+合成期间前端显示"合成中"，不是卡死。
 """
 from __future__ import annotations
 
@@ -212,25 +211,22 @@ async def asr_transcribe(request: Request):
 
 
 def _wav(data: bytes, info: dict) -> Response:
-    """音频直出（克隆是 wav，edge 是 mp3）。两个端点共用一份头，
+    """音频直出（edge 返回 mp3）。两个端点共用一份头，
     免得只改一边，前端读到的字段时有时无。"""
-    return Response(content=data, media_type=info.get("mime") or "audio/wav",
+    return Response(content=data, media_type=info.get("mime") or "audio/mpeg",
                     headers={
         "Cache-Control": "no-store",
         # 头里只放 ASCII：声线名是中文，塞进 header 会编码错误
         "X-Voice-Cached": "1" if info["cached"] else "0",
         "X-Voice-Chars": str(info["chars"]),
         "X-Voice-Truncated": "1" if info["truncated"] else "0",
-        "X-Voice-Engine": info.get("engine") or "clone",
-        # RVC 没起来时回退 clone：值只有 "clone" 或空（ASCII，能进 header）。
-        # 界面据此说一句"用了近似音色"，否则用户只会觉得"今天嗓子不对"。
-        "X-Voice-Fallback": str(info.get("fallback") or ""),
+        "X-Voice-Engine": "edge",
     })
 
 
 @router.post("/api/voice/speak")
 def voice_speak(payload: dict | None = None):
-    """正文 → wav 字节。
+    """正文 → mp3 字节。
 
     用 POST 而不是 GET：一段结论几百字，中文百分号编码后 GET 的 URL 会顶到
     几 KB，有些中间层会直接 414；POST 没有这个问题。
@@ -254,42 +250,17 @@ def voice_speak_get(text: str = "", style: str = ""):
     return _wav(data, info)
 
 
-@router.post("/api/voice/start")
-def voice_start():
-    """一键启动语音服务（在跑就什么都不做）。
-
-    返回得很快：真拉起服务要十几秒到一分钟加载模型，这里只负责"把火点着"，
-    前端拿到 202 之后自己轮询 /api/voice/status 看什么时候在线。
-    """
-    try:
-        return voice.start_service()
-    except VoiceError as e:
-        return _fail(e)
-
-
-@router.post("/api/voice/stop")
-def voice_stop():
-    """停掉 GPT-SoVITS + RVC，并让 watchdog 别再拉起。
-
-    会连 QQ 机器人的语音一起停（共用两个服务）—— 返回的 message 里写明，
-    界面原样显示就行。
-    """
-    return voice.stop_service()
-
-
 @router.post("/api/voice/settings")
 def voice_settings(payload: dict | None = None):
-    """保存语音设置。字段缺省 = 这次不改（只切开关不该抹掉服务地址）。"""
+    """保存语音设置。字段缺省 = 这次不改。"""
     body = payload or {}
     try:
         apply_voice_settings(
             enabled=None if body.get("enabled") is None else as_bool(body.get("enabled")),
-            service=None if body.get("service") is None else str(body.get("service")),
             style=None if body.get("style") is None else str(body.get("style")),
             auto=None if body.get("auto") is None else as_bool(body.get("auto")),
             max_chars=None if body.get("max_chars") is None
             else int(body.get("max_chars")),
-            speed=None if body.get("speed") is None else float(body.get("speed")),
             volume=None if body.get("volume") is None else int(body.get("volume")),
             retry=None if body.get("retry") is None else int(body.get("retry")),
         )

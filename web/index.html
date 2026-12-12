@@ -3919,7 +3919,7 @@ body.ws-resizing{cursor:col-resize;user-select:none}
     <div class="set-hd">
       <h3>设置<button class="doc-link" id="setDocLink" type="button">使用文档</button></h3>
       <p>保存后立即生效，不用重启。Key 只写在本机的 .env 文件里，不会上传。</p>
-      <!-- 12 个分组之后，找"语音克隆"要翻三屏；给个过滤框，按组名或组内文字筛 -->
+      <!-- 12 个分组之后，找"语音"要翻三屏；给个过滤框，按组名或组内文字筛 -->
       <div class="set-filter">
         <input id="setFilter" type="search" autocomplete="off"
                placeholder="找设置项：模型 / 语音 / 读区 / 主题…">
@@ -4235,7 +4235,7 @@ body.ws-resizing{cursor:col-resize;user-select:none}
           </div>
         </section>
 
-        <!-- ── 语音：把回复念出来（本机的 GPT-SoVITS 克隆服务，QQ 机器人那套） ── -->
+        <!-- ── 语音：把回复念出来（Microsoft Edge 在线语音，需要联网） ── -->
         <section class="pane" data-pane="voice">
           <div class="field">
             <label>朗读</label>
@@ -4266,15 +4266,6 @@ body.ws-resizing{cursor:col-resize;user-select:none}
           </div>
 
           <div class="field">
-            <label>语速 <b id="sVoiceSpeedVal" style="font-weight:400;color:var(--ds-ink-3)">跟随配置</b></label>
-            <div class="vrow">
-              <input id="sVoiceSpeed" type="range" min="0.5" max="1.5" step="0.05" value="0.85">
-              <button id="sVoiceSpeedFollow" class="vbtn" type="button" title="恢复成语音服务配置里的语速">跟随配置</button>
-            </div>
-            
-          </div>
-
-          <div class="field">
             <label>音量 <b id="sVoiceVolVal" style="font-weight:400;color:var(--ds-ink-3)">100%</b></label>
             <input id="sVoiceVol" type="range" min="0" max="100" step="5" value="100">
             
@@ -4292,16 +4283,6 @@ body.ws-resizing{cursor:col-resize;user-select:none}
               <button type="button" data-vretry="0">不重试</button>
               <button type="button" data-vretry="1" class="on">重试 1 次</button>
               <button type="button" data-vretry="2">重试 2 次</button>
-            </div>
-            
-          </div>
-
-          <div class="field">
-            <label>服务地址</label>
-            <div class="vrow wrap">
-              <input id="sVoiceUrl" type="text" spellcheck="false" placeholder="http://127.0.0.1:9880">
-              <button id="sVoiceStart" class="vbtn" type="button" title="同时拉起 GPT-SoVITS 和 RVC 换音色服务">启动 GPT+RVC</button>
-              <button id="sVoiceStop" class="vbtn" type="button" title="停掉两个语音服务，释放显存">停用</button>
             </div>
             
           </div>
@@ -5063,8 +5044,8 @@ body.ws-resizing{cursor:col-resize;user-select:none}
         </section>
 
         <section id="doc-sec-voice"><h4>语音</h4>
-          <p><b>作用</b>：把回复交给本机的语音克隆服务念出来（回复动作条的「朗读」，或开自动念）。</p>
-          <p><b>配置</b>：默认指向本机 GPT-SoVITS（<code>127.0.0.1:9880</code>）；声线清单<b>直接读机器人自己的配置</b>，LAser 不另存一份。装了 edge-tts 会多出 5 条在线音色（要联网）。</p>
+          <p><b>作用</b>：把回复交给 Microsoft Edge 在线语音念出来（回复动作条的「朗读」，或开自动念）。</p>
+          <p><b>配置</b>：需要联网，并安装 <code>edge-tts</code>；预置 5 条中文/英文音色，调试区还能填任意在线音色 ID。</p>
           <p><b>自定义</b>：语速留 0 = 跟随服务配置（别一上来填 1，会连音色一起改）；音量只影响本机播放。服务没起时按钮会说明怎么启动，不是干等。</p>
         </section>
 
@@ -5324,11 +5305,8 @@ const state = { runId:null, steps:[], notices:[], expanded:new Set(), artifacts:
   // 跨支线跳转的动效开关（设置 → 动效）。boot 时从 /api/status 同步一次。
   fx:{ scroll:true, overshoot:true },
   // 朗读：{enabled, online, style, auto, max_chars, styles[]}。boot 时问一次
-  // /api/voice/status；服务是随时可能被启停的，所以点「朗读」前还会再问。
-  voice:{ enabled:true, online:false, rvc_url:"", rvc_online:false,
-          style:"", auto:false, max_chars:300, styles:[] },
-  // 跑着的时候排队的那一句（只有一句：再多就是"帮我记 todo"，不是这个功能）
-  queue:"",
+  // /api/voice/status；点「朗读」前还会再问，确认在线声线是否可用。
+  voice:{ enabled:true, online:false, style:"", auto:false, max_chars:300, styles:[] },
   // 草稿里的附件：键和文字草稿一样（会话 id / "__new__"）。
   // 切走再切回来，文件和那段没写完的话都还在，对得上。
   draftFiles: new Map(),
@@ -5613,7 +5591,7 @@ function turnActsHtml(nodeId, isTip){
     <button class="ta" type="button" data-branch="${id}"
             title="从这一轮开一条新分支：下一句话接在它下面，现在这条留着不动">${ICON_BRANCH}分支</button>
     <button class="ta speak" type="button" data-speak="${id}"
-            title="用本机的语音克隆把这段念出来（GPT-SoVITS，声线在「设置 → 语音」里选）">${ICON_SPEAK}朗读</button>
+            title="用 Edge 在线语音把这段念出来（声线在「设置 → 语音」里选）">${ICON_SPEAK}朗读</button>
     ${isTip ? `<button class="ta undo" type="button" data-rollback="${id}"
             title="回退：撤回这一轮。退掉的那轮会变成旁支，随时能从分支树点回来">${ICON_UNDO}回退</button>` : ""}
   </div>`;
@@ -7744,7 +7722,7 @@ async function boot(tries){
     // 定时任务是"到点才变"的，但倒计时每秒都在变；60 秒刷一次足够，
     // 而且只在程序开着的时候有用 —— 文案里已经写明这件事（见定时面板）。
     if(!state.schedTimer){ state.schedTimer = setInterval(loadSchedMini, 60000); }
-    // 语音状态（开关/服务在不在/声线清单）独立探一次：它要连 9880，
+    // 语音状态（开关/edge-tts 在不在/声线清单）独立探一次，
     // 不该拖慢上面两栏的渲染，所以放着不管结果就行
     loadVoiceStatus().catch(()=>{});
     // 上次聊到哪一段，打开就接着哪一段 —— 不该是一片空白等人去左侧翻。
@@ -11688,7 +11666,7 @@ function hasNativePicker(){
 function wsRow(kind, value, idx, canDel){
   const isRead = kind === "read";
   const tag = `${isRead ? "读" : "写"}${idx}`;
-  const ph = isRead ? "例如 D:/我的数据" : "例如 F:/LAser/workspace/output";
+  const ph = isRead ? "例如 D:/我的数据" : "例如 D:/我的输出";
   return `<div class="ws-row" data-kind="${kind}">
     <span class="ws-tag ${isRead ? "ro" : "rw"}" title="${isRead ? "只读" : "可写"}">${tag}</span>
     <input class="ws-input" value="${esc(value)}" placeholder="${ph}" spellcheck="false">
@@ -14208,12 +14186,12 @@ function syncSplashPane(){
     stat.className = "vstat " + cls;
     stat.textContent = text;
   }
-  // 旁白素材有没有合成过：没合成时要说清去跑哪个脚本，否则用户只会觉得"没声音"
+  // 旁白素材是否随包提供：缺失时说明开场只有画面
   const audioNote = $("#sSpAudio");
   if(audioNote){
     audioNote.textContent = spState.audio
-      ? `英文旁白 ${spState.audio} 段已就绪 · 改声线或改台词后跑 scripts/make_splash_audio.py --lang en 重合成`
-      : "旁白素材还没合成：跑 scripts/make_splash_audio.py --lang en 生成，否则开场只有画面没有声音";
+      ? `英文旁白 ${spState.audio} 段已就绪`
+      : "旁白素材缺失：发布包应自带 web/splash/audio/en";
   }
 }
 
@@ -14259,7 +14237,7 @@ document.addEventListener("click", ev=>{
   }
   const t = ev.target.closest("[data-sptheme]");
   if(t){ spState.theme = t.dataset.sptheme; paintSeg("sSpTheme", "sptheme", spState.theme); return; }
-  // 朗读：失败重试三档 / "跟随配置"（把语速交还给语音服务那份参数）
+  // 朗读：失败重试三档
   const evoice = ev.target.closest("[data-edgevoice]");
   if(evoice){
     ev.preventDefault();
@@ -14275,12 +14253,6 @@ document.addEventListener("click", ev=>{
     });
     return;
   }
-  if(ev.target.closest("#sVoiceSpeedFollow")){
-    voiceSpeedFollow = true;
-    const base = Number(state.voice && state.voice.style_speed || 0.85);
-    if($("#sVoiceSpeed")){ $("#sVoiceSpeed").value = base; }
-    paintVoiceSpeedLabel();
-  }
 });
 
 document.addEventListener("input", ev=>{
@@ -14289,11 +14261,6 @@ document.addEventListener("input", ev=>{
   }
   if(ev.target && ev.target.id === "sSpVol"){
     $("#sSpVolVal").textContent = ev.target.value + "%";
-  }
-  // 动过滑杆就是"不再跟随"：不这样的话，拖完保存又被 0 覆盖回去（看着像没生效）
-  if(ev.target && ev.target.id === "sVoiceSpeed"){
-    voiceSpeedFollow = false;
-    paintVoiceSpeedLabel();
   }
   if(ev.target && ev.target.id === "sVoiceVol"){
     $("#sVoiceVolVal").textContent = ev.target.value + "%";
@@ -14322,12 +14289,11 @@ async function loadSplashPane(seq){
 /* ---------- 设置 → 语音 ----------
    声线清单和"服务在不在"都由后端探（`/api/voice/status`）：配置里 engine=edge
    的声线（要靠微软在线合成）本程序用不了，得在这里说明白，别让人选了才发现。 */
-const VOICE_SAMPLE = "你好，我是 LAser。这段话是用本机的语音克隆念出来的，声线就在左边那个下拉里换。";
+const VOICE_SAMPLE = "你好，我是 LAser。这段话是用 Edge 在线语音念出来的，声线就在左边那个下拉里换。";
 
 /* 语速的"跟随配置"是个**状态**，不是滑杆上的一个刻度：
    滑杆最小 0.5，而 0 表示"用服务配置里的值"。所以单独记一个布尔 ——
    否则打开设置随手点保存，就会把"跟随"悄悄改成 0.85 写进 .env。 */
-let voiceSpeedFollow = true;
 let voiceRetry = 1;
 
 function syncVoicePane(){
@@ -14337,7 +14303,6 @@ function syncVoicePane(){
   on.checked = v.enabled !== false;
   if($("#sVoiceAuto")){ $("#sVoiceAuto").checked = v.auto === true; }
   if($("#sVoiceChars")){ $("#sVoiceChars").value = v.max_chars || 300; }
-  if($("#sVoiceUrl")){ $("#sVoiceUrl").value = v.service || ""; }
   if($("#sVoiceVol")){
     const vol = v.volume == null ? 100 : Number(v.volume);
     $("#sVoiceVol").value = vol;
@@ -14348,41 +14313,24 @@ function syncVoicePane(){
     b.classList.toggle("on", Number(b.dataset.vretry) === voiceRetry);
   });
 
-  // 语速：0 = 跟随配置。滑杆显示的仍是"实际生效的那个数"，但标签要说清是跟随
-  const vs = Number(v.speed || 0);
-  const base = Number(v.style_speed || 0.85);
-  voiceSpeedFollow = !(vs > 0);
-  if($("#sVoiceSpeed")){ $("#sVoiceSpeed").value = vs > 0 ? vs : base; }
-  if($("#sVoiceSpeedBase")){ $("#sVoiceSpeedBase").textContent = base.toFixed(2).replace(/0$/, ""); }
-  paintVoiceSpeedLabel();
-
   const sel = $("#sVoiceStyle");
   const all = v.styles || [];
   const usable = all.filter(x=>x.usable);
   if(sel){
     sel.innerHTML = usable.length
-      ? usable.map(x=>`<option value="${esc(x.name)}">${esc(x.name)}${x.source === "refs" ? "（refs）" : ""}</option>`).join("")
+      ? usable.map(x=>`<option value="${esc(x.name)}">${esc(x.name)}</option>`).join("")
       : '<option value="">没有可用声线</option>';
     sel.value = v.style && usable.some(x=>x.name === v.style) ? v.style : (usable[0] ? usable[0].name : "");
     sel.disabled = !usable.length;
   }
-  // 这里原来有一行声线可用情况的说明（里面还带着参考音频的绝对路径和内部原因）。
-  // 用户 13:26 要求删掉：那串东西摆在设置页只会让人以为程序坏了；
-  // 不可用的声线本来就不会出现在下拉框里，选不到就是选不到。
-  // 真正需要报警的情况由下面的 #sVoiceStat 统一说（关着 / 没配置 / 没有可用声线）。
 
   const stat = $("#sVoiceStat");
   if(stat){
     let cls = "", text = "";
     if(!v.enabled){ text = "朗读关着"; }
-    else if(!v.config_ok){ cls = "bad"; text = "没找到声线配置"; }
-    else if(!usable.length){ cls = "bad"; text = "没有可用声线"; }
-    else if(v.online){ cls = "ok"; text = `语音服务在线 · ${usable.length} 条声线可用`; }
-    else if(v.edge && v.edge.available){
-      // 克隆服务没起也不等于"不能念"：edge 那条链路照样能出声，得说清楚
-      text = "本机克隆服务没在跑 · edge 在线声线仍可用（只是要联网）";
-    }
-    else { text = "语音服务没在跑（点「启动服务」把它叫起来）"; }
+    else if(!v.online){ cls = "bad"; text = "没装 edge-tts，在线朗读用不了"; }
+    else if(!usable.length){ cls = "bad"; text = "没有可用的在线声线"; }
+    else { cls = "ok"; text = `Edge 在线语音 · ${usable.length} 条声线可用`; }
     stat.className = "vstat " + cls;
     stat.textContent = text;
   }
@@ -14402,87 +14350,8 @@ function syncVoicePane(){
     test.disabled = !usable.length;
   }
 
-  // 「启动 GPT+RVC」：只负责点火，之后轮询状态 —— 加载模型要十几秒到一分钟，
-  // 让请求挂在那儿等只会让人以为界面卡死。
-  const start = $("#sVoiceStart");
-  if(start){
-    start.onclick = async ()=>{
-      start.disabled = true;
-      sMsg("正在拉起 GPT-SoVITS 和 RVC…");
-      try{
-        const r = await fetch("/api/voice/start", {method:"POST"});
-        const d = await r.json();
-        if(!r.ok){
-          sMsg(d.hint ? (d.message || "启动失败") + "：" + d.hint : (d.message || "启动失败"), "err");
-          return;
-        }
-        sMsg(d.message || "已请求启动", "ok");
-        let tries = 30;
-        const tick = async ()=>{
-          tries -= 1;
-          await loadVoiceStatus().catch(()=>{});
-          // 两个都起来才算完；没配 RVC（rvc_url 空）时只看 GPT。
-          const allUp = state.voice.online
-            && (!state.voice.rvc_url || state.voice.rvc_online);
-          if(allUp || tries <= 0){ start.disabled = false; return; }
-          setTimeout(tick, 3000);
-        };
-        setTimeout(tick, 3000);
-      }catch(e){
-        sMsg("启动失败：" + e.message, "err");
-      }finally{
-        start.disabled = false;
-      }
-    };
-    start.disabled = !(v.launcher || v.rvc_launcher);
-    start.title = start.disabled
-      ? "没找到 tts\\启动语音服务.bat 或 启动RVC服务.bat"
-      : "同时拉起 GPT-SoVITS（9880）和 RVC（9885）";
-  }
-
-  // 「停用」：会连 QQ 机器人的语音一起停，点之前先问一句。
-  const stop = $("#sVoiceStop");
-  if(stop){
-    stop.onclick = async ()=>{
-      const ok = await askConfirm({
-        title: "停用语音服务？",
-        body: "会停掉 GPT-SoVITS（9880）和 RVC（9885），把显存让出来。",
-        note: "QQ 机器人的语音也会一起停；下次启动机器人会自动恢复。",
-        ok: "停用", danger: true,
-      });
-      if(!ok){ return; }
-      stop.disabled = true;
-      sMsg("正在停用语音服务…");
-      try{
-        const r = await fetch("/api/voice/stop", {method:"POST"});
-        const d = await r.json();
-        if(!r.ok){ sMsg(d.message || "停用失败", "err"); return; }
-        sMsg(d.message || "已停用", "ok");
-        await loadVoiceStatus().catch(()=>{});
-      }catch(e){
-        sMsg("停用失败：" + e.message, "err");
-      }finally{
-        stop.disabled = false;
-      }
-    };
-    stop.disabled = !(v.online || v.rvc_online);
-    stop.title = stop.disabled ? "两个服务都没在跑" : "停掉 GPT-SoVITS 和 RVC";
-  }
-
   // edge 调试区跟着一起刷新（声线表里新增/删掉「自定义」时要重画）
   syncEdgePane();
-}
-
-function paintVoiceSpeedLabel(){
-  const el = $("#sVoiceSpeedVal");
-  if(!el){ return; }
-  const input = $("#sVoiceSpeed");
-  const base = Number(state.voice && state.voice.style_speed || 0.85);
-  if(voiceSpeedFollow){
-    el.textContent = `跟随配置（${base.toFixed(2).replace(/0$/, "")}×）`;
-  }else if(input){
-    el.textContent = Number(input.value).toFixed(2).replace(/0$/, "") + "×";
-  }
 }
 
 async function saveVoicePane(){
@@ -14495,9 +14364,6 @@ async function saveVoicePane(){
       auto: $("#sVoiceAuto").checked,
       style: $("#sVoiceStyle").value,
       max_chars: Number($("#sVoiceChars").value) || 300,
-      service: $("#sVoiceUrl").value.trim(),
-      // 0 = 跟随语音服务配置里的语速（见 voiceSpeedFollow）
-      speed: voiceSpeedFollow ? 0 : Number($("#sVoiceSpeed").value),
       volume: Number($("#sVoiceVol").value),
       retry: voiceRetry
     })
@@ -14512,9 +14378,9 @@ async function saveVoicePane(){
 }
 
 /* ---------- 设置 → 语音 → Edge 调试 ----------
-   edge 跟本机克隆是两条完全不同的链路：不占显存、要联网、参数是 voice/rate/pitch/volume。
+   edge 是在线链路：不占显存、要联网，参数是 voice/rate/pitch/volume。
    调试区就该把这四个参数摊开——填错了当场报，点一下就能听见，不用改 .env 再重启。 */
-function edgeOf(){
+function edgeOf(){ /* edge 调试区状态 */
   return (state.voice && state.voice.edge) || {};
 }
 
@@ -18350,8 +18216,8 @@ boot().then(()=>{
 });
 
   /* ---------- 朗读：把这一轮念出来 ----------
-     声音来自本机的 GPT-SoVITS 克隆服务（就是 QQ 机器人那套，127.0.0.1:9880），
-     由后端代理：前端不碰参考音频路径，也不用管跨域。
+     声音来自 Microsoft Edge 在线语音（edge-tts），由后端代理：
+     前端不碰 voice ID 与缓存路径，也不用管跨域。
 
      为什么按钮要分"合成中/停止"两态：合成一句要几秒，冷启动十几秒 ——
      点下去没反应的话，用户只会以为按钮坏了。
@@ -18435,7 +18301,7 @@ boot().then(()=>{
     voice.node = node;
     setVoiceBusy(btn, true);
     const who = style ? `「${style}」` : "";
-    voicePill("busy", `正在合成${who}… 首次调用要加载模型，可能要十几秒`);
+    voicePill("busy", `正在合成${who}… 需要联网，可能要几秒`);
     try{
       const r = await fetch("/api/voice/speak", {
         method:"POST", headers:{"Content-Type":"application/json"},
@@ -18468,12 +18334,7 @@ boot().then(()=>{
         });
       }
       const truncated = r.headers.get("X-Voice-Truncated") === "1";
-      // RVC 声线在换色服务没起来时会回退近似音色；不说一句用户只会觉得
-      // "今天嗓子不对"，根本想不到是 9885 没开。
-      const fallback = r.headers.get("X-Voice-Fallback") || "";
-      const note = truncated
-        ? "（只念了前 " + state.voice.max_chars + " 字）"
-        : (fallback === "clone" ? "（RVC 服务没起来，用了近似音色）" : "");
+      const note = truncated ? "（只念了前 " + state.voice.max_chars + " 字）" : "";
       voicePill("playing", `正在朗读${who}${note}`);
     }catch(e){
       if(my !== voice.seq){ return; }

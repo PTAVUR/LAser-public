@@ -62,7 +62,7 @@
 需要有 `/transcribe`（本仓库的 Sub-LAser 已补），其 Python 环境需要 `librosa`：
 
 ```powershell
-F:\sub-LAser\Sub-LAser\.venv\Scripts\python.exe -m pip install librosa
+<Sub-LAser>\.venv\Scripts\python.exe -m pip install librosa
 ```
 
 没有连接电脑、没装本地小模型、或服务没就绪时，按钮直接隐藏。文字输入、
@@ -74,8 +74,8 @@ F:\sub-LAser\Sub-LAser\.venv\Scripts\python.exe -m pip install librosa
 需要本机 Android SDK（`local.properties` 里的 `sdk.dir`）与 JDK 17+。
 
 ```powershell
-cd F:\LAser\mobile\android
-$env:JAVA_HOME = "E:\Android\AndroidStudio\jbr"
+cd mobile\android
+$env:JAVA_HOME = "<Android Studio>\jbr"
 .\gradlew.bat assembleDebug
 # 产物：app\build\outputs\apk\debug\app-debug.apk
 ```

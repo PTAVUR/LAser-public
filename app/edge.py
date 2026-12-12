@@ -2,10 +2,10 @@
 
 为什么单开一个模块，而不是塞进 `voice.py`：
 
-- 它跟本机 GPT-SoVITS **完全是两回事**：不占显存、要联网、返回 mp3 而不是 wav、
-  失败原因是"被墙 / 参数非法 / 这个音色不存在"，跟"参考音频不合格"不是一类；
+- 它是在线链路：不占显存、要联网、返回 mp3；
+  失败原因是"被墙 / 参数非法 / 这个音色不存在"，和本地文件、显存无关；
 - 调试时要看的是**真实请求参数**（voice / rate / pitch / volume）和耗时，
-  把这份记账放在 `voice.py` 里会把那个已经不短的文件再撑大。
+  把这份记账放在 `voice.py` 里会把那个文件撑大。
 
 对外只暴露四件事：`available()`、`styles()`（给声线下拉用）、`synth()`、
 `last()`（最近一次合成的调试信息）。参数由 `app/config.py` 的 `voice_edge_*`
@@ -94,8 +94,8 @@ def normalize(rate: str = "", pitch: str = "", volume: str = "",
               voice: str = "", *, fallback_voice: str = "") -> dict:
     """把三组参数规范成微软认的写法；`voice` 空就用 fallback（再空用默认）。
 
-    对外公开是因为 `voice.py` 解析机器人配置里 `engine: edge` 的声线时要用同一套
-    规则 —— 两边各写一遍迟早不一致（`+4%` / `4%` / `4` 都得认）。
+    对外公开是因为设置页和合成接口都要用同一套规则 ——
+    两边各写一遍迟早不一致（`+4%` / `4%` / `4` 都得认）。
     """
     return {
         "voice": _voice_id(voice) or fallback_voice or DEFAULT_VOICE,
@@ -127,7 +127,7 @@ def overrides() -> dict:
 
 
 def styles() -> list[dict]:
-    """给 `voice.styles()` 追加的 edge 声线。
+    """给设置页和 `voice.status()` 用的 edge 声线表。
 
     每条都带**算好之后的**参数（预置 + 调试覆盖），这样合成时不用再想一遍
     "到底用哪个值"，调试区改了立刻生效。
@@ -141,8 +141,6 @@ def styles() -> list[dict]:
             entry = {
                 "name": name, "engine": "edge", "usable": True, "problem": "",
                 "source": "edge",
-                "ref": "", "ref_name": "", "prompt_text": "", "prompt_lang": "",
-                "infer": {}, "sovits": "", "gpt": "",
                 "voice": base["voice"],
                 "rate": _pct(ov["rate"], base["rate"]),
                 "pitch": _hz(ov["pitch"], base["pitch"]),
@@ -162,8 +160,6 @@ def styles() -> list[dict]:
             out.append({
                 "name": "自定义", "engine": "edge", "usable": True, "problem": "",
                 "source": "edge",
-                "ref": "", "ref_name": "", "prompt_text": "", "prompt_lang": "",
-                "infer": {}, "sovits": "", "gpt": "",
                 "voice": voice_id,
                 "rate": _pct(ov["rate"], "+0%"),
                 "pitch": _hz(ov["pitch"], "+0Hz"),

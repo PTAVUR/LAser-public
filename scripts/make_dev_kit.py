@@ -347,7 +347,7 @@ def build(with_route: bool = True) -> int:
         src = ROOT / d
         if not src.is_dir():
             continue
-        # 第三方真人语音/克隆参考音频不随源码包分发（授权不明确）。
+        # 第三方真人语音不随源码包分发（授权不明确）。
         skip = ("splash/audio",) if d == "web" else ()
         n = copy_tree(src, DIST / d, skip_rel=skip)
         total += n
