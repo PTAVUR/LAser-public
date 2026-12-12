@@ -164,6 +164,28 @@ def _load_key(path: Path):
     return serialization.load_pem_private_key(path.read_bytes(), password=None)
 
 
+def _tighten_private_acl(path: Path) -> None:
+    """Windows 上尽量把私钥 ACL 收紧到当前用户 + SYSTEM。
+
+    POSIX 的 chmod 600 在 NTFS 上不等价；如果不处理，同机其他用户可能读到
+    CA/leaf 私钥。icacls 失败时保持原状（不能因为权限加固失败就让 TLS 起不来）。
+    """
+    if os.name != "nt":
+        return
+    user = (os.getenv("USERNAME") or "").strip()
+    if not user:
+        return
+    try:
+        import subprocess
+
+        subprocess.run(
+            ["icacls", str(path), "/inheritance:r", "/grant:r", f"{user}:F"],
+            check=False, capture_output=True, timeout=10,
+        )
+    except Exception:  # noqa: BLE001 —— 加固是加分项，失败不影响 TLS 本身
+        pass
+
+
 def _write_private(path: Path, data: bytes) -> None:
     """先写临时文件再替换；Windows 上 os.replace 是原子的。"""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -179,6 +201,8 @@ def _write_private(path: Path, data: bytes) -> None:
         os.chmod(path, 0o600)
     except OSError:
         pass
+    if path.suffix.lower() == ".key":
+        _tighten_private_acl(path)
 
 
 def _valid_ca(cert, key, now: datetime) -> bool:

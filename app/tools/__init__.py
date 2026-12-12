@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 from ..registry import ToolRegistry
-from . import ask, chart, code, export, fs, pptx, report, shell, spawn, stats, web
+from . import (ask, chart, code, export, fs, opendesign, report,
+               shell, spawn, stats, web)
+# 保留静态导入：PPT 由隐藏技能注册，但 PyInstaller 需要看到这个模块才会打包。
+from . import pptx  # noqa: F401
 
 # 基础工具：不依赖外部程序，任何场景都在。技能（skills/ 下各目录）在
 # app/skills.py 里另外加载，见 build_registry 的说明。
-BASE_MODULES = (fs, stats, chart, report, export, pptx, code, web, spawn, ask, shell)
+BASE_MODULES = (fs, stats, chart, report, export, code, web, spawn, ask,
+                shell, opendesign)
 
 
 def build_registry() -> ToolRegistry:

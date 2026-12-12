@@ -150,6 +150,9 @@ class ToolContext:
     web_urls: list[str] = field(default_factory=list)
     # 配置（搜索后端需要读 provider / key），由执行器注入
     cfg: Any = None
+    # 主模型句柄：少数需要“二次生成”的工具（如 PPT 详细化）用它再问一轮；
+    # 普通工具不依赖它，测试/离线构造 ctx 时保持 None。
+    llm: Any = None
     # 远程运行且没有写入租约时为 False：write_file 这类直接落盘工具必须拒绝。
     allow_write: bool = True
     # 这次运行是否来自远程会话：写工具调用前要动态查租约，不能只信布尔快照。
@@ -259,6 +262,9 @@ class Tool:
     # 会往磁盘落文件的工具。远程运行没有写入租约时，`ToolRegistry.call`
     # 统一在这里拒绝，不依赖每个工具自己记得检查 `ctx.allow_write`。
     write: bool = False
+    # 只能在电脑本机运行：远程会话即使有写入租约也不能触发（命令执行、
+    # 启动本机程序、写 skills/ 等高风险能力）。
+    local_only: bool = False
 
 
 _FILE_REF_KEYS = {
@@ -295,6 +301,49 @@ def _resolve_file_refs(args: dict[str, Any], ctx: ToolContext,
     return out
 
 
+# 模型常见的参数别名。只在“旧名不是该工具字段、新名是字段”时替换，
+# 避免把 edit_pptx 的 output（真实字段）误当成 path。
+_ARG_ALIASES = (
+    # 先试 filename 是字段的情况（create_pptx / export_*），否则 file/path/output
+    # 会被改成并不存在的 path，模型写的文件名被静默丢掉。
+    ("file", "filename"),
+    ("path", "filename"),
+    ("output", "filename"),
+    ("file", "path"),
+    ("filename", "path"),
+    ("output", "path"),
+    ("from_step", "source"),
+    ("source", "from_step"),
+    ("sheet_name", "sheet"),
+    ("sheet", "sheet_name"),
+)
+
+# 导出工具的“格式”不是一个叫 docx/xlsx 的字段，而是 `format: Literal[...]`。
+# 模型常写成 {"word": true} / {"excel": true}；按字段名别名校准永远命中不了。
+_VALUE_ALIASES = {
+    "word": "docx", "docx": "docx",
+    "excel": "xlsx", "xlsx": "xlsx",
+    "ppt": "pptx", "pptx": "pptx",
+    "pdf": "pdf", "csv": "csv",
+}
+
+
+def _apply_arg_aliases(tool: Any, args: dict[str, Any]) -> dict[str, Any]:
+    fields = set(getattr(tool.args_model, "model_fields", {}) or {})
+    out = dict(args or {})
+    for old, new in _ARG_ALIASES:
+        if old in out and old not in fields and new in fields and new not in out:
+            out[new] = out.pop(old)
+    # 值为 True 的 word/excel/ppt 之类的写法 → 填 format。
+    if "format" in fields and not str(out.get("format") or "").strip():
+        for key in list(out):
+            if key in _VALUE_ALIASES and out.get(key):
+                out["format"] = _VALUE_ALIASES[key]
+                out.pop(key, None)
+                break
+    return out
+
+
 class ToolRegistry:
     def __init__(self) -> None:
         self._tools: dict[str, Tool] = {}
@@ -309,11 +358,13 @@ class ToolRegistry:
         `compact=True` 只常驻一个很短的技能索引，再按任务加载 1~2 个技能的完整
         规则。这样普通数据任务不必为 kb/convert/teach 的几千字规则付 token。
         """
-        enabled = [s for s in self.skills
+        visible = [s for s in self.skills
+                   if not getattr(s, "hidden", False)]
+        enabled = [s for s in visible
                    if getattr(s, "enabled", False)
                    and getattr(s, "available", False)]
         off: list[str] = []
-        for s in self.skills:
+        for s in visible:
             if s in enabled:
                 continue
             why = "已停用" if not getattr(s, "enabled", False) \
@@ -397,6 +448,11 @@ class ToolRegistry:
     def is_network(self, name: str) -> bool:
         tool = self._tools.get(name)
         return bool(tool and tool.network)
+
+    def is_local_only(self, name: str) -> bool:
+        """远程会话是否不能用（命令执行/本机程序/插件代理等）。"""
+        tool = self._tools.get(name)
+        return bool(tool and tool.local_only)
 
     def is_interactive(self, name: str) -> bool:
         """这一步会不会停下来等用户点确认（并行调度器据此把它排除）。"""
@@ -519,8 +575,19 @@ class ToolRegistry:
         result = self._call_impl(name, args, ctx)
         if ledger is not None:
             ledger.after(name, args, result)
+        # 未识别参数不阻断执行，但必须在结果里说明，避免“写了一个字段却没生效”。
+        tool = self._tools.get(name)
+        if tool is not None and result.ok:
+            applied = _apply_arg_aliases(tool, args)
+            unknown = [k for k in applied
+                       if k not in getattr(tool.args_model, "model_fields", {})]
+            if unknown:
+                note = "已忽略未识别参数：" + "、".join(sorted(unknown))
+                try:
+                    result.notes = [*list(result.notes or []), note]
+                except Exception:  # noqa: BLE001
+                    pass
         return result
-
     def _call_impl(self, name: str, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         tool = self._tools.get(name)
         if tool is None:
@@ -528,6 +595,12 @@ class ToolRegistry:
                 ok=False,
                 error_code="UNKNOWN_TOOL",
                 error=f"没有名为 {name} 的工具。可用工具：{', '.join(self.names())}",
+            )
+        args = _apply_arg_aliases(tool, args)
+        if tool.local_only and bool(getattr(ctx, "remote", False)):
+            return ToolResult(
+                ok=False, error_code="LOCAL_ONLY",
+                error=f"{name} 只能在电脑本机运行，远程会话不能触发。",
             )
         # 写权限的最后一道门：不管工具自己有没有检查，远程无租约时统一拒绝。
         if tool.write:

@@ -23,14 +23,23 @@ import random
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))      # 脚本在 scripts/ 下，直接跑要能 import app.*
-RUNS = ROOT / "workspace" / "runs"
-DATA = ROOT / "workspace" / "data"
+# 基准测试不写用户 workspace：run/output/cache 全进临时目录。
+BENCH_ROOT = Path(tempfile.mkdtemp(prefix="laser_bench_"))
+RUNS = BENCH_ROOT / "runs"
+BENCH_OUT = BENCH_ROOT / "output"
+BENCH_CACHE = BENCH_ROOT / "preview_cache"
+for _d in (RUNS, BENCH_OUT, BENCH_CACHE):
+    _d.mkdir(parents=True, exist_ok=True)
+# 基准数据只放临时目录：以前写 workspace/data 并复制/删除 region_*.csv，
+# 用户本来就有同名文件时会被 --clean 一起删掉（真实数据丢失）。
+DATA = BENCH_ROOT / "data"
 
 TOOL_TASK = "分别统计 data/bench_1.csv 到 data/bench_6.csv 这六个文件各有多少行"
 DELEGATE_TASK = "分别分析 data/region_a.csv、data/region_b.csv、data/region_c.csv 三个数据集，各给一份小结"
@@ -53,21 +62,26 @@ def gen_data(rows: int = 400_000, files: int = 6) -> None:
                             random.choice(["华东", "华北", "华南", "西南"]),
                             random.randint(1, 50), round(random.uniform(10, 500), 2)])
         print(f"  生成 {p.name}  {p.stat().st_size / 1e6:.1f} MB")
-    # 子智能体场景：三份小数据就够（它慢在模型，不在读表）
-    src = DATA / "sales.csv"
-    if src.exists():
-        for tag in "abc":
-            dst = DATA / f"region_{tag}.csv"
-            if not dst.exists():
-                shutil.copy(src, dst)
+    # 子智能体场景：三份小数据就够（它慢在模型，不在读表）。
+    # 自己造，不复制/不碰用户的 workspace/data/sales.csv。
+    for tag in "abc":
+        dst = DATA / f"region_{tag}.csv"
+        if dst.exists():
+            continue
+        with dst.open("w", newline="", encoding="utf-8") as f:
+            import csv as _csv
+            w = _csv.writer(f)
+            w.writerow(["订单号", "品类", "区域", "销量", "单价"])
+            for n in range(400):
+                w.writerow([f"R{tag}-{n}", random.choice(["配件", "耗材", "主机", "外设"]),
+                            f"区域{tag}", random.randint(1, 50),
+                            round(random.uniform(10, 500), 2)])
 
 
 def clean(rows: int = 400_000) -> None:
-    for i in range(1, 7):
-        (DATA / f"bench_{i}.csv").unlink(missing_ok=True)
-    for tag in "abc":
-        (DATA / f"region_{tag}.csv").unlink(missing_ok=True)
-    print("  测试数据已清理")
+    # 只删本次临时目录（BENCH_ROOT 是 mkdtemp 造的），绝不碰 workspace/data。
+    shutil.rmtree(BENCH_ROOT, ignore_errors=True)
+    print("  测试数据已清理（临时目录）")
 
 
 def _new_run(before: set[str], t0: float) -> Path | None:
@@ -117,7 +131,11 @@ def parse_trace(run_dir: Path) -> dict:
 
 
 def run_once(task: str, env_extra: dict[str, str]) -> dict:
-    env = {**os.environ, "PYTHONIOENCODING": "utf-8", **env_extra}
+    env = {**os.environ, "PYTHONIOENCODING": "utf-8",
+           "RUNS_DIR": str(RUNS), "WRITE_DIR": str(BENCH_OUT),
+           "READ_DIR": str(DATA), "READ_DIRS": str(DATA),
+           "WRITE_DIRS": str(BENCH_OUT),
+           "PREVIEW_CACHE_DIR": str(BENCH_CACHE), **env_extra}
     before = {p.name for p in RUNS.glob("*") if p.is_dir()}
     t0 = time.time()
     proc = subprocess.run([sys.executable, "-m", "app.cli", task], cwd=str(ROOT), env=env,
@@ -151,7 +169,9 @@ def bench_direct(runs: int = 4) -> dict:
     from app.schemas import Plan, Step
     from app.skills import build_registry
 
-    cfg = replace(CONFIG, mock=True)          # mock：收尾不调模型
+    cfg = replace(CONFIG, mock=True, runs_dir_override=RUNS,
+                  read_dirs=(DATA,), write_dirs=(BENCH_OUT,),
+                  preview_cache_override=BENCH_CACHE)
     files = [f"data/bench_{i}.csv" for i in range(1, 7)]
 
     def make_plan() -> Plan:
@@ -197,6 +217,7 @@ def bench_subagent(runs: int = 1) -> dict:
     完全盖住子智能体的差别。这一档把主 AI 摘掉，只量"子任务之间能不能重叠"。
     """
     from concurrent.futures import ThreadPoolExecutor
+    from dataclasses import replace
 
     from app.config import CONFIG
     from app.llm import LLM
@@ -205,15 +226,17 @@ def bench_subagent(runs: int = 1) -> dict:
     from app.skills import build_registry
     from app.subagent import run_sub_task
 
-    reg = build_registry(CONFIG)
-    sb = Sandbox(read_dirs=CONFIG.read_dirs, write_dirs=CONFIG.write_dirs)
+    cfg = replace(CONFIG, runs_dir_override=RUNS, read_dirs=(DATA,),
+                  write_dirs=(BENCH_OUT,), preview_cache_override=BENCH_CACHE)
+    reg = build_registry(cfg)
+    sb = Sandbox(read_dirs=cfg.read_dirs, write_dirs=cfg.write_dirs)
     goals = [f"统计 data/region_{t}.csv 各品类的销量总和，给出前三名" for t in "abc"]
 
     def one(i: int) -> dict:
-        ctx = ToolContext(sandbox=sb, artifacts_dir=CONFIG.write_dir, cfg=CONFIG,
+        ctx = ToolContext(sandbox=sb, artifacts_dir=cfg.write_dir, cfg=cfg,
                           cancelled=lambda: False)
         t0 = time.time()
-        r = run_sub_task(goals[i], "", ctx, reg, LLM(CONFIG), CONFIG, f"b{i}")
+        r = run_sub_task(goals[i], "", ctx, reg, LLM(cfg), cfg, f"b{i}")
         return {"ok": r.ok, "cost_s": round(time.time() - t0, 1),
                 "steps": len((r.data or {}).get("steps") or [])}
 

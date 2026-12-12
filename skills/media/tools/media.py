@@ -630,6 +630,12 @@ class PlayArgs(BaseModel):
 
 
 def _play(ctx: ToolContext, file: str, source: str, player: str) -> ToolResult:
+    # 播放会在电脑上弹窗、出声；远程会话/手机端不能借这个口子操作本机播放器。
+    if getattr(ctx, "remote", False):
+        return ToolResult(
+            ok=False, error_code="LOCAL_ONLY",
+            error="play_media 只能在电脑本机运行，远程会话不能触发本机播放器。",
+        )
     try:
         path = _media_path(ctx, file, source)
         info = _probe(ctx, path, timeout=120)
@@ -713,5 +719,7 @@ TOOLS = [
         category="compute",
         args_model=PlayArgs,
         fn=_play,
+        # 远程会话在电脑上弹播放器/出声不合适；注册表也会再拦一次。
+        local_only=True,
     ),
 ]

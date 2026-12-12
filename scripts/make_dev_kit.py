@@ -44,8 +44,8 @@ DIST = OUT / "LAser-src"
 COPY_DIRS = ["app", "web", "skills", "scripts", "assets", "docs", "mobile"]
 COPY_FILES = [
     "main.py", "laser.spec", "requirements.txt", "README.md",
-    ".env.example", ".gitignore", "LICENSE", "NOTICE.md",
-    "THIRD_PARTY_NOTICES.md", "LAser.bat", "LAser-debug.bat", "build_exe.bat",
+    ".env.example", ".gitignore", "LICENSE", "THIRD_PARTY_NOTICES.md",
+    "LAser.bat", "LAser-debug.bat", "build_exe.bat",
 ]
 SKIP_DIR_NAMES = {"__pycache__", ".trash", ".git", ".venv", "build", "release",
                   "dist"}
@@ -191,7 +191,7 @@ python scripts\\make_dev_kit.py          :: 重新打"给同伴"的源码包（�
 | 想改的东西 | 去哪 |
 |---|---|
 | 规划提示词、步骤拆解规则 | `app/planner.py`（`PLAN_SYSTEM`） |
-| 执行循环、等待提示、事件流 | `app/executor_loop.py` |
+| 执行循环、等待提示、事件流 | `app/executor.py` |
 | 模型调用、超时、JSON 容错 | `app/llm.py` |
 | 技能加载 / 依赖补齐 / 卸载与回收站 | `app/skills.py` |
 | 接口（HTTP） | `app/server.py` |
@@ -228,7 +228,7 @@ python scripts\\make_dev_kit.py          :: 重新打"给同伴"的源码包（�
 ## 9. 交接清单（你验完这条就算接上了）
 
 - [ ] 双击 `LAser.bat` 能出窗口
-- [ ] `python scripts\\selftest.py` 输出 `333/333 通过`
+- [ ] `python scripts\\selftest.py` 输出全部通过（条数以脚本为准）
 - [ ] 换成自己的 Key 后（设置里填 + 保存），输入"分析 workspace/data 里的表"能跑出报告
 - [ ] `build_exe.bat` 能打出 `LAser.exe`
 
@@ -239,6 +239,7 @@ python scripts\\make_dev_kit.py          :: 重新打"给同伴"的源码包（�
 def _skip(name: str) -> bool:
     low = name.lower()
     return (name in SKIP_DIR_NAMES or name.startswith(".")
+            or ".bak-" in low
             or low in {"keystore.properties", "local.properties"}
             or low.endswith((".pyc", ".log", ".key", ".pem", ".p12", ".pfx",
                              ".jks", ".keystore")))
@@ -403,7 +404,7 @@ def verify() -> list[str]:
     bad: list[str] = []
 
     for name in ("main.py", "laser.spec", "requirements.txt", "开发说明.md", ".env",
-                 "LICENSE", "NOTICE.md", "THIRD_PARTY_NOTICES.md"):
+                 "LICENSE", "THIRD_PARTY_NOTICES.md"):
         if not (DIST / name).is_file():
             bad.append(f"缺少必需文件：{name}")
     for d in ("app", "web", "scripts", "skills"):

@@ -20,12 +20,14 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, replace
-from typing import Any, Callable
+from typing import Any
 
 from .config import Config
-from .llm import TIMEOUT, LLM, LLMError, call_with_timeout
+from .llm import LLM, TIMEOUT, LLMError, call_with_timeout
 from .registry import ToolContext, ToolRegistry
 from .schemas import Step, ToolResult
 
@@ -294,6 +296,39 @@ def sub_tools(registry: ToolRegistry) -> list[str]:
 # 规划、子任务、总结都靠它兜住"模型一直想下去"的情况。
 _call_with_timeout = call_with_timeout
 _TIMEOUT = TIMEOUT
+_CANCELLED = object()
+
+
+def _call_with_cancel(fn, timeout: float, cancel: Callable[[], bool] | None):
+    """可被取消信号打断的模型调用。
+
+    `call_with_timeout` 只认超时；子任务在后台线程里等模型时，用户点「停止」
+    要等到这次模型返回才生效（最长 SUB_TIMEOUT=75 秒）。这里保留同样的
+    daemon-thread 语义，但每 0.2 秒看一眼取消信号：取消就立刻返回 `_CANCELLED`，
+    不必等模型自己结束（底层线程会自行收尾）。不传 cancel 时行为与旧版一致。
+    """
+    if cancel is None:
+        return _call_with_timeout(fn, timeout)
+    box: dict[str, object] = {}
+
+    def run() -> None:
+        try:
+            box["v"] = fn()
+        except Exception as e:  # noqa: BLE001 —— 原样抛回，由调用方分类
+            box["e"] = e
+
+    th = threading.Thread(target=run, daemon=True, name="sub-llm")
+    th.start()
+    deadline = (time.monotonic() + timeout) if timeout and timeout > 0 else 0.0
+    while th.is_alive():
+        if cancel():
+            return _CANCELLED
+        if deadline and time.monotonic() >= deadline:
+            return _TIMEOUT
+        th.join(0.2)
+    if "e" in box:
+        raise box["e"]
+    return box.get("v")
 
 
 
@@ -315,8 +350,30 @@ def _needs_deliverable(text: str) -> bool:
     t = str(text or "").lower()
     return any(k in t for k in (
         "报告", "网页", "html", "word", "docx", "pdf", "excel", "xlsx",
-        "表格文件", "文档", "交付物",
+        "表格文件", "文档", "交付物", "ppt", "pptx", "演示", "幻灯片",
     ))
+
+
+_DELIVERABLE_TOOLS = (
+    "render_report", "export_document", "export_table", "create_pptx",
+    "edit_pptx", "write_file",
+)
+
+
+def _partial_warnings(done: list[dict]) -> list[str]:
+    """子任务里"部分工具调用失败"要明说，不能把一半的结果包装成完整成功。"""
+    bad = [d for d in done if not d.get("ok")]
+    if not bad:
+        return []
+    names = "、".join(str(d.get("tool") or "?") for d in bad[:3])
+    more = f" 等 {len(bad)} 个" if len(bad) > 3 else ""
+    return [f"子任务有 {len(bad)} 个工具调用失败（{names}{more}），结论可能不完整"]
+
+
+def _has_final(artifacts: list[str]) -> bool:
+    finals = (".html", ".htm", ".docx", ".pdf", ".xlsx", ".xls", ".csv",
+              ".pptx", ".md", ".txt")
+    return any(str(a).lower().endswith(finals) for a in artifacts)
 
 
 def run_sub_task(goal: str, hint: str, ctx: ToolContext, registry: ToolRegistry,
@@ -333,7 +390,18 @@ def run_sub_task(goal: str, hint: str, ctx: ToolContext, registry: ToolRegistry,
     if not goal:
         return ToolResult(ok=False, error_code="BAD_ARGS",
                           error="spawn_task 缺少 goal（要独立完成的那件事）")
+    need_deliverable = _needs_deliverable(goal + "\n" + hint)
     names = sub_tools(registry)
+    if need_deliverable:
+        # 子智能体的默认清单偏“分析”，目标要成品时必须把交付工具补进来，
+        # 否则它分析完只能回一段文字，主 AI 还得重做。
+        for name in _DELIVERABLE_TOOLS:
+            # 会弹确认框的工具不能进后台子任务：RunSession 只有一个确认槽位，
+            # 子任务在并行批里抢到它会挡住主流程最长 120 秒。
+            if name not in registry.names() or registry.is_interactive(name):
+                continue
+            if name not in names:
+                names.append(name)
     if not names:
         return ToolResult(ok=False, error_code="NO_TOOLS", error="手上没有可用的工具")
 
@@ -369,12 +437,15 @@ def run_sub_task(goal: str, hint: str, ctx: ToolContext, registry: ToolRegistry,
                       "这件事改由主 AI 用普通步骤自己做即可，不要再拆")
         wait_s = remaining if deadline else budget
         try:
-            msg = _call_with_timeout(
-                lambda: llm.chat_tools(messages, spec_tools, timeout=wait_s),
-                wait_s)
+            msg = _call_with_cancel(
+                lambda wait_s=wait_s: llm.chat_tools(messages, spec_tools, timeout=wait_s),
+                wait_s, ctx.cancelled)
         except Exception as e:  # noqa: BLE001 —— 子任务失败不该带走整个运行
             return ToolResult(ok=False, error_code="SUB_FAILED",
                               error=f"子智能体调用失败：{type(e).__name__}: {e}")
+        if msg is _CANCELLED:
+            return ToolResult(ok=False, error_code="USER_CANCELLED",
+                              error="你点了停止，子任务已中断")
         if msg is _TIMEOUT:
             return ToolResult(
                 ok=False, error_code="SUB_TIMEOUT",
@@ -385,9 +456,17 @@ def run_sub_task(goal: str, hint: str, ctx: ToolContext, registry: ToolRegistry,
         if not calls:
             text = (msg.content or "").strip()
             if text:
+                artifact_list = list(dict.fromkeys(artifacts))[:8]
+                if need_deliverable and not _has_final(artifact_list):
+                    return ToolResult(
+                        ok=False, error_code="SUB_NO_DELIVERABLE",
+                        error=(f"子任务「{goal[:40]}」要求交付文件，但只回了文字、"
+                               "没有生成 html/docx/xlsx/pdf/pptx。"),
+                    )
                 return ToolResult(ok=True, summary=text[:500],
                                   data={"agent": agent, "steps": done},
-                                  artifacts=list(dict.fromkeys(artifacts))[:8])
+                                  warnings=_partial_warnings(done),
+                                  artifacts=artifact_list)
             break                      # 既没调工具也没说话：当成做完了
 
         # 协议要求：带 tool_calls 的 assistant 消息必须先回填
@@ -417,6 +496,14 @@ def run_sub_task(goal: str, hint: str, ctx: ToolContext, registry: ToolRegistry,
             seq += 1
             rid = f"{agent}.{seq}"
             r = registry.call(name, call_args, ctx)
+            # 子步骤也要进底账：后续子步骤/导出工具用 source="sub-1.2" 时
+            # `ctx.step_artifact` / `load_frame` 才找得到。
+            try:
+                ctx.step_results[rid] = r
+                if r.ok and r.artifacts:
+                    ctx.step_artifacts[rid] = list(r.artifacts)
+            except Exception:  # noqa: BLE001 —— 测试替身可能没有这两张表
+                pass
             if r.frame is not None:
                 ctx.data_store[rid] = r.frame
             detail = ""
@@ -435,6 +522,9 @@ def run_sub_task(goal: str, hint: str, ctx: ToolContext, registry: ToolRegistry,
 
             # 回喂：让它看到真实结果，并知道怎么在自己的下一步引用这份数据
             back = (r.summary or r.error or "")[:600]
+            if r.notes:
+                # 未知/被忽略的参数也要回喂：以前只进 trace，模型会反复写错。
+                back += "\n提示：" + "；".join(str(x) for x in r.notes[:4])[:300]
             if detail:
                 back += f"\n返回数据：{detail}"
             if r.ok and r.frame is not None:
@@ -443,18 +533,19 @@ def run_sub_task(goal: str, hint: str, ctx: ToolContext, registry: ToolRegistry,
 
     if ok_any:
         # 轮数用完了但还没收尾：用已有摘要拼一句话交回去，不再多花一次调用。
-        # 如果目标要交付物而产物里只有图/表，没有 html/docx/xlsx/pdf，明确标 warning，
-        # 让主循环走 replan/复核，而不是把“只做了一半”当成成功。
+        # 目标要交付物却只产出了图/表时，明确失败，让主循环走 replan/复核，
+        # 而不是把“只做了一半”当成成功。
         artifact_list = list(dict.fromkeys(artifacts))[:8]
-        missing = []
-        if _needs_deliverable(goal + "\n" + hint):
-            finals = (".html", ".htm", ".docx", ".pdf", ".xlsx", ".xls", ".csv")
-            if not any(str(a).lower().endswith(finals) for a in artifact_list):
-                missing.append("目标要求交付文件，但子任务没有生成 html/docx/xlsx/pdf 产物")
+        if need_deliverable and not _has_final(artifact_list):
+            return ToolResult(
+                ok=False, error_code="SUB_NO_DELIVERABLE",
+                error=(f"子任务「{goal[:40]}」要求交付文件，但只生成了中间产物，"
+                       "没有 html/docx/xlsx/pdf/pptx 成品。"),
+            )
         return ToolResult(ok=True, summary="；".join(briefs)[:500],
                           data={"agent": agent, "steps": done},
-                          artifacts=artifact_list,
-                          warnings=missing)
+                          warnings=_partial_warnings(done),
+                          artifacts=artifact_list)
     why = "；".join(f"{d['tool']}: {d['summary'][:60]}" for d in done[:3]) or "没有可执行步骤"
     return ToolResult(ok=False, error_code="SUB_ALL_FAILED",
                       error=f"子任务「{goal[:40]}」没做成：{why}")

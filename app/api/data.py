@@ -23,7 +23,8 @@ from fastapi import APIRouter, HTTPException, Request
 
 from .. import notify as sysnotify
 from .. import state
-from ..config import CONFIG
+from ..config import BASE_DIR, CONFIG, RESOURCE_DIR
+from ..remote_policy import LEASE
 from ..sandbox import SandboxError
 
 router = APIRouter()
@@ -36,6 +37,9 @@ DATA_SUFFIX = {".csv", ".tsv", ".xlsx", ".xls", ".json", ".txt", ".md"}
 MAX_BYTES = 2 * 1024 * 1024 * 1024
 # 文件名只留安全字符：中文、字母、数字、点、下划线、连字符、空格
 _SAFE = re.compile(r"[^\w\u4e00-\u9fa5.\- ]+")
+# Windows 设备保留名：`CON.txt` / `NUL.csv` 仍会被系统当成设备，
+# 既建不出来也会让后面的 replace 失败。名字里带扩展名也要拒绝。
+_WIN_RESERVED = re.compile(r"^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9]|CONIN\$|CONOUT\$)$")
 # 超过这个大小就不数行数了：为了列表里一个数字去读 200MB 的文件不值得
 _COUNT_LIMIT = 20 * 1024 * 1024
 # 扫目录时最多记这么多条候选（只 stat，不解析），再多就不再往下走：
@@ -66,11 +70,9 @@ def _read_root() -> Path:
 
 
 def _is_reparse(path: Path) -> bool:
-    is_junction = getattr(os.path, "isjunction", lambda _p: False)
-    try:
-        return path.is_symlink() or is_junction(str(path))
-    except OSError:
-        return True
+    from ..links import is_link
+
+    return is_link(path)
 
 
 def _clean_name(raw: str) -> str:
@@ -83,6 +85,8 @@ def _clean_name(raw: str) -> str:
     name = _SAFE.sub("_", name).rstrip(" .")
     if not name or name in (".", ".."):
         raise HTTPException(400, "文件名不合法")
+    if _WIN_RESERVED.match(name.split(".", 1)[0].strip().upper()):
+        raise HTTPException(400, "这个文件名是 Windows 保留设备名，换一个")
     return name
 
 
@@ -290,6 +294,10 @@ def list_data_files():
                     st = p.stat()
                 except OSError:
                     continue
+                # 读区可能被手工指到程序/工作区：列表也不能把 .env、日志、
+                # 会话记录等敏感文件的名字和大小透出去。
+                if state.SANDBOX.sensitive_reason(p):
+                    continue
                 key = str(p)          # 用真实路径去重：两个读区里各有一个 a.csv 是两份文件
                 if key in seen:
                     continue
@@ -368,6 +376,7 @@ async def upload(request: Request, name: str = ""):
         with _UPLOAD_LOCK:
             _ACTIVE_PARTS.add(str(part))
         total = 0
+        remote_upload = bool(state.REQUEST_REMOTE.get(False))
         next_space_check = _UPLOAD_CHUNK * 8
         with os.fdopen(fd, "wb") as out:
             buf = bytearray()
@@ -387,6 +396,9 @@ async def upload(request: Request, name: str = ""):
                 # 分块传输时没有 Content-Length，只能边写边看盘；至少保住
                 # 32MB 的余量，别把系统盘写到完全没空间。
                 if total >= next_space_check:
+                    if remote_upload and not LEASE.active():
+                        raise HTTPException(
+                            403, "远程写入租约已过期，上传已停止；请让电脑端重新开启。")
                     free = await asyncio.to_thread(_disk_free, folder)
                     if free is not None and free < _UPLOAD_RESERVE:
                         raise HTTPException(
@@ -401,7 +413,18 @@ async def upload(request: Request, name: str = ""):
 
         # 上传已经完成，再原子占名并替换占位文件：
         # 拖了 2GB 的几分钟里不会在读区留一个空文件；最后一步仍不覆盖任何已有文件。
+        if remote_upload and not LEASE.active():
+            raise HTTPException(
+                403, "远程写入租约已过期，上传已停止；请让电脑端重新开启。")
         claimed = _claim_name(folder, safe)
+        # claim 之后、replace 之前再查一次：慢盘上这段时间也可能跨过租约尾。
+        if remote_upload and not LEASE.active():
+            try:
+                claimed.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise HTTPException(
+                403, "远程写入租约已过期，上传已停止；请让电脑端重新开启。")
         await asyncio.to_thread(os.replace, part, claimed)
         target = claimed
         part = None
@@ -431,6 +454,72 @@ async def upload(request: Request, name: str = ""):
 from ..schemas import KIND_MAP as _OUT_KIND
 
 
+def _reparse_from(root: Path, target: Path) -> bool:
+    """target 必须在 root 下；逐级检查 root 以下的每一层是否 symlink/junction。"""
+    try:
+        rel = target.relative_to(root)
+    except ValueError:
+        return True
+    cur = root
+    for part in rel.parts:
+        cur = cur / part
+        if _is_reparse(cur):
+            return True
+    return False
+
+
+def _has_reparse_component(path: str) -> bool:
+    """按虚拟路径映射出逻辑路径（不 resolve），逐级查目录链接。"""
+    try:
+        logical = state.SANDBOX.logical_path(path)
+    except SandboxError as e:
+        raise HTTPException(403, str(e)) from e
+    roots = [*(CONFIG.read_dirs or []), *(CONFIG.write_dirs or []),
+             Path(BASE_DIR), Path(RESOURCE_DIR)]
+    for root in roots:
+        root = Path(root)
+        if logical == root or root in logical.parents:
+            return _reparse_from(root, logical)
+    # 不在任何已知根里：resolve 阶段还会拒绝，这里不额外放行。
+    return any(_is_reparse(p) for p in (logical, *logical.parents))
+
+
+def _read_area(target: Path) -> bool:
+    """文件是不是落在读区（用户原始数据）里。"""
+    try:
+        resolved = target.resolve()
+    except OSError:
+        return False
+    for root in CONFIG.read_dirs:
+        try:
+            if resolved.is_relative_to(Path(root).resolve()):
+                return True
+        except (OSError, ValueError):
+            continue
+    return False
+
+
+def _trash_file(target: Path) -> Path:
+    """把读区文件移进写区的 `.trash/`，而不是直接 unlink。
+
+    删除用户原始数据是不可逆的；先移入隐藏的回收目录，误删还能找回来。
+    `.trash` 以点开头，数据/成品列表本来就不会扫到它。
+    """
+    if not CONFIG.write_dirs:
+        raise HTTPException(500, "还没有配置写区目录，没地方放删除备份")
+    trash = Path(CONFIG.write_dirs[0]) / ".trash"
+    try:
+        trash.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        raise HTTPException(409, f"建删除备份目录失败：{e}") from e
+    dest = trash / f"{time.strftime('%Y%m%d-%H%M%S')}-{time.time_ns()}-{target.name}"
+    try:
+        shutil.move(str(target), str(dest))
+    except OSError as e:
+        raise HTTPException(409, f"删不掉（文件可能正被占用）：{e}") from e
+    return dest
+
+
 @router.delete("/api/file/delete")
 def delete_file(path: str):
     """删除读区/写区里的一个文件（数据面板/成品列表的「删」）。
@@ -440,10 +529,7 @@ def delete_file(path: str):
     """
     # 必须在 resolve **之前**看原始路径：resolve 会跟随链接，之后检查的
     # 是链接目标，反而会把“删除链接”变成“删除原件”。
-    raw = Path(unquote(path))
-    checks = ([raw] if raw.is_absolute()
-              else [root / raw for root in (*CONFIG.read_dirs, *CONFIG.write_dirs)])
-    if any(_is_reparse(p) for p in checks):
+    if _has_reparse_component(path):
         raise HTTPException(400, "不删除符号链接/目录链接")
     try:
         target = state.SANDBOX.resolve(path, must_exist=True)
@@ -453,12 +539,36 @@ def delete_file(path: str):
         raise HTTPException(400, "只能删除文件，不能删除目录")
     if _is_reparse(target):
         raise HTTPException(400, "不删除符号链接/目录链接")
-    rel = state.SANDBOX.rel(target)
+    # `is_own` 把 BASE_DIR 下所有东西（含默认 workspace/data）都算程序文件，
+    # 导致数据面板连用户自己的数据也删不掉。这里只保护真正的程序目录，
+    # 工作区/读写区里的用户文件允许删（仍会过敏感文件与沙箱校验）。
     try:
-        target.unlink()
+        resolved = target.resolve()
     except OSError as e:
-        raise HTTPException(409, f"删不掉（文件可能正被占用）：{e}") from e
-    return {"ok": True, "path": rel, "name": target.name}
+        raise HTTPException(400, f"路径打不开：{e}") from e
+    _base = BASE_DIR.resolve()
+    try:
+        in_program = resolved.parent == _base or any(
+            resolved.is_relative_to((_base / name).resolve())
+            for name in ("app", "resources", "ext", "skills", "web", "mobile",
+                         ".venv", "build", "dist", "release"))
+    except OSError:
+        in_program = True
+    if in_program:
+        raise HTTPException(403, "程序自身文件不能通过数据面板删除")
+    rel = state.SANDBOX.rel(target)
+    trash_path = ""
+    if _read_area(target):
+        # 读区是用户自己的原始数据：不直接删，移进 output/.trash 备份。
+        dest = _trash_file(target)
+        trash_path = state.SANDBOX.rel(dest)
+    else:
+        try:
+            target.unlink()
+        except OSError as e:
+            raise HTTPException(409, f"删不掉（文件可能正被占用）：{e}") from e
+    return {"ok": True, "path": rel, "name": target.name,
+            "trashed": bool(trash_path), "trash_path": trash_path}
 
 
 @router.get("/api/data/profile")

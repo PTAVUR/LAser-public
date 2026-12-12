@@ -25,7 +25,14 @@ PREVIEW_ROWS = 200        # 表格预览最多几行
 PREVIEW_COLS = 30         # 最多几列
 PREVIEW_CHARS = 60000     # 文本类最多读多少字符
 PREVIEW_BYTES = 8 * 1024 * 1024   # 单个文件最多读这么多字节，避免预览把内存打满
-_MAX_OFFICE_BYTES = 32 * 1024 * 1024       # docx/xlsx 压缩包本身上限
+_MAX_OFFICE_BYTES = 32 * 1024 * 1024
+# 这些后缀确实是 ZIP 容器；其余（OLE/RTF/PDF/txt/csv）不能用压缩包规则校验。
+_ZIP_OFFICE_SUFFIXES = {
+    ".docx", ".docm", ".dotx", ".dotm",
+    ".xlsx", ".xlsm", ".xlsb", ".xltx",
+    ".pptx", ".pptm", ".potx", ".potm",
+    ".odt", ".ods", ".odp",
+}       # docx/xlsx 压缩包本身上限
 _MAX_OFFICE_UNPACKED = 128 * 1024 * 1024   # 解压后总大小上限（防 zip 炸弹）
 _MAX_OFFICE_ENTRIES = 20000
 
@@ -63,6 +70,10 @@ def _office_guard(path: Path) -> str:
         return "文件读不到"
     if size > _MAX_OFFICE_BYTES:
         return f"文件有 {size / 1048576:.0f}MB，超过预览上限"
+    # 只有 OOXML/ODF 是 ZIP；OLE（.doc/.xls/.ppt）、RTF、PDF、txt/csv 只做体积上限，
+    # 否则会被判成“不是有效的 Office 文件”而没有预览器。
+    if path.suffix.lower() not in _ZIP_OFFICE_SUFFIXES:
+        return ""
     entries = zip_entry_count(path)
     if entries is not None and entries > _MAX_OFFICE_ENTRIES:
         return "压缩包里的条目太多，已跳过预览"
@@ -229,7 +240,8 @@ def _preview_docx(path: Path) -> str:
                  body)
 
 
-def _preview_office_rendered(path: Path, virtual: str, kind: str) -> str | None:
+def _preview_office_rendered(path: Path, virtual: str, kind: str,
+                             allow_render: bool = True) -> str | None:
     """内置 LibreOfficeKit → PDF → 逐页 JPG；不可用时返回 None 交给结构预览。"""
     # .doc/.xls/.ppt 是 OLE 复合文档，不是 zip；_office_guard 只适用于
     # docx/xlsx/pptx/odt 这类 OOXML/ODF 压缩包。
@@ -238,7 +250,8 @@ def _preview_office_rendered(path: Path, virtual: str, kind: str) -> str | None:
     try:
         from .libreoffice import render_office_pages
 
-        result = render_office_pages(path)
+        # allow_render=False 时仍然调用：只读已有缓存，不触发转换。
+        result = render_office_pages(path, allow_render=allow_render)
     except Exception:  # noqa: BLE001
         return None
     if not result:
@@ -271,12 +284,15 @@ def _preview_office_rendered(path: Path, virtual: str, kind: str) -> str | None:
                  body)
 
 
-def _preview_pptx_rendered(path: Path, virtual: str) -> str | None:
+def _preview_pptx_rendered(path: Path, virtual: str,
+                           allow_render: bool = True) -> str | None:
     """兼容旧调用：PPTX 也走内置 LibreOfficeKit。"""
-    return _preview_office_rendered(path, virtual, "PPTX")
+    return _preview_office_rendered(path, virtual, "PPTX",
+                                    allow_render=allow_render)
 
 
-def _preview_pptx(path: Path, virtual: str = "") -> str:
+def _preview_pptx(path: Path, virtual: str = "",
+                  allow_render: bool = True) -> str:
     """PPTX 预览：优先用内置 LibreOfficeKit 转 PDF 后逐页栅格化，和原文件一致。
 
     导出失败（内核缺失 / 文件损坏）才回退到 **结构预览**：用 python-pptx
@@ -287,7 +303,8 @@ def _preview_pptx(path: Path, virtual: str = "") -> str:
     if bad:
         return _page("PPTX", path.name, "预览已跳过", f"<p>{_esc(bad)}</p>")
 
-    rendered = _preview_pptx_rendered(path, virtual or str(path))
+    rendered = _preview_pptx_rendered(path, virtual or str(path),
+                                      allow_render=allow_render)
     if rendered is not None:
         return rendered
 
@@ -524,7 +541,7 @@ def _preview_unknown(path: Path) -> str:
                  "<p>点右上角「下载」保存到本地再打开。</p>")
 
 
-def preview_html(path: Path, virtual: str = "") -> str | None:
+def preview_html(path: Path, virtual: str = "", allow_render: bool = True) -> str | None:
     """支持预览的类型返回整页 HTML；浏览器自己渲染的格式返回 None。
 
     HTML/HTM/SVG 由前端直接走 `/api/file?download=0`，这里若再生成一页说明
@@ -547,13 +564,14 @@ def preview_html(path: Path, virtual: str = "") -> str | None:
                     ".xlsb": "XLSX", ".ods": "ODS",
                     ".ppt": "PPTX", ".pptx": "PPTX", ".pptm": "PPTX",
                     ".odp": "ODP"}.get(suffix, "OFFICE")
-            page = _preview_office_rendered(path, virtual or str(path), kind)
+            page = _preview_office_rendered(path, virtual or str(path), kind,
+                                            allow_render=allow_render)
             if page is not None:
                 return page
         if suffix == ".docx":
             return _preview_docx(path)
         if suffix == ".pptx":
-            return _preview_pptx(path, virtual)
+            return _preview_pptx(path, virtual, allow_render=allow_render)
         if suffix in (".xlsx", ".xlsm"):
             return _preview_xlsx(path)
         if suffix in (".csv", ".tsv"):

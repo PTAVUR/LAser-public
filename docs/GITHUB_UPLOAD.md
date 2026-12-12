@@ -36,11 +36,9 @@ git ls-files | Select-String -Pattern '(^|/)(\.env|models\.json|workspace/|relea
 - `app/tailscale.py`
 - `docs/ORCHESTRATOR.md`
 - `docs/TAILSCALE.md`
-- `docs/GITHUB_UPLOAD.md`
 - `THIRD_PARTY_NOTICES.md`
-- `mobile/android/app/src/main/assets/`（公开仓库自己的 `NOTICE.md` 保留）
-- `mobile/android/app/src/main/java/com/laser/mobile/ApiKeyStore.java`
-- `mobile/android/app/src/main/java/com/laser/mobile/TokenStore.java`
+- `mobile/android/app/src/main/assets/`
+- `mobile/android/app/src/main/java/com/laser/mobile/` 新增 Java 文件
 
 建议逐项 `git add`，不要直接 `git add -A` 后再猜哪些被带进去。
 
@@ -55,17 +53,22 @@ git ls-files | Select-String -Pattern '(^|/)(\.env|models\.json|workspace/|relea
 - `ext/route/cache/web/station_name.js`、`ext/route/data/schedule/`：路线程序抓取数据，NOTICE 明确不得再分发；当前工作区未跟踪，源码包也已排除。
 - 移动端 `marked.umd.js`、`purify.min.js`、AndroidX 依赖已在 `THIRD_PARTY_NOTICES.md` 补声明。
 
-**公开仓库当前的决定**：
+**当前仍被 Git 跟踪、但授权不清晰的素材**（只改工作区不够，必须从索引/历史处理）：
 
-- `web/splash/audio/en/*.mp3`（6 个）**保留在仓库和 Release 中**，按根目录
-  `NOTICE.md` 和 `web/splash/NOTICE.md` 明确声明“不属于 MIT、未获得再分发授权、
-  权利人可联系删除”。不重写历史，也不 `git rm --cached`。源码包
-  `LAser-src.zip` 为避免二次分发仍不含这 6 个文件（开发者可从仓库取得或自行生成）。
-- `data/splash/`、`skills/.trash/`、`demo-550c-boot/` 不在公开仓库跟踪；源码包已排除。
-- 如果权利人提出异议：优先删除 `web/splash/audio/` 并重新打包，或换成自有/已授权素材。
-  只做 `git rm --cached` 只能让下一次提交的 HEAD 不含，旧提交仍可访问；彻底清理历史
-  需要改写提交并 `git push --force`，会让所有克隆失效，必须单独确认。
-- 发布前确认 `NOTICE.md`、`THIRD_PARTY_NOTICES.md`、`web/splash/NOTICE.md` 都在包内。
+- `web/splash/audio/en/*.mp3`（6 个）
+- `data/splash/ref-original.wav`、`data/splash/takes/en/*.wav`（8 个）
+- `skills/.trash/teach__*`（9 个，用户课程）
+- `demo-550c-boot/*`（7 个，工作区已删除）
+
+两种处理方式，必须二选一：
+
+1. **不重写历史（推荐先做）**：`git rm --cached` 这些路径，让下一次提交的 HEAD 不再包含；
+   旧提交仍可从 GitHub 历史和旧克隆访问。适合不想 force-push 的仓库。
+2. **重写历史（彻底）**：改写唯一的初始提交并 `git push --force`。会让所有克隆失效，
+   且 GitHub 上旧提交对象可能仍被缓存/引用，需要联系 GitHub 支持才能彻底清掉。
+
+处理前请确认这些素材的授权；没有明确授权就不要放进 Release 资产。保留本地文件
+（`git rm --cached` 不删工作区）可继续自己使用，但源码包/发布包不应包含。
 
 ## 4. 代码与发布检查
 
@@ -76,7 +79,7 @@ node --check mobile\android\app\src\main\assets\local_chat.js
 .\.venv\Scripts\python.exe -u scripts\selftest.py
 ```
 
-当前作者环境自测：**356/356 通过**。干净环境依赖：
+当前作者环境自测：以 `scripts/selftest.py` 本次输出为准（全部通过）。干净环境依赖：
 
 - Python 依赖见 `requirements.txt`。
 - 可选：`ffmpeg`/`ffprobe`（媒体转码）、Node（部分插件）。
@@ -93,12 +96,12 @@ node --check mobile\android\app\src\main\assets\local_chat.js
 
 `release/` 和 `LAser.exe` 应继续被 `.gitignore` 忽略；只把二进制作为 Release 资产上传。
 
-以下为 v0.3.0 的构建校验值（2026-12-06 19:33 构建）：
+以下为当前工作区构建校验值（2026-12-08 15:49）：
 
 | 产物 | SHA256 |
 |---|---|
-| `LAser.exe` | `C211799B5BB1C69B5C5744948D69F37F5EF7C8A897218576C3B2EC53A5F19E4E` |
-| `release/LAser-win64.zip` | `013A551A6742E4A53686F9343040BDAF2700ED57CF92E45916062BF87E667AFA` |
+| `LAser.exe` | `BEC8F449D1AB50C9982AA52B9C14FDBAF49D62F2D4C0367372275C8B33BC9580` |
+| `release/LAser-win64.zip` | `D14731281274DE48C784C4B030DAA8E72881CA3EFBDD82E7ABFACC4C0877905E` |
 
 `LAser.exe --selftest` 已通过；release zip 的 `.env` 三个 Key 字段均为空。
 这些二进制不进 Git，只作为 GitHub Release 资产。

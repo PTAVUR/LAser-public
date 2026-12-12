@@ -1,4 +1,4 @@
-﻿"""远程访问（2026-11-26 M0）：手机 / 局域网浏览器连电脑上的 LAser。
+"""远程访问（2026-11-26 M0）：手机 / 局域网浏览器连电脑上的 LAser。
 
 设计三句话：
 1. **默认一切与本机无异** —— `REMOTE_ACCESS` 没开时这个模块就是死的，
@@ -127,6 +127,16 @@ def desktop_ok(request: Request) -> bool:
     return bool(got and want and hmac.compare_digest(got.encode("utf-8"), want.encode("utf-8")))
 
 
+def desktop_authorized(request: Request) -> bool:
+    """桌面 Cookie + 真实回环来源，才算本机高权限。
+
+    `desktop_ok` 只回答“有没有桌面 Cookie”。如果 Cookie 被导出/复制到另一台
+    设备，单看它会把远程请求当成桌面。配对码、租约、确认队列这类高危操作
+    再要求 TCP 来源是回环（TestClient 也算），失败关闭。
+    """
+    return desktop_ok(request) and peer_loopback(request)
+
+
 # ── 会话：exp 时间戳 + HMAC（密钥=配对码），无状态 ──────────────────
 
 def _mac(data: str) -> str:
@@ -167,23 +177,48 @@ _FAILS: dict[str, list[float]] = {}
 _FAIL_LOCK = threading.Lock()
 _FAIL_WINDOW = 300.0
 _FAIL_MAX = 5
+# 来源 IP 是外部输入，不能让它把内存撑大：上限之外只保留仍在窗口内的桶。
+_FAIL_MAX_KEYS = 2048
+
+
+def _prune_fails(now: float) -> None:
+    """清掉已经过了限速窗口的来源（调用方必须持有 _FAIL_LOCK）。"""
+    stale = [k for k, v in _FAILS.items()
+             if not v or now - v[-1] >= _FAIL_WINDOW]
+    for k in stale:
+        _FAILS.pop(k, None)
 
 
 def _peer_locked(peer: str) -> bool:
+    peer = str(peer or "?")[:64]
+    now = time.time()
     with _FAIL_LOCK:
-        hits = [t for t in _FAILS.get(peer, []) if time.time() - t < _FAIL_WINDOW]
-        _FAILS[peer] = hits
+        hits = [t for t in _FAILS.get(peer, []) if now - t < _FAIL_WINDOW]
+        # 空桶不落账：没失败过的来源不该占一个 key。
+        if hits:
+            _FAILS[peer] = hits
+        else:
+            _FAILS.pop(peer, None)
+        if len(_FAILS) > _FAIL_MAX_KEYS:
+            _prune_fails(now)
         return len(hits) >= _FAIL_MAX
 
 
 def _note_fail(peer: str) -> None:
+    peer = str(peer or "?")[:64]
+    now = time.time()
     with _FAIL_LOCK:
-        _FAILS.setdefault(peer, []).append(time.time())
+        if peer not in _FAILS and len(_FAILS) >= _FAIL_MAX_KEYS:
+            _prune_fails(now)
+            if len(_FAILS) >= _FAIL_MAX_KEYS:
+                oldest = min(_FAILS, key=lambda k: _FAILS[k][-1])
+                _FAILS.pop(oldest, None)
+        _FAILS.setdefault(peer, []).append(now)
 
 
 def _note_ok(peer: str) -> None:
     with _FAIL_LOCK:
-        _FAILS.pop(peer, None)
+        _FAILS.pop(str(peer or "?")[:64], None)
 
 
 def _peer(request: Request) -> str:
@@ -194,8 +229,8 @@ def _peer(request: Request) -> str:
             for name in ("x-forwarded-for", "x-real-ip"):
                 value = _first_header(request.headers.get(name) or "")
                 if value:
-                    return value
-        return (request.client.host or "?") if request.client else "?"
+                    return value[:64]
+        return ((request.client.host or "?") if request.client else "?")[:64]
     except Exception:  # noqa: BLE001
         return "?"
 
@@ -345,7 +380,7 @@ def remote_status(request: Request):
     resp = {
         "enabled": bool(CONFIG.remote_access),
         # 前端用它决定要不要显示管理按钮：桌面 Cookie 才是真的本机窗口。
-        "local": desktop_ok(request),
+        "local": desktop_authorized(request),
         "token_masked": mask_secret(CONFIG.remote_token),
         "lan_ip": lan_ip,
         "lan_url": (f"https://{lan_ip}:{lan_port}"
@@ -411,7 +446,7 @@ def remote_lease_get():
 @router.post("/api/remote/lease")
 def remote_lease_set(payload: dict, request: Request):
     """开启/关闭远程写入租约。只能桌面窗口操作。"""
-    if not desktop_ok(request):
+    if not desktop_authorized(request):
         audit("remote.lease", False, peer=_peer(request), path="/api/remote/lease",
               detail="非本机尝试修改租约")
         raise HTTPException(403, "远程写入只能在电脑本机上开启/关闭")
@@ -432,14 +467,14 @@ def remote_lease_set(payload: dict, request: Request):
 @router.get("/api/remote/actions")
 def remote_actions(request: Request):
     """电脑端轮询：有哪些远程高风险动作在等确认。"""
-    if not desktop_ok(request):
+    if not desktop_authorized(request):
         raise HTTPException(403, "远程动作确认只能在电脑本机查看")
     return {"items": remote_confirm.pending()}
 
 
 @router.post("/api/remote/actions/{action_id}")
 def remote_action_resolve(action_id: str, payload: dict, request: Request):
-    if not desktop_ok(request):
+    if not desktop_authorized(request):
         raise HTTPException(403, "远程动作确认只能在电脑本机操作")
     approve = (payload or {}).get("approve")
     if not isinstance(approve, bool):
@@ -459,7 +494,7 @@ def remote_tailscale_set(payload: dict, request: Request):
     `enable` 使用当前请求所在的内部 HTTP 端口（桌面本机调用就是
     uvicorn 的 loopback 端口），不会把 LAN 的 8443 当成后端。
     """
-    if not desktop_ok(request):
+    if not desktop_authorized(request):
         audit("remote.tailscale", False, peer=_peer(request),
               path="/api/remote/tailscale", detail="非本机尝试修改 Tailscale")
         raise HTTPException(403, "Tailscale 设置只能在电脑本机上修改")
@@ -527,7 +562,7 @@ def remote_pair(payload: dict, request: Request):
     已登录的手机也不行 —— 拿到明文就等于拿到钥匙，这扇门只在电脑上开。
     `regenerate=true` 顺手换新码（旧会话全部失效）。
     """
-    if not desktop_ok(request):
+    if not desktop_authorized(request):
         raise HTTPException(403, "配对码只在电脑本机上查看/生成")
     if (payload or {}).get("regenerate"):
         apply_remote_settings(regenerate=True)
@@ -573,7 +608,7 @@ def remote_pair(payload: dict, request: Request):
 @router.post("/api/settings/remote")
 def save_remote_settings(payload: dict, request: Request):
     """设置页「远程」分组的保存口。仅桌面窗口：远程访问的开关不该被手机改。"""
-    if not desktop_ok(request):
+    if not desktop_authorized(request):
         raise HTTPException(403, "远程访问的设置只在电脑本机上改")
     enabled = payload.get("enabled")
     if enabled is not None and not isinstance(enabled, bool):
@@ -606,7 +641,7 @@ def save_remote_settings(payload: dict, request: Request):
 
 
 def _qr_response(link: str, request: Request | None) -> Response:
-    if request is not None and not desktop_ok(request):
+    if request is not None and not desktop_authorized(request):
         raise HTTPException(403, "配对二维码只在电脑本机上生成")
     link = (link or "").strip()
     if (not link or len(link) > 512

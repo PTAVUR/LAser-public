@@ -149,8 +149,9 @@ def time_now() -> str:
 
 def write(run_dir: Path, data: dict) -> bool:
     try:
-        (Path(run_dir) / "manifest.json").write_text(
-            json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+        from .atomic import atomic_write_json
+
+        atomic_write_json(Path(run_dir) / "manifest.json", data, indent=1)
         return True
     except OSError:
         return False

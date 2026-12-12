@@ -217,18 +217,27 @@ public class MainActivity extends Activity {
         if (cid == null || cid.isEmpty()) return;
         pendingConvId = cid;
         if (baseUrl.isEmpty() || connecting) return;
-        if (baseUrl.equals(lanUrl) && !pairCaFp.isEmpty()) {
-            httpsReachable(baseUrl, 2500);
-            if (probePinMismatch) {
-                remoteFailed("LAN 证书指纹与配对链接不一致，请重新配对");
-                return;
+        final String next = "/?c=" + Uri.encode(cid);
+        final String current = baseUrl;
+        Runnable open = () -> {
+            if (remoteReady) {
+                beginConnectTo(current, next);
+            } else if (!switching) {
+                beginConnectTo(current, next);
             }
-        }
-        String next = "/?c=" + Uri.encode(cid);
-        if (remoteReady) {
-            beginConnectTo(baseUrl, next);
-        } else if (!switching) {
-            beginConnectTo(baseUrl, next);
+        };
+        if (current.equals(lanUrl) && !pairCaFp.isEmpty()) {
+            // 证书探测要摸网络/TLS，绝不能在主线程做（Android 会直接抛
+            // NetworkOnMainThreadException）。探完回主线程再继续打开会话。
+            probeReachableAsync(current, 2500, pairCaFp, (reachable, mismatch) -> {
+                if (mismatch) {
+                    remoteFailed("LAN 证书指纹与配对链接不一致，请重新配对");
+                    return;
+                }
+                open.run();
+            });
+        } else {
+            open.run();
         }
     }
 
@@ -430,6 +439,9 @@ public class MainActivity extends Activity {
     // ── 连接电脑 ───────────────────────────────────────────────
 
     private void onPcPill() {
+        android.util.Log.i("LAserUI", "onPcPill connecting=" + connecting
+                + " ready=" + remoteReady + " overlay=" + overlayShown
+                + " base=" + baseUrl + " page=" + pagePathOf(remotePageUrl));
         if (connecting) {
             if (!overlayShown) showConnectOverlay("正在连接电脑…");
             return;
@@ -447,7 +459,17 @@ public class MainActivity extends Activity {
     }
 
     private void showPcTab() {
+        android.util.Log.i("LAserUI", "showPcTab ready=" + remoteReady
+                + " page=" + pagePathOf(remotePageUrl));
         if (!remoteReady || remoteWeb == null) {
+            onPcPill();
+            return;
+        }
+        String page = remotePageUrl == null ? "" : remotePageUrl.trim();
+        if (page.isEmpty() || page.startsWith("about:")) {
+            // 页面还是空白却把 remoteReady 置了 true：回到连接遮罩，
+            // 不要给用户一个看不到任何东西的空白 WebView。
+            remoteReady = false;
             onPcPill();
             return;
         }
@@ -456,6 +478,41 @@ public class MainActivity extends Activity {
         if (localWeb != null) localWeb.setVisibility(View.GONE);
         remoteWeb.setVisibility(View.VISIBLE);
         updatePills();
+    }
+
+    private void verifyRemotePage(WebView view, String url, int retries) {
+        view.evaluateJavascript(
+                "(function(){try{var b=document.body;"
+                        + "return b?String((b.innerText||'').trim().length):-1;}"
+                        + "catch(e){return -1;}})();",
+                value -> {
+                    if (destroyed || view != remoteWeb) return;
+                    int len;
+                    try {
+                        len = Integer.parseInt(String.valueOf(value).replace("\"", ""));
+                    } catch (Exception e) {
+                        len = -1;
+                    }
+                    android.util.Log.i("LAserUI", "verifyRemotePage len=" + len
+                            + " retries=" + retries + " url=" + url);
+                    if (len <= 0 && retries > 0) {
+                        uiHandler.postDelayed(
+                                () -> verifyRemotePage(view, url, retries - 1), 600);
+                        return;
+                    }
+                    if (len <= 0) {
+                        connecting = false;
+                        remoteReady = false;
+                        remoteFailed("电脑页面是空白的，请重新连接或重新配对");
+                        return;
+                    }
+                    connecting = false;
+                    remoteReady = true;
+                    lastRemoteError = "";
+                    hideConnectOverlay();
+                    showPcTab();
+                    startNotifyServiceOnce();
+                });
     }
 
     private void ensureRemoteWeb() {
@@ -487,7 +544,10 @@ public class MainActivity extends Activity {
             @Override
             public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
                 super.onPageStarted(view, url, favicon);
-                if (view == remoteWeb) remotePageUrl = url == null ? "" : url;
+                if (view == remoteWeb) {
+                    remotePageUrl = url == null ? "" : url;
+                    remoteReady = false;
+                }
             }
 
             @Override
@@ -497,6 +557,9 @@ public class MainActivity extends Activity {
                 remotePageUrl = url == null ? "" : url;
                 cancelRemoteTimeout();
                 boolean trusted = sameOrigin(remotePageUrl, baseUrl);
+                android.util.Log.i("LAserUI", "onPageFinished url=" + pagePathOf(remotePageUrl)
+                        + " trusted=" + trusted + " base=" + baseUrl
+                        + " connecting=" + connecting);
                 if (trusted) injectBridgeWrappers(view);
                 view.evaluateJavascript(
                         "(function(){try{document.body.style.paddingTop='0px';}catch(e){}})();",
@@ -511,28 +574,27 @@ public class MainActivity extends Activity {
                 }
                 String pagePath = Uri.parse(url == null ? "" : url).getPath();
                 if ("/login".equals(pagePath)) {
-                    // 登录页只是过程页，不能当成“已连接”；也不能让连接遮罩
-                    // 永远挡住用户输入配对码。
+                    // 登录页只是过程页，不能当成“已连接”。**不要隐藏连接遮罩**：
+                    // 登录页本身可能是空白的（token 失效/脚本没跑起来），把遮罩藏掉
+                    // 用户就只能看到一块白屏。保持遮罩可见，登录成功跳到 / 后
+                    // verifyRemotePage 再收起；失败时用户还能重新填配对码。
                     switching = false;
                     connecting = false;
                     remoteReady = false;
                     setConnBusy(false);
-                    hideConnectOverlay();
+                    if (!overlayShown) {
+                        showConnectOverlay(lastRemoteError);
+                    }
                     stopNotifyService();
+                    loadedOnce = false;
                     return;
                 }
 
                 switching = false;
-                if (connecting) {
-                    connecting = false;
-                    remoteReady = true;
-                    lastRemoteError = "";
-                    hideConnectOverlay();
-                    showPcTab();
-                    startNotifyServiceOnce();
-                } else if (remoteReady) {
-                    startNotifyServiceOnce();
-                }
+                // onPageFinished 不等于“页面上真的有东西”：证书错误页、空响应、
+                // 登录跳转失败都可能是同源空白页。必须等页面出现非空正文才标记已连接，
+                // 否则用户点“连接电脑”只会看到一块空白 WebView。
+                verifyRemotePage(view, url, 2);
                 // 页面加载完就同步模型；登录页会失败，登录后再来一次。
                 // 非本机页面不注入：否则 token wrapper 会被装到外部页面上。
                 if (trusted) {
@@ -806,6 +868,15 @@ public class MainActivity extends Activity {
         if (connectOverlay != null) connectOverlay.bringToFront();
     }
 
+    private static String pagePathOf(String url) {
+        try {
+            String path = Uri.parse(url == null ? "" : url).getPath();
+            return path == null ? "" : path;
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
     private boolean remoteSameOrigin() {
         return !baseUrl.isEmpty() && sameOrigin(remotePageUrl, baseUrl);
     }
@@ -919,6 +990,27 @@ public class MainActivity extends Activity {
         }, "laser-endpoint-probe").start();
     }
 
+    private static final int PROBE_OK = 0;
+    private static final int PROBE_FAILED = 1;
+    private static final int PROBE_PIN_MISMATCH = 2;
+
+    private interface ProbeDone {
+        void onDone(boolean reachable, boolean mismatch);
+    }
+
+    /** 证书/端口探测必须在后台线程；回调会自动切回主线程。 */
+    private void probeReachableAsync(final String url, final int timeoutMs,
+                                    final String wantPin, final ProbeDone done) {
+        new Thread(() -> {
+            final int code = probeCode(url, timeoutMs, wantPin);
+            runOnUiThread(() -> {
+                if (!destroyed) {
+                    done.onDone(code == PROBE_OK, code == PROBE_PIN_MISMATCH);
+                }
+            });
+        }, "laser-tls-probe").start();
+    }
+
     private boolean httpsReachable(String url, int timeoutMs) {
         String want = "";
         if (!pairCaFp.isEmpty() && url.equals(lanUrl)) want = pairCaFp;
@@ -926,6 +1018,10 @@ public class MainActivity extends Activity {
     }
 
     private boolean httpsReachable(String url, int timeoutMs, String wantPin) {
+        return probeCode(url, timeoutMs, wantPin) == PROBE_OK;
+    }
+
+    private int probeCode(String url, int timeoutMs, String wantPin) {
         probePinMismatch = false;
         // 不只判断端口开着：必须完成 TLS 握手、证书链匹配（LAN 有 CA 指纹时）
         // 并拿到 /api/ping.gif 200。这样证书未安装、被错误设备占用、或只是
@@ -940,17 +1036,51 @@ public class MainActivity extends Activity {
             int code = c.getResponseCode();
             if (code != 200) {
                 android.util.Log.w("LAserCA", "ping " + url + " -> HTTP " + code);
-                return false;
+                return PROBE_FAILED;
             }
-            if (!wantPin.isEmpty() && !chainEndsWithCa(c, wantPin)) return false;
-            return true;
+            if (!wantPin.isEmpty() && !chainEndsWithCa(c, wantPin)) {
+                // 与旧逻辑一致：只有链里有多张证书却都不匹配时才判“指纹不匹配”；
+                // 部分代理只回 leaf 时 chainEndsWithCa 返回 true（系统 CA 已校验）。
+                if (probePinMismatch) return PROBE_PIN_MISMATCH;
+            }
+            return PROBE_OK;
         } catch (Exception e) {
             android.util.Log.e("LAserCA", "probe " + url + " failed: "
                     + e.getClass().getSimpleName() + ": " + e.getMessage());
-            return false;
+            return PROBE_FAILED;
         } finally {
             if (c != null) c.disconnect();
         }
+    }
+
+    /** IPv4 / IPv6 字面量都算本机地址；IPv6 用方括号包起来再拼 origin。 */
+    private static boolean isIpLiteral(String host) {
+        if (host == null || host.isEmpty()) return false;
+        String raw = host;
+        if (raw.startsWith("[") && raw.endsWith("]")) {
+            raw = raw.substring(1, raw.length() - 1);
+        }
+        if (raw.matches("\\d+\\.\\d+\\.\\d+\\.\\d+")) return true;
+        return raw.contains(":");
+    }
+
+    private static String originOf(Uri parsed) {
+        String scheme = parsed.getScheme();
+        String host = parsed.getHost();
+        if (scheme == null || host == null || host.isEmpty()) return "";
+        String raw = host;
+        if (raw.startsWith("[") && raw.endsWith("]")) {
+            raw = raw.substring(1, raw.length() - 1);
+        }
+        if (raw.contains(":") && !raw.startsWith("[")) raw = "[" + raw + "]";
+        String authority = raw + (parsed.getPort() > 0 ? ":" + parsed.getPort() : "");
+        return new Uri.Builder().scheme(scheme).encodedAuthority(authority)
+                .build().toString();
+    }
+
+    private static String httpsOrigin(Uri parsed) {
+        String origin = originOf(parsed);
+        return origin.startsWith("https://") ? origin : "";
     }
 
     /** 服务端证书链最后一张应是配对时固定的本机 CA。 */
@@ -1157,6 +1287,8 @@ public class MainActivity extends Activity {
     }
 
     private void remoteFailed(String reason) {
+        android.util.Log.i("LAserUI", "remoteFailed reason=" + reason
+                + " ready=" + remoteReady + " page=" + pagePathOf(remotePageUrl));
         cancelRemoteTimeout();
         boolean wasReady = remoteReady;
         boolean wasSwitching = switching;
@@ -1260,7 +1392,9 @@ public class MainActivity extends Activity {
         card.addView(connPaste);
 
         card.addView(label("配对码（可留空，已登录过会自动进入）"));
-        connToken = input("扫码或粘贴链接后会自动填", InputType.TYPE_CLASS_TEXT);
+        // 配对码是长期钥匙：输入框按密码显示，避免肩窥/录屏直接看到。
+        connToken = input("扫码或粘贴链接后会自动填",
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         card.addView(connToken);
 
         LinearLayout btns = new LinearLayout(this);
@@ -1346,6 +1480,8 @@ public class MainActivity extends Activity {
     }
 
     private void showConnectOverlay(String error) {
+        android.util.Log.i("LAserUI", "showConnectOverlay error=" + error
+                + " base=" + baseUrl + " tokenLen=" + (pairToken == null ? 0 : pairToken.length()));
         ensureConnectOverlay();
         overlayShown = true;
         if (connUrl != null && connUrl.getText().toString().trim().isEmpty() && !baseUrl.isEmpty()) {
@@ -1408,8 +1544,12 @@ public class MainActivity extends Activity {
             return;
         }
         // 只保留 origin：用户粘贴 /login 或 /api/... 时不能把路径拼进 base。
-        String origin = "https://" + host
-                + (parsed.getPort() > 0 ? ":" + parsed.getPort() : "");
+        // 用 Uri.Builder 而不是字符串拼，IPv6 的方括号和端口才不会拼坏。
+        String origin = httpsOrigin(parsed);
+        if (origin.isEmpty()) {
+            setConnMsg("地址解析失败，请重新粘贴配对链接", true);
+            return;
+        }
         String typedToken = connToken.getText().toString().trim();
         if (!typedToken.isEmpty() && typedToken.equals(pairToken)
                 && !origin.equals(baseUrl) && !origin.equals(lanUrl)
@@ -1418,21 +1558,41 @@ public class MainActivity extends Activity {
             setConnMsg("地址已经变了，请重新粘贴这台电脑的配对链接/配对码。", true);
             return;
         }
-        boolean lanTarget = host.matches("\\d+\\.\\d+\\.\\d+\\.\\d+")
-                || host.endsWith(".local");
+        boolean lanTarget = isIpLiteral(host) || host.endsWith(".local");
         // 只有“证书链明确不匹配”才阻断；网络抖动/证书尚未装好交给
         // WebView 的 SSL 错误处理，不要在这里误判成指纹不匹配。
         if (lanTarget && !pairCaFp.isEmpty()) {
-            httpsReachable(origin, 2500, pairCaFp);
-            if (probePinMismatch) {
-                setConnMsg("LAN 证书指纹与配对链接不一致；请重新生成二维码/链接。", true);
-                return;
-            }
+            setConnMsg("正在校验电脑证书…", false);
+            if (connGo != null) connGo.setEnabled(false);
+            probeReachableAsync(origin, 2500, pairCaFp, (reachable, mismatch) -> {
+                if (connGo != null) connGo.setEnabled(true);
+                if (mismatch) {
+                    setConnMsg("LAN 证书指纹与配对链接不一致；请重新生成二维码/链接。", true);
+                    return;
+                }
+                applyConnection(origin, lanTarget, typedToken);
+            });
+            return;
         }
+        applyConnection(origin, lanTarget, typedToken);
+    }
+
+    private void applyConnection(String origin, boolean lanTarget, String typedToken) {
+        boolean knownOrigin = origin.equals(baseUrl) || origin.equals(lanUrl)
+                || origin.equals(tsUrl);
         baseUrl = origin;
         if (lanTarget) lanUrl = origin; else tsUrl = origin;
-        pairToken = connToken.getText().toString().trim();
-        TokenStore.save(this, pairToken);
+        // 留空表示“沿用已保存的配对码”，但只在同一台电脑/同一 origin 时成立；
+        // 换成新地址还沿用旧 token，会把旧电脑的长期钥匙发给新服务器。
+        if (typedToken != null && !typedToken.isEmpty()) {
+            pairToken = typedToken;
+            TokenStore.save(this, pairToken);
+        } else if (!knownOrigin) {
+            pairToken = "";
+            pairCaFp = "";
+            pairLeafFp = "";
+            TokenStore.clear(this);
+        }
         getSharedPreferences(PREFS, MODE_PRIVATE).edit()
                 .putString(K_SERVER, baseUrl)
                 .putString(K_LAN, lanUrl)
@@ -1483,15 +1643,14 @@ public class MainActivity extends Activity {
                 return;
             }
             if (!sch.equals("http") && !sch.equals("https")) return;
-            String port = lu.getPort() > 0 ? ":" + lu.getPort() : "";
-            connUrl.setText(sch + "://" + host + port);
+            String origin = originOf(lu);
+            connUrl.setText(origin);
             String t = lu.getQueryParameter("t");
             if (t == null && lu.getFragment() != null) {
                 t = Uri.parse("http://x/?" + lu.getFragment()).getQueryParameter("t");
             }
             if (t != null) connToken.setText(t);
             else {
-                String origin = sch + "://" + host + port;
                 if (!origin.equals(baseUrl) && !origin.equals(lanUrl)
                         && !origin.equals(tsUrl)) {
                     connToken.setText("");   // 只给了新 URL，不能复用旧电脑的配对码

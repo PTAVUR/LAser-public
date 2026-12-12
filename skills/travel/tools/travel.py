@@ -210,7 +210,9 @@ def _search_task(ctx: ToolContext, query: str, deep: bool = False) -> list[dict]
                 continue
             try:
                 _check_public_url(url, allow_local=bool(getattr(ctx.cfg, "net_allow_local", False)))
-                final, ctype, page = _http_get(url, timeout=12)
+                final, ctype, page = _http_get(
+                    url, timeout=12,
+                    allow_fake_ip=bool(getattr(ctx.cfg, "net_allow_proxy", True)))
                 if "html" not in ctype.lower() and "text" not in ctype.lower():
                     continue
                 body = html_to_text(page).strip()

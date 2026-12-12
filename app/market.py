@@ -786,6 +786,7 @@ def _manifest(pid: str, pkg: dict, pkg_dir: Path, entry_file: str,
         "default": True,
         "description": str(desc.get("zh") or desc.get("en") or pkg.get("description") or ""),
         "source": {"kind": source.kind, "ref": source.ref,
+                   "subdir": source.subdir,
                    "version": source.version, "url": str(entry.get("url") or "")},
         "credit": {
             "name": str(pkg.get("name") or ""),
@@ -1125,6 +1126,14 @@ def update(cfg, plugin, *, version: str = "", before_replace=None) -> dict:
         spec = _entry_spec(entry)
     if not spec:
         raise MarketError("不知道这个插件的下载来源，无法自动更新；请从插件市场重新安装")
+    # 保存的 source 是 {kind, ref} 两段；只拿 ref 去 parse 会把
+    # github:owner/repo 当成 npm 包名，更新时走错源（GitHub 插件变成 npm 404）。
+    kind = str(src.get("kind") or "").strip().lower()
+    if kind == "github" and spec and not spec.startswith(("github:", "http://", "https://")):
+        spec = f"github:{spec}"
+        subdir = str(src.get("subdir") or "").strip()
+        if subdir and "#" not in spec:
+            spec = f"{spec}#{subdir}"
     source = parse_source(spec, version or str(src.get("version") or ""))
     root = _plugins_root(cfg)
     root.mkdir(parents=True, exist_ok=True)
@@ -1147,6 +1156,10 @@ def update(cfg, plugin, *, version: str = "", before_replace=None) -> dict:
         shutil.move(str(target), str(backup))
         moved_old = True
         shutil.move(str(pkg_dir), str(target))
+        # 更新和首次安装走同一套后处理：装普通 npm 依赖、补 @deepseek-ai 桩。
+        # 只换文件不做这两步，插件更新后会突然缺依赖，表现成“上个版本还能用”。
+        deps = install_deps(target, cfg, pkg)
+        stubs = _write_stubs(target)
         (target / "plugin.json").write_text(
             json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     except Exception:
@@ -1167,6 +1180,8 @@ def update(cfg, plugin, *, version: str = "", before_replace=None) -> dict:
         "from": plugin.version,
         "to": manifest.get("version") or version,
         "backup": str(backup),
+        "deps": deps,
+        "stubs": stubs,
     }
     out.update(_reload(cfg, plugin.id))
     return out

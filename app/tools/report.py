@@ -14,6 +14,7 @@ from pathlib import Path
 import pandas as pd
 from pydantic import BaseModel, Field
 
+from ..atomic import atomic_write_text
 from ..output_layout import OutputNameError, output_path
 from ..registry import Tool, ToolContext
 from ..sandbox import SandboxError
@@ -121,13 +122,19 @@ def _kpis_html(frames: list[pd.DataFrame]) -> str:
     if not frames:
         return ""
     df = frames[0]
-    cards = [("类目数", f"{len(df)}")]
+    attrs = getattr(df, "attrs", {}) or {}
+    group_count = int(attrs.get("group_count") or len(df))
+    cards = [("类目数", f"{group_count}")]
     if "value" in df.columns:
         s = pd.to_numeric(df["value"], errors="coerce")
-        cards.append(("合计", _fmt(s.sum())))
+        total = attrs.get("total_value")
+        mean = attrs.get("mean_value")
+        agg = str(attrs.get("agg") or "sum")
+        total_label = {"mean": "均值", "max": "最大", "min": "最小"}.get(agg, "合计")
+        cards.append((total_label, _fmt(total if total is not None else s.sum())))
         cards.append(("最高", _fmt(s.max())))
-        if len(df) > 1:
-            cards.append(("平均", _fmt(s.mean())))
+        if group_count > 1:
+            cards.append(("平均", _fmt(mean if mean is not None else s.mean())))
     if len(cards) < 2:
         cards.append(("字段数", f"{len(df.columns)}"))
     inner = "".join(
@@ -199,8 +206,8 @@ def _resolve_chart(ctx: ToolContext, name: str) -> Path | None:
         add(ctx.sandbox.resolve(raw, must_exist=True))
     except Exception:  # noqa: BLE001
         pass
-    # 2) 旧版按 run 建目录时留下的路径
-    for cand in (ctx.artifacts_dir / raw, ctx.artifacts_dir / base,
+    # 2) 旧版按 run 建目录时留下的路径（只用文件名，绝不拼原始 ../ 或绝对路径）
+    for cand in (ctx.artifacts_dir / base,
                  ctx.artifacts_dir / f"{base}.svg"):
         add(cand)
     # 3) 新的分类目录
@@ -209,7 +216,7 @@ def _resolve_chart(ctx: ToolContext, name: str) -> Path | None:
             root = ctx.sandbox.resolve_write(sub)
         except Exception:  # noqa: BLE001
             continue
-        for cand in (root / base, root / f"{base}.svg", root / raw):
+        for cand in (root / base, root / f"{base}.svg"):
             add(cand)
     # 4) 本步骤产物清单里同名的图片（模型只给 `s3` 或裸文件名时）
     for paths in (ctx.step_artifacts or {}).values():
@@ -255,13 +262,82 @@ def _chart_block(path: Path) -> str:
     suffix = path.suffix.lower()
     if suffix == ".svg":
         # 内联 SVG 会进入报告页面；模型/外部文件可能塞 script/onload/外链。
-        # 这里做最小白名单清洗，只保留图形标签和普通属性。
+        # 用**白名单**重建一棵树，而不是删掉几个已知坏标签：未知标签/属性、
+        # 事件、href/style、外部 url() 一律丢弃；DOCTYPE/ENTITY 直接拒绝。
         import re
-        svg = path.read_text(encoding="utf-8-sig")
-        svg = re.sub(r"(?is)<(script|foreignObject|iframe|object|embed)\b.*?</\1\s*>", "", svg)
-        svg = re.sub(r"(?is)<(script|foreignObject|iframe|object|embed)\b[^>]*?/?>", "", svg)
-        svg = re.sub(r"(?i)\s+on[a-z]+\s*=\s*(\"[^\"]*\"|'[^']*'|[^\s>]+)", "", svg)
-        svg = re.sub(r"(?i)(href|xlink:href)\s*=\s*(\"|')\s*javascript:[^\"']*\2", "", svg)
+        import xml.etree.ElementTree as ET
+
+        try:
+            if path.stat().st_size > 2 * 1024 * 1024:
+                raise ValueError("SVG 超过 2MB，拒绝内联；请先压缩或改用 PNG")
+        except OSError as e:
+            raise ValueError(f"SVG 读不到：{e}") from e
+        raw = path.read_text(encoding="utf-8-sig")
+        if re.search(r"(?i)<!DOCTYPE|<!ENTITY", raw):
+            raise ValueError("SVG 含 DTD/ENTITY，拒绝内联")
+        allowed_tags = {
+            "svg", "g", "path", "rect", "circle", "ellipse", "line",
+            "polyline", "polygon", "text", "tspan", "textPath", "title",
+            "desc", "defs", "marker", "linearGradient", "radialGradient",
+            "stop", "pattern", "clipPath", "mask", "use", "symbol", "a",
+        }
+        allowed_attrs = {
+            "d", "x", "y", "x1", "y1", "x2", "y2", "cx", "cy", "r", "rx",
+            "ry", "width", "height", "points", "viewBox", "preserveAspectRatio",
+            "fill", "stroke", "stroke-width", "stroke-dasharray",
+            "stroke-linecap", "stroke-linejoin", "opacity", "fill-opacity",
+            "stroke-opacity", "font-size", "font-family", "font-weight",
+            "font-style", "text-anchor", "dominant-baseline", "letter-spacing",
+            "transform", "offset", "stop-color", "stop-opacity", "id",
+            "marker-start", "marker-mid", "marker-end", "markerWidth",
+            "markerHeight", "refX", "refY", "orient", "clip-path", "mask",
+        }
+
+        def _local(name: str) -> str:
+            return str(name or "").split("}")[-1]
+
+        def _value_ok(value: str) -> bool:
+            low = str(value or "").lower()
+            if "javascript:" in low or "data:" in low or "expression(" in low:
+                return False
+            for ref in re.findall(r"url\(\s*([^)]*)\)", low):
+                if not ref.strip().strip("'\"").startswith("#"):
+                    return False
+            return True
+
+        def _rebuild(node):
+            tag = _local(node.tag)
+            if tag not in allowed_tags:
+                return None
+            attrs = {}
+            for key, value in (node.attrib or {}).items():
+                name = _local(key)
+                if name.lower().startswith("on") or name.lower() in (
+                        "href", "style", "class"):
+                    continue
+                if name not in allowed_attrs or not _value_ok(value):
+                    continue
+                attrs[name] = value
+            new = ET.Element(tag, attrs)
+            new.text = node.text
+            new.tail = node.tail
+            for child in list(node):
+                got = _rebuild(child)
+                if got is not None:
+                    new.append(got)
+            return new
+
+        try:
+            root = ET.fromstring(raw)
+        except ET.ParseError as e:
+            raise ValueError(f"SVG 不是合法 XML：{e}") from e
+        if _local(root.tag) != "svg":
+            raise ValueError("不是 SVG 图形")
+        rebuilt = _rebuild(root)
+        if rebuilt is None:
+            raise ValueError("SVG 根节点不合法")
+        rebuilt.set("xmlns", "http://www.w3.org/2000/svg")
+        svg = ET.tostring(rebuilt, encoding="unicode")
         return f'<div class="card">{svg}</div>'
     import base64
 
@@ -271,6 +347,11 @@ def _chart_block(path: Path) -> str:
     }.get(suffix)
     if not mime:
         raise ValueError(f"不支持的图表格式：{suffix}")
+    try:
+        if path.stat().st_size > 8 * 1024 * 1024:
+            raise ValueError("图表位图超过 8MB，拒绝内联；请压缩后再放报告")
+    except OSError as e:
+        raise ValueError(f"图表读不到：{e}") from e
     b64 = base64.b64encode(path.read_bytes()).decode("ascii")
     return (f'<div class="card"><img alt="{_esc(path.name)}" '
             f'src="data:{mime};base64,{b64}" style="max-width:100%;height:auto">'
@@ -314,9 +395,11 @@ def _render_report(
         missing_charts.append(name)
 
     frames, table_html = [], ""
+    missing_tables = []
     for sid in tables:
         df = ctx.data_store.get(sid)
         if df is None:
+            missing_tables.append(sid)
             continue
         frames.append(df)
         table_html += _table_html(df, table_title)
@@ -346,10 +429,11 @@ def _render_report(
             error="报告没有任何内容：charts、tables、summary、conclusion 全为空",
         )
 
+    # filename 允许带子目录（output_path 会按段校验并归到 output/docs/html/）；
+    # 以前先过 safe_name 会把 "docs/html/报告.html" 拼成 "docshtml报告.html"。
     name = filename.strip() or "report.html"
     if not name.lower().endswith(".html"):
         name += ".html"
-    name = ctx.sandbox.safe_name(name)
 
     html = TEMPLATE.format(
         kicker="数据分析报告",
@@ -375,10 +459,23 @@ def _render_report(
         return ToolResult(ok=False, error_code=getattr(e, "code", "BAD_ARGS"),
                           error=str(e))
     name = out.name
-    out.write_text(html, encoding="utf-8")
+    try:
+        atomic_write_text(out, html)
+        if out.stat().st_size <= 0:
+            raise OSError("写入后是 0 字节")
+    except OSError as e:
+        try: out.unlink(missing_ok=True)
+        except OSError: pass
+        return ToolResult(
+            ok=False, error_code="FILE_LOCKED" if isinstance(e, PermissionError)
+            else "EXPORT_FAILED",
+            error=f"写不进报告 {out.name}：{e}",
+        )
 
     if missing_charts:
         warnings.append(f"找不到图表 {missing_charts}，已在报告中跳过")
+    if missing_tables:
+        warnings.append(f"找不到数据表 {missing_tables}，已在报告中跳过")
     # 把结论原文塞进 summary：下游 planner/verify 只看得到 summary/board，
     # 看不到 HTML 里面；不暴露它就会反复猜“报告到底有没有写数字”。
     concl_preview = " ".join(str(conclusion or "").split())[:220]

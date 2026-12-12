@@ -2,7 +2,7 @@
 # ruff: noqa: F401
 """经典主循环（classic）。
 
-规划 → 执行 → 失败重规划 → 收尾。模块级辅助函数复用 `app.loop_common`，
+规划 → 执行 → 失败重规划 → 收尾。模块级辅助函数复用 `app.executor`，
 本模块只负责一次运行的状态机。
 """
 from __future__ import annotations
@@ -11,26 +11,50 @@ import json
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
 
 from . import attempts, evidence, log, resume
 from .atomic import atomic_write_json
 from .config import Config, apply_network
 from .context_window import info as context_info
-from .loop_common import (DELIVERABLE_KINDS, DIAG_LABELS, INTERNAL_ERROR_CODES,
-                       KIND_MAP, NEED_INPUT_CODES, THINK_FLUSH, ThinkPump, WaitHint,
-                       _diagnose, _ensure_network, _fact_line, _now,
-                       _remember_turn, _sanity_block, memory_for_prompt,
-                       pick_parallel_batch)
+from .executor import (
+    DELIVERABLE_KINDS,
+    DIAG_LABELS,
+    INTERNAL_ERROR_CODES,
+    KIND_MAP,
+    NEED_INPUT_CODES,
+    NO_RETRY_CODES,
+    THINK_FLUSH,
+    ThinkPump,
+    ThreadLLM,
+    WaitHint,
+    _diagnose,
+    _ensure_network,
+    _fact_line,
+    _now,
+    _remember_turn,
+    _sanity_block,
+    memory_for_prompt,
+    pick_parallel_batch,
+)
 from .llm import LLM
-from .planner import (PlanAbort, PlanFailed, PlanProgress, PlanRedirected,
-                      Planner, RunCancelled, _arg_refs, answer_insufficient)
+from .planner import (
+    PlanAbort,
+    PlanFailed,
+    Planner,
+    PlanProgress,
+    PlanRedirected,
+    RunCancelled,
+    _arg_refs,
+    answer_insufficient,
+)
 from .progress import ProgressLedger
 from .registry import ToolContext, ToolRegistry
 from .runtime import RunSession
 from .sandbox import Sandbox
 from .schemas import Plan, Step, ToolResult
-from .subagent import (SubResult, run_step as run_sub_step, run_sub_task,
-                       sub_config)
+from .subagent import SubResult, run_sub_task, sub_config
+from .subagent import run_step as run_sub_step
 
 TITLE_SYSTEM = (
     "把用户这句话缩成一个标题，用来认出这段对话。"
@@ -66,10 +90,10 @@ class _Run:
     _PLAN_REDIRECT_MAX = 3
     _TITLE_SYSTEM = TITLE_SYSTEM
 
-    def __init__(self, session: RunSession, task: str,
-                 cfg: Config, registry: ToolRegistry,
-                 sandbox: Sandbox,
-                 context: list[dict] | None=None,
+    def __init__(self, session: RunSession, task: str, 
+                 cfg: Config, registry: ToolRegistry, 
+                 sandbox: Sandbox, 
+                 context: list[dict] | None=None, 
                  conversation=None, home_node: str='') -> None:
         self.session = session
         self.task = task
@@ -89,7 +113,7 @@ class _Run:
         self.out_dir = self.cfg.write_dir / self.run_id
         self.run_dir.mkdir(parents=True, exist_ok=True)
         self.out_dir.mkdir(parents=True, exist_ok=True)
-        (self.run_dir / "task.txt").write_text(self.task, encoding="utf-8")
+        # task 已在 meta.json 里；不再单独写 task.txt。
         # 读区与写区重叠时打开"原件保护"：运行前就存在的文件，改写前先备份到
         # runs/<run_id>/backup/。不重叠时这是一次空操作。
         self.sandbox.begin_run(self.run_dir / "backup", time.time_ns(),
@@ -138,6 +162,10 @@ class _Run:
             progress=ProgressLedger(),
         )
         self.planner = Planner(self.cfg, self.registry, self.ctx)
+        # 工具里的二次扩写（create_pptx 等）通过 ctx.llm 调模型。不要直接共享
+        # `planner.llm`：并行批里几个线程会互相覆盖 last_finish_reason，而且执行期
+        # 扩写不该占用规划器的实例。代理按线程懒建独立实例，仍计入本轮用量。
+        self.ctx.llm = ThreadLLM(self.new_llm)
 
         # 从 AI 用的模型：凭据换成 SUB_* 那套（没填就继承主 AI），其余与主 AI 一致。
         # 只在开了并行时才建 —— 关掉的行为了解成"这功能不存在"，不该残留任何状态。
@@ -197,7 +225,9 @@ class _Run:
         self.idx = 0
         self.executed = 0
         self.replans = 0
-        self.status = "done"
+        # 运行中一律是 running：终态由 `_finish` 写。这里如果先写 "done"，
+        # `record_step` 每步落的 resume.json 都会是 done，下次「继续」会误判已跑完。
+        self.status = "running"
         self.message = ""
         self.degraded: list[str] = []      # 联网步骤失败的记录，最终在提示里说明
         # 用户主动跳过、或者放弃重规划的那几步。和 degraded 分开：
@@ -239,9 +269,12 @@ class _Run:
             self.step_briefs = [str(x) for x in (self._resume_data.get("briefs") or [])]
             self.step_summaries = [str(x) for x in (self._resume_data.get("summaries") or [])]
             self.turn_facts = [str(x) for x in (self._resume_data.get("facts") or [])]
+            # 上一轮用户明确跳过/被重规划放弃的步骤，收尾时仍要如实说起
+            self.skipped = [str(x) for x in (self._resume_data.get("skipped") or [])]
 
         if self.plan.kind == "chat":
             # 闲聊：直接把话回给用户，不进工具循环
+            self.status = "done"
             self.message = "对话结束"
             self.emit({"type": "assistant_reply", "text": self.plan.reply or "我在，你说。"})
             self.replied = True
@@ -252,6 +285,10 @@ class _Run:
             # 逐个赋值迟早漏一个，而漏掉的那轮记忆里就只剩"任务完成"
             self.answer_text = str(event.get("text") or "")
         event["ts_iso"] = _now()
+        if (event.get("type") == "thinking_delta"
+                and not getattr(self.cfg, "run_debug", False)):
+            self.session.emit(event)
+            return
         # 并行跑的时候几个从 AI 会同时调到这里：不加锁的话两个线程各自 open("a")
         # 写一行，虽然大概率不撕行，但顺序完全不可预测 —— 事后复盘会看到
         # "先结束再开始"。加锁只为一个稳定的时间线。
@@ -259,6 +296,10 @@ class _Run:
             with self.trace_path.open("a", encoding="utf-8") as f:
                 f.write(json.dumps(event, ensure_ascii=False, default=str) + "\n")
         self.session.emit(event)
+
+    def _save_plan(self, plan) -> None:
+        if getattr(self.cfg, "run_debug", False):
+            atomic_write_json(self.run_dir / "plan.json", plan.public(), indent=2)
 
     def write_meta(self, **fields) -> None:
         payload = {
@@ -273,12 +314,21 @@ class _Run:
             "started_at": self.started_at,
             # 会话 id：历史栏点开旧记录时靠它接上当时的上下文
             "conversation_id": getattr(self.conversation, "id", "") if self.conversation else "",
+            # 远程发起的轮次：远程历史列表只能看到自己的，不能枚举电脑本机的任务。
+            "remote": bool(getattr(self.session, "remote_run", False)),
         }
         payload.update(fields)
         try:
             atomic_write_json(self.run_dir / "meta.json", payload, indent=1)
         except OSError:
             pass
+
+    def new_llm(self) -> LLM:
+        """执行期旁路调用（工具扩写）用的实例：与主模型同配置，独立 usage。"""
+        llm = LLM(self.cfg)
+        with self._agent_lock:
+            self._sub_llms.append(llm)
+        return llm
 
     def new_sub_llm(self) -> LLM:
         llm = LLM(sub_config(self.cfg))
@@ -293,6 +343,14 @@ class _Run:
         with self._agent_lock:
             self.agent_seq += 1
             agent_no = self.agent_seq
+        # 子智能体看不到主对话。把最近几步的结论截断后带过去，它才知道
+        # 前面已经查过什么、数据长什么样；整段带又会把提示词撑爆，所以各截 300 字。
+        recent = [b[:300] for b in self.step_briefs[-4:] if b]
+        if recent:
+            extra = "【前面步骤的结论（摘要，可能已截断）】\n" + "\n".join(
+                f"- {b}" for b in recent)
+            hint = f"{hint}\n{extra}" if hint else extra
+            hint = hint[:1200]
         return run_sub_task(goal, hint, self.ctx, self.registry, self.new_sub_llm(), self.cfg,
                             agent=f"task-{agent_no}")
 
@@ -328,10 +386,13 @@ class _Run:
 
     def _plan_tap(self, think, progress: PlanProgress):
         def tap(kind: str, text: str) -> None:
+            if kind == "reset":
+                think.reset()
+                return
             progress.feed(kind, text)
             think(kind, text)
         return tap
-
+     
     def _compact_context(self) -> None:
         conv = self.conversation
         if conv is None or self.cfg.mock:
@@ -390,7 +451,7 @@ class _Run:
         raise PlanFailed(
             "按你的说明重排了几次，还是没定下来。"
             "先把范围缩小一点（比如只做第一章），再试一次。")
-
+    
     def _watch_plan(self, th, box, progress: PlanProgress, abort: PlanAbort):
         check_s = float(getattr(self.cfg, "plan_check_s", 240.0) or 0)
         next_check = time.time() + check_s if check_s > 0 else 0.0
@@ -440,7 +501,7 @@ class _Run:
             abort.set(self._QUICK_GUIDE)
             return "redirect", self._QUICK_GUIDE
         return None                          # wait / 超时未答
-
+     
     def _ask_plan_stall(self, waited: float, progress: PlanProgress, th) -> str:
         request = {
             "kind": "plan_stall",
@@ -476,7 +537,7 @@ class _Run:
                 return "stop"
             time.sleep(0.2)
         return str(box.get("v") or "wait")
-
+    
     def _ask_step_fail(self, step, result) -> str:
         request = {
             "kind": "step_fail",
@@ -492,7 +553,7 @@ class _Run:
             return self.session.ask_choice(request, list(self._FAIL_CHOICES))
         except Exception:  # noqa: BLE001 —— 问不出去就按"停下"，不猜用户的意思
             return "stop"
-
+ 
     def _kick_title(self) -> None:
         conv = self.conversation
         if conv is None or self.cfg.mock:
@@ -635,7 +696,7 @@ class _Run:
         # 计划一出来就知道这轮是聊天还是干活，立刻更新记录上的类型
         self.write_meta(kind=self.plan.kind)
 
-        atomic_write_json(self.run_dir / "plan.json", self.plan.public(), indent=2)
+        self._save_plan(self.plan)
         return self.plan
 
     def _save_resume(self, status: str | None=None) -> dict:
@@ -644,26 +705,31 @@ class _Run:
         done = [st.id for st in self.steps if st.status == "done"]
         # 只给"后面还没执行的步骤真的引用到"的已完成步骤存 DataFrame：
         # 不然每步都写一份大表，resume.json 会长到几十 MB。
+        # 已跳过的步骤不会再执行，它对前面结果的引用不用再保留。
         needed: set[str] = set()
         for st in self.steps:
-            if st.status != "done":
+            if st.status not in ("done", "skipped"):
                 needed |= set(st.depends_on) | _arg_refs(st.args)
         frame_ids = [sid for sid in done if sid in needed]
         payload = {
             "run_id": self.run_id,
             "task": self.task,
-            "status": status or getattr(self, "status", "") or "running",
+            # 运行期间一律 running；终态只在 `_finish` 里显式传入。
+            "status": status or "running",
             "message": getattr(self, "message", "") or "",
             "plan": self.plan.public(),
             "done": done,
             "total": len(self.steps),
+            # 跳过/被放弃的步骤也要落盘：续跑只对剩余 pending 步骤下手。
+            "skipped": list(getattr(self, "skipped", []) or []),
             # 结论/事实各留最近几条：续跑后的收尾总结要有话说，又不能无限长
             "briefs": self.step_briefs[-8:],
             "summaries": self.step_summaries[-8:],
             "facts": self.turn_facts[-6:],
             # 已完成步骤的结果：`from_step` / `render_report` 续跑时还引用它们
             "results": resume.pack_results(
-                {sid: r.trace_dict() for sid, r in self.ctx.step_results.items()}, done),
+                {sid: r.trace_dict() for sid, r in self.ctx.step_results.items()},
+                done, needed=needed),
             # `trace_dict` 不带 frame，单独存一份被引用的 DataFrame
             "frames": resume.pack_frames(self.ctx.step_results, frame_ids),
             "artifacts": [a.get("path", "") for a in self.session.artifacts][-12:],
@@ -715,8 +781,10 @@ class _Run:
             return None
 
         data = resume.load(self.cfg.runs_dir / run_id)
-        if not data or str(data.get("status") or "") == "done":
+        if not data:
             return None
+        # 不能只看 status=="done"：旧快照/异常路径可能在没跑完时写了 done。
+        # 是否还能续跑，以 plan 里的完成步数与总步数为准。
         try:
             plan = Plan.model_validate(data.get("plan") or {})
         except Exception:  # noqa: BLE001 —— 计划文件坏了就当没有，重新规划
@@ -726,12 +794,18 @@ class _Run:
 
         done = [sid for sid in (data.get("done") or [])
                 if any(st.id == sid for st in plan.steps)]
-        if not done:
+        # 全部做完（或做不了）就没有续跑意义；done<total 即使 status=done 也继续。
+        if not done or len(done) >= len(plan.steps):
             return None
 
-        # 已完成的步骤标成 done：界面直接显示"已跑完"，执行器也会跳过它们
+        # 已完成标 done；**原本是 skipped/failed 的保留原状态**，只把真正没跑过的
+        # （pending/running/缺失）重置为 pending。旧写法把 skipped 也设成 pending，
+        # 续跑时会把用户明确跳过的步骤原样重做一遍。
         for st in plan.steps:
-            st.status = "done" if st.id in done else "pending"
+            if st.id in done:
+                st.status = "done"
+            elif st.status not in ("skipped", "failed"):
+                st.status = "pending"
         # 结果装回上下文 —— 后面的步骤还在按 id 引用它们（write_file 的 from_step、
         # render_report 的 charts）。少了这一块，续跑的第一步就会报"没有 s2 这一步的结果"。
         for sid, raw in (data.get("results") or {}).items():
@@ -754,9 +828,12 @@ class _Run:
             if frame is not None:
                 self.ctx.data_store[str(sid)] = frame
 
-        pending = [i for i, st in enumerate(plan.steps) if st.id not in done]
+        pending = [i for i, st in enumerate(plan.steps)
+                   if st.status not in ("done", "skipped")]
+        if not pending:
+            return None
         self._resume_data = data
-        self._resume_start = pending[0] if pending else len(plan.steps)
+        self._resume_start = pending[0]
         self._resume_done = list(done)
 
         nxt = plan.steps[self._resume_start] if self._resume_start < len(plan.steps) else None
@@ -768,13 +845,17 @@ class _Run:
         # 而不是一排没有内容的灰条（那些 step_end 是上一轮发的，这一轮收不到）。
         results = data.get("results") or {}
         for st in plan.steps:
+            if st.status == "skipped":
+                self.emit({"type": "step_end", "step_id": st.id, "status": "skipped",
+                           "duration_ms": None, "summary": "上一轮已跳过（不会重做）",
+                           "result": None, "resumed": True})
             if st.status != "done":
                 continue
             res = results.get(st.id) or {}
             self.emit({"type": "step_end", "step_id": st.id, "status": "done",
                        "duration_ms": None, "summary": str(res.get("summary") or ""),
                        "result": res or None, "resumed": True})
-        atomic_write_json(self.run_dir / "plan.json", plan.public(), indent=2)
+        self._save_plan(plan)
         self.write_meta(kind=plan.kind)
         return plan
 
@@ -797,30 +878,88 @@ class _Run:
             self.step_summaries.append(text)
         if res.ok:
             self.turn_facts.append(_fact_line(tool, args, res.summary))
-        if res.artifacts:
+        if res.ok and res.artifacts:
             self.ctx.step_artifacts[st.id] = list(res.artifacts)
         self.ctx.step_results[st.id] = res
-        for a in res.artifacts:
-            entry = {"path": a, "step": st.id}
-            if entry not in self.session.artifacts:
-                self.session.artifacts.append(entry)
+        if res.ok:
+            for a in res.artifacts:
+                entry = {"path": a, "step": st.id}
+                if entry not in self.session.artifacts:
+                    self.session.artifacts.append(entry)
         # 每步都落一份断点：用户随时可能按停止，程序也可能被杀
         self._save_resume()
 
     def _drop_new_written(self, before: int, protected: set[str]) -> list[str]:
         dropped: list[str] = []
-        for p in self.ctx.written[before:]:
+        for p in list(self.ctx.written[before:]):
             try:
-                if p.name in protected:
+                # protected 可能是虚拟路径（更精确），也可能是旧调用方传的
+                # basename；两种都认，避免同名不同目录被误删/误保护。
+                rel = self.ctx.sandbox.rel(p)
+                if p.name in protected or rel in protected:
                     continue
                 if p.is_file():
                     p.unlink()
-                    dropped.append(p.name)
-            except OSError:
+                    # 返回虚拟相对路径而不是 basename：attempts.purge 按路径
+                    # 精确匹配，两个目录里同名产物（images/x.png / docs/x.png）
+                    # 不会互相摘错。
+                    dropped.append(rel)
+                    self.ctx.written.remove(p)
+            except (OSError, ValueError):
                 continue
         return dropped
 
-    def run_batch(self, idxs: list[int]) -> int | None:
+    def _replan_on_warnings(self, step: Step, result: ToolResult) -> str:
+        """并行批里"成功但结果不可信"的统一重规划入口。
+
+        返回 `"replanned"`（已插入新步骤）/ `"none"`（不值得或没给出新步骤）/
+        `"cancelled"`（用户在重规划期间停止）。调用方负责 idx 推进。
+        """
+        if not result.ok or not result.needs_replan:
+            return "none"
+        reason = result.replan_reason or "结果不可信"
+        can_replan = (self.replans < self.cfg.max_replans
+                      and step.tool not in ("render_report", "create_pptx", "edit_pptx"))
+        if not can_replan:
+            return "none"
+
+        self.replans += 1
+        self.emit({"type": "notice", "level": "warn",
+              "message": f"第 {step.id} 步结果异常：{reason}，触发重规划（第 {self.replans} 次）"})
+        think = ThinkPump(self.emit, "replan", f"第 {step.id} 步结果异常，正在重新规划")
+        try:
+            done_steps = [s for s in self.steps if s.status == "done"]
+            keep_ctx = [*self.steps[: self.idx + 1],
+                        *[s for s in self.steps[self.idx + 1:] if s.status == "done"]]
+            new_steps, why = self.planner.replan(
+                self.task, done_steps, step, result,
+                on_delta=think, existing=keep_ctx)
+            think.close(True)
+        except RunCancelled:
+            think.close(False)
+            self.status = "cancelled"
+            self.message = "已按你的要求停止本次运行"
+            self.emit({"type": "notice", "level": "warn", "message": self.message})
+            return "cancelled"
+        except Exception as e:  # noqa: BLE001
+            think.close(False)
+            new_steps, why = [], f"重规划本身失败：{type(e).__name__}: {e}"
+
+        if not new_steps:
+            self.emit({"type": "notice", "level": "warn",
+                  "message": f"重规划未给出新步骤（{why}），继续按原计划推进"})
+            return "none"
+
+        self.emit({"type": "replan", "reason": why,
+              "failed_step": step.id, "added": len(new_steps)})
+        keep_done = [s for s in self.steps[self.idx + 1:] if s.status == "done"]
+        self.steps = (self.steps[: self.idx + 1] + keep_done + new_steps)
+        self.plan.steps = self.steps
+        self.idx += 1
+        self.emit({"type": "plan", "plan": self.plan.public(), "source": "replan"})
+        return "replanned"
+
+    def run_batch(self, idxs: list[int]) -> tuple[int | None, list[tuple[int, SubResult]]]:
         with self._agent_lock:
             base = self.agent_seq
             self.agent_seq += len(idxs)
@@ -854,15 +993,29 @@ class _Run:
                 log.exc("[subagent]", e, note=f"步骤 {st.id}（{st.tool}）")
                 return j, None
 
-        with ThreadPoolExecutor(max_workers=max(1, len(idxs))) as pool:
-            futures = [pool.submit(one, j, f"sub-{base + k + 1}")
-                       for k, j in enumerate(idxs)]
+        pool = ThreadPoolExecutor(max_workers=max(1, len(idxs)))
+        futures = [pool.submit(one, j, f"sub-{base + k + 1}")
+                   for k, j in enumerate(idxs)]
+        cancelled = False
+        try:
             for f in as_completed(futures):
+                if self.session.cancelled.is_set():
+                    # 用户点了停止：别再等后面的批次；排队的直接取消，
+                    # 正在跑的那个由 run_step 自己的 cancel 检查尽快退出。
+                    cancelled = True
+                    for g in futures:
+                        g.cancel()
+                    break
                 j, r = f.result()
                 out[j] = r
+        finally:
+            # cancel_futures 只在停止时用得上；正常路径 wait=True 的行为不变。
+            pool.shutdown(wait=True, cancel_futures=cancelled)
 
         first_bad: int | None = None
+        warn: list[tuple[int, SubResult]] = []   # 成功但"结果不可信"的步骤，交主循环统一决定
         claimed: set[str] = set()       # 被成功步骤认领的产物文件名
+        claimed_paths: set[str] = set()  # 同一批产物的虚拟路径（更精确）
         for j in idxs:
             st = self.steps[j]
             r = out.get(j)
@@ -897,6 +1050,10 @@ class _Run:
             if res.ok:
                 self.done_ids.add(st.id)
                 claimed |= attempts.basenames(res.artifacts)
+                claimed_paths |= {str(a) for a in (res.artifacts or [])}
+                # ok=True + warning 不在批内各自重规划，汇总回主循环只决定一次。
+                if res.needs_replan:
+                    warn.append((j, r))
             elif first_bad is None:
                 first_bad = j
 
@@ -904,8 +1061,10 @@ class _Run:
         if first_bad is not None:
             touched = attempts.touched(files_before, attempts.snapshot(self.out_dir))
             dropped = attempts.discard(
-                self.out_dir, [n for n in touched if n not in claimed])
-            dropped += self._drop_new_written(written_before, claimed)
+                self.out_dir,
+                [n for n in touched if Path(n).name not in claimed])
+            dropped += self._drop_new_written(written_before,
+                                               claimed | claimed_paths)
             if dropped:
                 attempts.purge(self.session.artifacts, self.ctx.step_artifacts, dropped)
                 self.emit({"type": "notice", "level": "info",
@@ -918,7 +1077,7 @@ class _Run:
         self.par_batches += 1
         self.par_steps += len(idxs)
         self.par_wall_ms += int((time.time() - batch_t0) * 1000)
-        return first_bad
+        return first_bad, warn
 
     def _missing_escalate(self, step, result) -> str | None:
         if result.error_code != "MISSING_ARGS" or not result.notes:
@@ -953,9 +1112,11 @@ class _Run:
 
     def _run_steps(self) -> None:
         while self.idx < len(self.steps):
-            # 跳过已经完成的步骤：并行批里一步失败时，同批里**已经成功**的
-            # 兄弟步骤还留在 idx 之后；不跳过会把它们原样再执行一遍。
-            while self.idx < len(self.steps) and self.steps[self.idx].status == "done":
+            # 跳过已经完成的步骤，也跳过用户明确跳过/被重规划放弃的步骤：
+            # 并行批里一步失败时，同批里**已经成功**的兄弟步骤还留在 idx 之后；
+            # 不跳过会把它们原样再执行一遍。skipped 同理，续跑不能重做。
+            while (self.idx < len(self.steps)
+                   and self.steps[self.idx].status in ("done", "skipped")):
                 self.idx += 1
             if self.idx >= len(self.steps):
                 break
@@ -992,9 +1153,19 @@ class _Run:
             if len(batch) > 1:
                 self.emit({"type": "parallel_start", "steps": [self.steps[j].id for j in batch],
                       "count": len(batch)})
-                bad = self.run_batch(batch)
+                bad, warns = self.run_batch(batch)
                 if bad is None:
                     self.idx = batch[-1] + 1
+                    if warns:
+                        # 批里全是成功步，但有的结果"不可信"：只在这里决定一次，
+                        # 不再让每个成功步各自触发一轮重规划。取第一条即可。
+                        j, r = warns[0]
+                        self.idx = j
+                        action = self._replan_on_warnings(self.steps[j], r.result)
+                        if action == "cancelled":
+                            break
+                        if action != "replanned":
+                            self.idx = batch[-1] + 1
                     continue
                 for j in batch:
                     if self.steps[j].status == "failed":
@@ -1006,6 +1177,9 @@ class _Run:
                         # 所以还要打 `retry_solo`，两者一起才能保证"失败一次就不再成批"。
                         self.steps[j].parallel = False
                         self.steps[j].retry_solo = True
+                # retry_solo 现在随 plan.public() 一起落快照（见 schemas.Step），
+                # 这里再存一次，确保"批失败后立刻中断"也有 persisted 标记。
+                self._save_resume("running")
                 self.idx = bad
                 continue
 
@@ -1056,9 +1230,13 @@ class _Run:
             if not result.ok:
                 touched = attempts.touched(files_before, attempts.snapshot(self.out_dir))
                 dropped = attempts.discard(self.out_dir, touched)
+                # 只保护**此前已登记成功**的产物；本步自己上报的 artifacts
+                # 是刚写的半成品，失败时必须一起清掉。
                 protected = attempts.basenames(
-                    [a.get("path", "") for a in self.session.artifacts]
-                    + list(result.artifacts or []))
+                    [a.get("path", "") for a in self.session.artifacts])
+                protected |= {str(a.get("path", ""))
+                              for a in self.session.artifacts
+                              if isinstance(a, dict)}
                 dropped += self._drop_new_written(written_before, protected)
                 if dropped:
                     # 文件删了，产物清单也得跟着清：失败步可能先上报过它
@@ -1102,6 +1280,18 @@ class _Run:
                 self.status = "failed"
                 self.message = (
                     f"第 {step.id} 步执行失败：{result.error}"
+                )
+                self.emit({"type": "notice", "level": "err", "message": self.message})
+                break
+
+            if result.error_code in NO_RETRY_CODES:
+                # 确定性/环境性错误（文件被占用、缺依赖、远程只读、地址被策略挡下、
+                # 用户拒绝…）：换算法也绕不过去，重规划只会在同一个错误上再撞一次。
+                # 直接停，把怎么解开这件事留给用户。
+                self.status = "failed"
+                self.message = (
+                    f"第 {step.id} 步执行失败（{result.error_code}）："
+                    f"{result.error or result.summary or '需要你处理后才能继续'}"
                 )
                 self.emit({"type": "notice", "level": "err", "message": self.message})
                 break
@@ -1165,20 +1355,23 @@ class _Run:
                 # 后面「整理资料」那步会自动去抓别的来源；省下的 60-80 秒比多一次重规划更值。
                 if not result.ok and self.registry.is_network(step.tool) and self.ctx.web_notes:
                     self.degraded.append(f"{step.id}:{result.error_code}")
+                    step.status = "skipped"
                     self.emit({"type": "notice", "level": "warn",
                           "message": f"第 {step.id} 步联网失败（{result.error_code}），"
                                      "跳过它，用已检索到的资料继续"})
+                    self._save_resume("running")
                     self.idx += 1
                     continue
 
-                reason = (
-                    result.error if not result.ok else "；".join(result.warnings)
+                reason = result.replan_reason or (
+                    result.error if not result.ok else ""
                 ) or "结果不可信"
 
                 # 报告已经产出但有小瑕疵，不值得再重规划，直接收尾
                 can_replan = (
                     self.replans < self.cfg.max_replans
-                    and not (step.tool == "render_report" and result.ok)
+                    and not (step.tool in ("render_report", "create_pptx", "edit_pptx")
+                             and result.ok)
                 )
                 if can_replan:
                     self.replans += 1
@@ -1189,8 +1382,14 @@ class _Run:
                         # 把**所有**已完成步骤带进去：并行批里成功的兄弟步骤
                         # 可能排在失败步后面，只传前缀会让重规划误以为它们没做。
                         done_steps = [s for s in self.steps if s.status == "done"]
+                        # 保留名按“重规划后实际留下的步骤”算：失败步 + 之前所有
+                        # 步骤 + 后面已成功的兄弟，避免新步骤复用旧 id。
+                        keep_ctx = [*self.steps[: self.idx + 1],
+                                    *[s for s in self.steps[self.idx + 1:]
+                                      if s.status == "done"]]
                         new_steps, why = self.planner.replan(self.task, done_steps, step, result,
-                                                        on_delta=think)
+                                                             on_delta=think,
+                                                             existing=keep_ctx)
                         think.close(True)
                     except RunCancelled:
                         think.close(False)
@@ -1211,10 +1410,15 @@ class _Run:
                         # 续跑快照也会漏掉它们。
                         keep_done = [s for s in self.steps[self.idx + 1:]
                                      if s.status == "done"]
+                        # 失败步被新步骤取代了：标成终态 skipped，续跑快照不会
+                        # 把它重置成 pending 再执行一遍（"先做错了再被换掉"）。
+                        if not result.ok:
+                            step.status = "skipped"
                         self.steps = (self.steps[: self.idx + 1] + keep_done
                                       + new_steps)
                         self.plan.steps = self.steps
                         self.idx += 1
+                        self._save_resume("running")
                         self.emit({"type": "plan", "plan": self.plan.public(), "source": "replan"})
                         continue
 
@@ -1241,9 +1445,11 @@ class _Run:
                                          "还是不行，这次按失败处理"})
                     if pick == "skip":
                         self.skipped.append(f"{step.id}")
+                        step.status = "skipped"
                         self.emit({"type": "notice", "level": "warn",
                               "message": f"第 {step.id} 步失败（{result.error}），"
                                          "已按你的选择跳过，继续执行后面的步骤"})
+                        self._save_resume("running")
                         self.idx += 1
                         continue
                     self.status = "failed"
@@ -1254,6 +1460,11 @@ class _Run:
             if step.status == "done":
                 self.done_ids.add(step.id)
             self.idx += 1
+
+        # 正常跑完（没有失败/取消/中断）才写 done；running 是运行期的默认值，
+        # 不能靠"初始就是 done"来冒充成功（否则 record_step 落的断点全是 done）。
+        if self.status == "running":
+            self.status = "done"
 
     def _usage_report(self) -> dict:
         # 主 AI + 所有旁路实例（并行子任务/标题/收尾各自一个 LLM）。
@@ -1322,7 +1533,7 @@ class _Run:
                              f"这些批一共用了 {self.par_wall_ms / 1000:.1f} 秒"})
 
         # 落盘最终计划，便于事后复盘
-        atomic_write_json(self.run_dir / "plan.json", self.plan.public(), indent=2)
+        self._save_plan(self.plan)
 
         artifacts = []
         for a in self.session.artifacts:
@@ -1413,8 +1624,12 @@ class _Run:
                           "message": "摘要不足以回答，正在打开排名靠前的原文核对…"})
                     got = 0
                     for u in self.ctx.web_urls[:3]:
+                        if self.session.cancelled.is_set():
+                            break
                         r = self.registry.call("fetch_url", {"url": u, "max_chars": 3000}, self.ctx)
-                        if r.ok:
+                        data = r.data if isinstance(r.data, dict) else {}
+                        if (r.ok and str(data.get("text") or "").strip()
+                                and data.get("mode") not in ("snippet", "unavailable")):
                             got += 1
                         if got >= 2:
                             break
@@ -1509,7 +1724,7 @@ class _Run:
             if self.status == "done":
                 resume.clear(self.run_dir)
             else:
-                pending = resume.digest(self._save_resume())
+                pending = resume.digest(self._save_resume(self.status))
 
         node_id = _remember_turn(self.conversation, self.session.run_id, self.task, self.plan.kind, self.status,
                                  turn_reply, self.turn_facts, artifacts, pending=pending,
@@ -1643,6 +1858,17 @@ class _Run:
         if self._finished_emitted:
             return                    # 结束事件已经发出去了，别再补一个"失败"去打脸
         message = f"运行失败：{type(e).__name__}: {e}"
+        node_id = ""
+        try:
+            # 即使收尾失败，也要让这一轮回得到会话树上：否则界面点「重试/分支」
+            # 找不到落点，刷新后这条失败记录还会消失。
+            node_id = _remember_turn(
+                self.conversation, self.session.run_id, self.task,
+                getattr(self.plan, "kind", "task"), "failed", message,
+                list(getattr(self, "turn_facts", []) or []), [],
+                parent=self.home_node)
+        except Exception:  # noqa: BLE001
+            node_id = ""
         try:
             self.write_meta(status="failed", message=message, finished_at=_now())
         except Exception:  # noqa: BLE001
@@ -1650,7 +1876,7 @@ class _Run:
         try:
             self.emit({"type": "run_finished", "run_id": self.run_id, "status": "failed",
                        "kind": getattr(self.plan, "kind", "task"), "message": message,
-                       "node_id": "", "duration_ms": int((time.time() - self.started) * 1000),
+                       "node_id": node_id, "duration_ms": int((time.time() - self.started) * 1000),
                        "artifacts": [], "replans": 0, "steps": 0})
         except Exception:  # noqa: BLE001
             pass

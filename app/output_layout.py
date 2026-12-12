@@ -29,7 +29,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from .sandbox import claim_path
+from .sandbox import SandboxError, claim_path
 
 TOP_CATEGORIES = {"docs", "data", "code", "images", "media", "other"}
 DOC_SUBS = {"word", "pptx", "pdf", "html", "text"}
@@ -87,7 +87,8 @@ def category_for(suffix: str) -> str:
     return CATEGORY_BY_SUFFIX.get(suffix, "other")
 
 
-def _safe_segments(name: str) -> list[str]:
+def _safe_segments(name: str, *, max_parts: int = 6, max_seg: int = 60,
+                   max_total: int = 180) -> list[str]:
     raw = str(name or "").strip().replace("\\", "/")
     if not raw:
         raise OutputNameError("文件名不能为空")
@@ -98,20 +99,20 @@ def _safe_segments(name: str) -> list[str]:
         raise OutputNameError("文件名不能为空")
     if ".." in parts:
         raise OutputNameError("路径不能包含 ..")
-    if len(parts) > 6:
-        raise OutputNameError("目录层级太深（最多 6 层）")
+    if len(parts) > max_parts:
+        raise OutputNameError(f"目录层级太深（最多 {max_parts} 层）")
     for part in parts:
         if _INVALID_CHARS.search(part):
             raise OutputNameError(f"文件名含非法字符：{part}")
         if part[-1] in " .":
             raise OutputNameError(f"文件名不能以点或空格结尾：{part}")
-        if len(part) > 60:
-            raise OutputNameError(f"单个文件名/目录名不能超过 60 字：{part[:20]}…")
+        if len(part) > max_seg:
+            raise OutputNameError(f"单个文件名/目录名不能超过 {max_seg} 字：{part[:20]}…")
         stem = part.split(".", 1)[0].lower()
         if stem in _RESERVED:
             raise OutputNameError(f"这是 Windows 保留名，不能用作文件名：{part}")
-    if len("/".join(parts)) > 180:
-        raise OutputNameError("整个相对路径太长（最多 180 字符）")
+    if len("/".join(parts)) > max_total:
+        raise OutputNameError(f"整个相对路径太长（最多 {max_total} 字符）")
     return parts
 
 
@@ -147,13 +148,20 @@ def normalized_rel(name: str, suffix: str = "") -> str:
 
 
 def _record(ctx, target: Path) -> None:
-    """记下这一步新写的文件，失败清理时只删自己刚写出来的。"""
+    """记下这一步新写的文件，失败清理时只删自己刚写出来的。
+
+    以前还会往写区根追加 `.index.jsonl`；但没有任何地方读它，claim 出来的
+    空文件 size 还固定记成 0，越积越误导。产物清单现在由 `session.artifacts`
+    和 `manifest.json` 提供，索引没有消费者，直接停写。
+    """
     written = getattr(ctx, "written", None)
-    if written is not None:
-        try:
+    if written is None:
+        return
+    try:
+        if target not in written:
             written.append(target)
-        except Exception:  # noqa: BLE001
-            pass
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def output_path(ctx, name: str, suffix: str = "", claim: bool = False) -> Path:
@@ -162,11 +170,34 @@ def output_path(ctx, name: str, suffix: str = "", claim: bool = False) -> Path:
     `claim=True` 时先占名（同名自动 `_2`），返回的是空文件，调用方直接写。
     绝对路径仍按沙箱规则放行（用户明确指到某个写区时不要硬塞分类目录）。
     """
+    if not getattr(ctx, "allow_write", True):
+        raise SandboxError(
+            "远程任务没有写入租约，不能生成或修改文件。"
+            "请到电脑「设置 → 远程」开启 30 分钟临时写入后再试。",
+            code="REMOTE_WRITE_DENIED",
+        )
     raw = str(name or "").strip().replace("\\", "/")
     if raw.startswith("/") or re.match(r"^[A-Za-z]:", raw):
         target = ctx.sandbox.resolve_write(raw)
-        existed = target.exists()
+        # 绝对路径也必须守同一套命名规则：长度、层级、保留名、非法字符、
+        # 以点/空格结尾。它只是“放在用户指定的写区位置”，不是免检通道。
+        root = next((r for r in getattr(ctx.sandbox, "write_roots", [])
+                     if target == r or r in target.parents), None)
+        if root is None:
+            raise SandboxError("绝对路径不在任何写区目录内", code="SANDBOX_VIOLATION")
+        try:
+            rel = target.relative_to(root).as_posix()
+        except ValueError as e:
+            raise OutputNameError("绝对路径无法映射到写区相对路径") from e
+        _safe_segments(rel, max_parts=32, max_seg=200, max_total=320)
+        if suffix and target.suffix.lower() != suffix.lower():
+            target = target.with_suffix(suffix)
         target.parent.mkdir(parents=True, exist_ok=True)
+        if claim:
+            target = claim_path(target.parent, target.name)
+            _record(ctx, target)
+            return target
+        existed = target.exists()
         if not existed:
             _record(ctx, target)
         return target
@@ -185,6 +216,11 @@ def output_path(ctx, name: str, suffix: str = "", claim: bool = False) -> Path:
     mount = ""
     if parts and re.fullmatch(r"output\d*", parts[0], re.IGNORECASE):
         mount = parts.pop(0)
+    if mount:
+        known = {str(m.get("name") or "") for m in ctx.sandbox.mounts()}
+        if mount.lower() not in {n.lower() for n in known}:
+            raise OutputNameError(
+                f"没有 {mount}/ 这个写区；可用的写区是 {sorted(known)}")
     rel = normalized_rel("/".join(parts), suffix)
     # 必须显式加 output 挂载点：分类名里有 `data`，而 `data/` 同时是只读
     # 挂载点。不写 output/ 的话 `data/excel/x.xlsx` 会被解析成读区的

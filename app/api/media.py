@@ -9,17 +9,29 @@ from fastapi.responses import FileResponse, JSONResponse
 from .. import media_preview, state
 from ..remote_policy import LEASE
 from ..sandbox import SandboxError
-from .remote import desktop_ok, peer_local
+from .remote import desktop_authorized, desktop_ok
 
 router = APIRouter()
+
+
+def _needs_write(request: Request) -> bool:
+    """转码相关的读/取消/取产物都要和创建口同一道门。
+
+    远程会话拿到 job_id 也不该能拉本机转码产物或取消本机任务。
+    """
+    return not (desktop_ok(request) or LEASE.active())
+
+
+def _assert_write(request: Request) -> None:
+    if _needs_write(request):
+        raise HTTPException(
+            403, "远程预览转码需要先在电脑「设置 → 远程」开启 30 分钟临时写入。")
 
 
 @router.post("/api/media/transcode")
 def media_transcode(payload: dict, request: Request):
     # 转码会跑 ffmpeg 并写缓存，属于远程写入/本机进程操作；远程必须租约。
-    if not desktop_ok(request) and not LEASE.active():
-        raise HTTPException(
-            403, "远程预览转码需要先在电脑「设置 → 远程」开启 30 分钟临时写入。")
+    _assert_write(request)
     raw = str((payload or {}).get("path") or "").strip()
     if not raw:
         raise HTTPException(400, "缺少文件路径")
@@ -51,7 +63,8 @@ def media_transcode(payload: dict, request: Request):
 
 
 @router.get("/api/media/transcode/{job_id}")
-def media_transcode_status(job_id: str):
+def media_transcode_status(job_id: str, request: Request):
+    _assert_write(request)
     job = media_preview.get(job_id)
     if job is None:
         raise HTTPException(404, "转码任务不存在或已过期")
@@ -59,14 +72,16 @@ def media_transcode_status(job_id: str):
 
 
 @router.post("/api/media/transcode/{job_id}/cancel")
-def media_transcode_cancel(job_id: str):
+def media_transcode_cancel(job_id: str, request: Request):
+    _assert_write(request)
     if not media_preview.cancel(job_id):
         raise HTTPException(404, "转码任务不存在或已结束")
     return {"ok": True}
 
 
 @router.get("/api/media/output/{job_id}")
-def media_output(job_id: str):
+def media_output(job_id: str, request: Request):
+    _assert_write(request)
     job = media_preview.get(job_id)
     if job is None or job.status != "done" or not job.output.is_file():
         raise HTTPException(404, "转码结果还没准备好")
@@ -83,7 +98,7 @@ def media_output(job_id: str):
 
 @router.get("/api/media/cache")
 def media_cache_status(request: Request):
-    if not peer_local(request):
+    if not desktop_authorized(request):
         raise HTTPException(403, "媒体缓存只能在电脑本机查看/清理")
     return JSONResponse(media_preview.cache_stats(),
                         headers={"Cache-Control": "no-store"})
@@ -91,6 +106,6 @@ def media_cache_status(request: Request):
 
 @router.delete("/api/media/cache")
 def media_cache_clear(request: Request):
-    if not peer_local(request):
+    if not desktop_authorized(request):
         raise HTTPException(403, "媒体缓存只能在电脑本机查看/清理")
     return media_preview.clear_cache()

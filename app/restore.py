@@ -27,10 +27,12 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import time
 from pathlib import Path
 
+from .atomic import atomic_write_json
 from .sandbox import SandboxError
 
 RESTORE_FILE = "restore.json"
@@ -53,8 +55,18 @@ def _restored_set(run_dir: Path) -> set[str]:
 
 
 def _backup_of(run_dir: Path, vpath: str) -> Path:
-    """备份的真实位置：运行目录 / backup / 虚拟路径。"""
-    return run_dir / "backup" / vpath
+    """备份的真实位置：运行目录 / backup / 虚拟路径。
+
+    vpath 来自 meta.json（可能被手改成盘符/绝对路径），必须校验解析后仍在
+    `runs/<id>/backup` 下，否则“还原”会去读任意本机文件。
+    """
+    base = (run_dir / "backup").resolve()
+    p = base / vpath
+    try:
+        p.resolve().relative_to(base)
+    except (OSError, ValueError):
+        return base / "__invalid_backup_path__"
+    return p
 
 
 def list_targets(run_dir: Path) -> list[dict]:
@@ -111,7 +123,17 @@ def restore(run_dir: Path, sandbox) -> dict:
                 snap.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(target, snap)
             target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(bak, target)
+            # 先写同目录临时文件再原子替换：还原是“覆盖原件”，中途断电不能
+            # 留下一个写坏的原文件。
+            tmp = target.with_name(f".{target.name}.restore-{stamp}.tmp")
+            try:
+                shutil.copy2(bak, tmp)
+                os.replace(tmp, target)
+            finally:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
             restored.append(vpath)
         except OSError as e:
             skipped.append({"path": vpath, "reason": f"{type(e).__name__}: {e}"})
@@ -119,12 +141,12 @@ def restore(run_dir: Path, sandbox) -> dict:
     # 记一笔：重复点「还原」时前端能看出哪些已经还原过
     done = _restored_set(run_dir) | set(restored)
     try:
-        (run_dir / RESTORE_FILE).write_text(json.dumps({
+        atomic_write_json(run_dir / RESTORE_FILE, {
             "at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
             "restored": sorted(done),
             "last": restored,
             "skipped": skipped,
-        }, ensure_ascii=False, indent=1), encoding="utf-8")
+        }, indent=1)
     except OSError:
         pass
 

@@ -22,6 +22,7 @@
 from __future__ import annotations
 
 import datetime as _dt
+import os
 import re
 from pathlib import Path
 from typing import Any, Literal
@@ -132,9 +133,15 @@ def _export_table(
             out = _out_path(ctx, filename, "数据表.csv", ".csv")
         except SandboxError as e:
             return ToolResult(ok=False, error_code=e.code, error=str(e))
+        tmp = out.with_name(f".{out.stem}.{os.getpid()}.tmp{out.suffix}")
         try:
-            safe.to_csv(out, index=False, encoding="utf-8-sig")   # BOM：Excel 双击不乱码
-        except OSError as e:
+            safe.to_csv(tmp, index=False, encoding="utf-8-sig")   # BOM：Excel 双击不乱码
+            if tmp.stat().st_size <= 0:
+                raise OSError("写入后是 0 字节")
+            os.replace(tmp, out)
+        except Exception as e:  # noqa: BLE001
+            try: tmp.unlink(missing_ok=True)
+            except OSError: pass
             try: out.unlink(missing_ok=True)
             except OSError: pass
             return ToolResult(
@@ -148,12 +155,18 @@ def _export_table(
             return ToolResult(ok=False, error_code=e.code, error=str(e))
         # 写盘用"人话列名"：内部列名是 value，直接落盘用户看不懂（2026-10-31）
         shown = display_frame(safe)
+        tmp = out.with_name(f".{out.stem}.{os.getpid()}.tmp{out.suffix}")
         try:
-            with pd.ExcelWriter(out, engine="openpyxl") as writer:
+            with pd.ExcelWriter(tmp, engine="openpyxl") as writer:
                 shown.to_excel(writer, index=False, sheet_name=(sheet_name or "数据")[:31])
                 ws = writer.sheets[(sheet_name or "数据")[:31]]
                 _style_sheet(ws, shown)
-        except OSError as e:
+            if tmp.stat().st_size <= 0:
+                raise OSError("写入后是 0 字节")
+            os.replace(tmp, out)
+        except Exception as e:  # noqa: BLE001
+            try: tmp.unlink(missing_ok=True)
+            except OSError: pass
             try: out.unlink(missing_ok=True)
             except OSError: pass
             return ToolResult(
@@ -546,29 +559,49 @@ def _export_document(
         return ToolResult(ok=False, error_code=e.code, error=str(e))
 
     renderer = "python-docx" if args.format != "pdf" else "fpdf2"
+    tmp = out.with_name(f".{out.name}.{os.getpid()}.tmp")
     try:
         if args.format == "pdf":
             # 文档任务统一优先 LibreOffice：先做一份真实 docx，再让
             # LibreOffice 转 PDF，排版/分页/表格与在 Word 里打开一致。
             # 没装 LibreOffice 时才退回 fpdf2。
-            if _pdf_via_libreoffice(ctx, args, frames, out):
+            if _pdf_via_libreoffice(ctx, args, frames, tmp):
                 renderer = "libreoffice-kit"
             else:
                 pdf = _pdf(ctx, args, frames)
-                pdf.output(str(out))
+                pdf.output(str(tmp))
         else:
             doc = _docx(ctx, args, frames)
-            doc.save(str(out))
+            doc.save(str(tmp))
+        # 同目录临时文件 + 原子替换：中途失败/断电不会留下半截 docx/pdf。
+        os.replace(tmp, out)
     except FileNotFoundError as e:
+        try: tmp.unlink(missing_ok=True)
+        except OSError: pass
+        try: out.unlink(missing_ok=True)
+        except OSError: pass
         return ToolResult(ok=False, error_code="FONT_MISSING", error=str(e))
     except PermissionError:
+        try: tmp.unlink(missing_ok=True)
+        except OSError: pass
+        try: out.unlink(missing_ok=True)
+        except OSError: pass
         return ToolResult(ok=False, error_code="FILE_LOCKED",
                           error=f"{out.name} 打不开写入权限——大概是同名文件正在 Word/PDF 阅读器里开着")
     except Exception as e:  # noqa: BLE001
+        try: tmp.unlink(missing_ok=True)
+        except OSError: pass
+        try: out.unlink(missing_ok=True)
+        except OSError: pass
         return ToolResult(ok=False, error_code="EXPORT_FAILED",
                           error=f"生成失败：{type(e).__name__}: {e}")
 
     size = out.stat().st_size
+    if size <= 0:
+        try: out.unlink(missing_ok=True)
+        except OSError: pass
+        return ToolResult(ok=False, error_code="EXPORT_FAILED",
+                          error="生成的文件是 0 字节，已清理，未登记为成品")
     # 与 render_report 同一纪律：summary 要带正文/来源，否则 verify 看不到 docx 里
     # 到底有没有数字，只会在“导出过 / 没导出”之间反复推演。
     body_preview = " ".join(str(args.content or "").split())[:220]

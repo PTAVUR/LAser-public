@@ -134,10 +134,16 @@ def _tool_make(ctx: ToolContext, name: str, purpose: str, code: str,
     if sample is not None:
         res = toolsmith.run_tool(cfg, slug, sample, ctx)
         data["sample"] = toolsmith.jsonable(res)
-        if res.get("ok"):
-            out += f"\n用样例参数试跑了一次，成功：{_brief(res.get('value'))}"
+        val = res.get("value")
+        sample_ok = bool(res.get("ok")) and not (
+            isinstance(val, ToolResult) and not val.ok) and not (
+            isinstance(val, dict) and val.get("ok") is False)
+        if sample_ok:
+            out += f"\n用样例参数试跑了一次，成功：{_brief(val)}"
         else:
-            out += (f"\n用样例参数试跑失败：{res.get('error')}"
+            reason = (getattr(val, "error", "") if isinstance(val, ToolResult)
+                      else val.get("error") if isinstance(val, dict) else "")
+            out += (f"\n用样例参数试跑失败：{reason or res.get('error')}"
                     "。改代码后用 replace=true 重写同一个工具。")
     else:
         out += "。下一步用 tool_run 跑一次验证，再拿结果回答用户。"
@@ -183,8 +189,16 @@ def _tool_run(ctx: ToolContext, name: str, args: dict[str, Any] | None = None) -
     if not res.get("ok"):
         return ToolResult(ok=False, error_code=res.get("error_code") or "TOOL_FAILED",
                           error=res.get("error", "工具执行失败"))
-    toolsmith.touch_run(cfg, name)
     val = res.get("value")
+    # 生成工具自己返回 ok:false 时，tool_run 不能把它包装成成功。
+    if isinstance(val, ToolResult) and not val.ok:
+        return val
+    if isinstance(val, dict) and val.get("ok") is False:
+        return ToolResult(
+            ok=False, error_code=str(val.get("error_code") or "TOOL_FAILED"),
+            error=str(val.get("error") or val.get("summary") or "生成工具执行失败"),
+        )
+    toolsmith.touch_run(cfg, name)
     summary, data = _unpack(val)
     data = toolsmith.jsonable(data)
     # 生成的工具会把成品路径放在 artifacts 里（ctx.sandbox.rel(...) 那种虚拟路径），
@@ -244,6 +258,7 @@ TOOLS = [
         # 并行时两个从 AI 会抢同一个确认槽位，所以调度器会把它排除在批次之外。
         interactive=True,
         write=True,
+        local_only=True,
     ),
     Tool(
         name="tool_run",

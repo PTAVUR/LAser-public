@@ -193,28 +193,58 @@ def _aggregate(
                 )
             work[metric] = coerced
 
-    grouped = (
+    # 先保留完整分组再截断：合计/占比/前 3 名占比必须按**全量**算，
+    # 不能拿 top N 的结果求 sum —— 30 个品类只取前 10 时，合计会少 2/3，
+    # 报告里的“总量/占比”看起来头头是道，实际全错。
+    full = (
         work.groupby(group_by, dropna=False)[metric]
         .agg(agg)
         .reset_index()
         .rename(columns={metric: "value"})
         .sort_values("value", ascending=False)
-        .head(top)
         .reset_index(drop=True)
     )
-    grouped["value"] = pd.to_numeric(grouped["value"], errors="coerce").round(4)
+    full["value"] = pd.to_numeric(full["value"], errors="coerce").round(4)
+    group_count = len(full)
+    total_value = None
+    top3_share = None
+    mean_value = None
+    try:
+        if agg in ("sum", "count"):
+            total_value = float(full["value"].sum())
+            if total_value:
+                top3_share = float(full["value"].head(3).sum()) / total_value * 100
+        if group_count:
+            mean_value = float(full["value"].mean())
+        if agg == "mean":
+            total_value = mean_value
+        elif agg == "max":
+            total_value = float(full["value"].max())
+        elif agg == "min":
+            total_value = float(full["value"].min())
+    except (TypeError, ValueError):
+        pass
+    grouped = full.head(top).reset_index(drop=True)
     # 给下游一个中文列名（value 是内部统一列名，直接印在报告里不好看）
     agg_cn = {"sum": "合计", "mean": "均值", "count": "计数", "max": "最大", "min": "最小"}[agg]
     grouped.attrs["label_map"] = {"value": f"{metric}（{agg_cn}）"}
+    grouped.attrs["agg"] = agg
+    grouped.attrs["group_count"] = group_count
+    if total_value is not None:
+        grouped.attrs["total_value"] = total_value
+    if top3_share is not None:
+        grouped.attrs["top3_share"] = top3_share
+    if mean_value is not None:
+        grouped.attrs["mean_value"] = mean_value
 
     warnings: list[str] = []
-    if len(grouped) == 0:
+    if group_count == 0:
         warnings.append("聚合结果为空：分组列可能全为空值")
-    elif len(grouped) == 1 and top > 1:
+    elif group_count == 1 and top > 1:
         # 只在"想要多组却只得一组"时才算异常。用户点名 top=1（"最高的那个"）时，
         # 1 组就是正确答案 —— 这里曾经误报，把模型引进无谓的重规划，白等九十秒。
         warnings.append("只聚出 1 组，分组维度可能选得不对（该列取值过于单一）")
-    if len(df) and grouped["value"].isna().all():
+    if len(df) and full["value"].isna().all():
         warnings.append(f"列 {metric} 全部无法转成数值")
 
     preview = grouped.astype(str).to_dict(orient="records")
@@ -226,19 +256,27 @@ def _aggregate(
         return "/".join(str(row[g]) for g in group_by)
 
     head = "、".join(f"{_key(r)} {_fmt_num(r['value'])}" for _, r in grouped.head(5).iterrows())
-    more = f" 等 {len(grouped)} 组" if len(grouped) > 5 else ""
+    more = f" 等 {group_count} 组" if group_count > 5 else ""
+    data = {
+        "group_by": group_by,
+        "metric": metric,
+        "agg": agg,
+        "rows": len(grouped),
+        "group_count": group_count,
+        "table": preview,
+        "columns": ["value"] if not group_by else [*group_by, "value"],
+    }
+    if total_value is not None:
+        data["total_value"] = total_value
+    if top3_share is not None:
+        data["top3_share"] = top3_share
+    if mean_value is not None:
+        data["mean_value"] = mean_value
     return ToolResult(
         ok=True,
-        data={
-            "group_by": group_by,
-            "metric": metric,
-            "agg": agg,
-            "rows": len(grouped),
-            "table": preview,
-            "columns": ["value"] if not group_by else [*group_by, "value"],
-        },
-        summary=(f"按 {'/'.join(group_by)} 对 {metric} 求 {agg}，得到 {len(grouped)} 组："
-                 f"{head}{more}" if len(grouped) else
+        data=data,
+        summary=(f"按 {'/'.join(group_by)} 对 {metric} 求 {agg}，得到 {group_count} 组："
+                 f"{head}{more}" if group_count else
                  f"按 {'/'.join(group_by)} 对 {metric} 求 {agg}，没有结果"),
         warnings=warnings,
         frame=grouped,

@@ -1,0 +1,21 @@
+{
+  "id": "ppt",
+  "name": "PPT 制作",
+  "summary": "生成和编辑 PowerPoint：内容优先的 DeckSpec、参考稿版式、OpenDesign 布局规则、逐页编辑与版本备份。",
+  "route_hint": "制作或修改 PPT：生成演示文稿、按参考稿改版式、逐页改标题/要点/备注。",
+  "hint": "做 PPT、改 PPT",
+  "order": 5,
+  "default": true,
+  "hidden": true,
+  "modules": [
+    "ppt"
+  ],
+  "triggers": [
+    "PPT",
+    "ppt",
+    "演示文稿",
+    "幻灯片",
+    "pptx"
+  ],
+  "examples": []
+}

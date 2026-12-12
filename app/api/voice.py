@@ -11,14 +11,76 @@
 """
 from __future__ import annotations
 
+import asyncio
+import hashlib
+import math
+import threading
+import time
+
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 
+from . import as_bool
 from .. import edge, localai, voice
 from ..config import CONFIG, apply_edge_settings, apply_voice_settings
 from ..voice import VoiceError
 
 router = APIRouter()
+
+# 本地 ASR 一次只能吃一段音频：模型/线程池被 40 个并发请求同时占满时，
+# 每个请求都要等到超时，桌面聊天也会跟着卡。拿不到锁直接 429，让客户端稍后再试。
+_ASR_LOCK = threading.Semaphore(1)
+
+# 按来源限速：同一段会话/同一 IP 至少间隔 1 秒，每分钟最多 30 次。
+# 目的不是鉴权，而是防手机重试风暴/多设备抢唯一的转写槽。
+_ASR_RATE_LOCK = threading.Lock()
+_ASR_HITS: dict[str, list[float]] = {}
+_ASR_INTERVAL = 1.0
+_ASR_PER_MIN = 30
+
+
+def _asr_source(request: Request) -> str:
+    """来源 key：优先会话 Cookie（哈希后存），否则用 IP。"""
+    try:
+        from .remote import COOKIE, peer_loopback
+
+        token = (request.cookies.get(COOKIE) or "").strip()
+        if token:
+            digest = hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
+            return "s:" + digest
+        host = (request.client.host if request.client else "") or "unknown"
+        if peer_loopback(request):
+            fwd = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+            if fwd:
+                host = fwd
+        return "ip:" + host
+    except Exception:  # noqa: BLE001
+        host = (request.client.host if request.client else "") or "unknown"
+        return "ip:" + host
+
+
+def _asr_rate_check(request: Request) -> tuple[bool, int]:
+    """返回 (allowed, retry_after_seconds)。"""
+    now = time.monotonic()
+    key = _asr_source(request)
+    with _ASR_RATE_LOCK:
+        hits = [t for t in _ASR_HITS.get(key, []) if now - t < 60]
+        wait = 0.0
+        if hits and now - hits[-1] < _ASR_INTERVAL:
+            wait = _ASR_INTERVAL - (now - hits[-1])
+        elif len(hits) >= _ASR_PER_MIN:
+            wait = 60 - (now - hits[0])
+        if wait > 0:
+            _ASR_HITS[key] = hits
+            return False, max(1, int(math.ceil(wait)))
+        hits.append(now)
+        _ASR_HITS[key] = hits
+        # 防止字典随来源无限增长：超过 1024 个来源时清掉一分钟没活动的。
+        if len(_ASR_HITS) > 1024:
+            for old, old_hits in list(_ASR_HITS.items()):
+                if not [t for t in old_hits if now - t < 60]:
+                    _ASR_HITS.pop(old, None)
+        return True, 0
 
 
 def _fail(e: VoiceError) -> JSONResponse:
@@ -100,7 +162,7 @@ async def asr_transcribe(request: Request):
             "ok": False,
             "error": "未安装本地语音模型（选装）；云端大模型不受影响"})
     try:
-        st = localai.status()
+        st = await asyncio.to_thread(localai.status)
     except Exception as e:  # noqa: BLE001
         return JSONResponse(status_code=503, content={
             "ok": False, "error": f"本地小模型状态读取失败：{type(e).__name__}"})
@@ -113,14 +175,35 @@ async def asr_transcribe(request: Request):
         raise HTTPException(411, "缺少 Content-Length，无法限制音频大小")
     if int(cl) > 8 * 1024 * 1024:
         raise HTTPException(413, "音频太大（最多 8MB）")
+    # 限速在**读 body 之前**：否则重试风暴每次先传 8MB 才拿到 429。
+    allowed, retry_after = _asr_rate_check(request)
+    if not allowed:
+        return JSONResponse(
+            status_code=429,
+            headers={"Retry-After": str(retry_after)},
+            content={"ok": False,
+                     "error": f"语音转写太频繁，请 {retry_after} 秒后再试"})
     data = await request.body()
     if not data:
         raise HTTPException(400, "没有收到音频")
     if len(data) > 8 * 1024 * 1024:
         raise HTTPException(413, "音频太大（最多 8MB）")
-    import asyncio
 
-    result = await asyncio.to_thread(localai.transcribe, data)
+    def _run_transcribe():
+        # 锁必须在**工作线程内部**持有：协程被取消时 to_thread 的线程不会停，
+        # 在协程 finally 里释放会让下一段音频和仍在跑的这段同时进模型。
+        if not _ASR_LOCK.acquire(blocking=False):
+            return {"ok": False, "busy": True}
+        try:
+            return localai.transcribe(data)
+        finally:
+            _ASR_LOCK.release()
+
+    result = await asyncio.to_thread(_run_transcribe)
+    if result.get("busy"):
+        return JSONResponse(status_code=429,
+            headers={"Retry-After": "1"},
+            content={"ok": False, "error": "语音转写正在忙，请等上一段结束后再试"})
     if not result.get("ok"):
         return JSONResponse(status_code=502, content={
             "ok": False, "error": result.get("error") or "转写失败"})
@@ -200,19 +283,22 @@ def voice_settings(payload: dict | None = None):
     body = payload or {}
     try:
         apply_voice_settings(
-            enabled=None if body.get("enabled") is None else bool(body.get("enabled")),
+            enabled=None if body.get("enabled") is None else as_bool(body.get("enabled")),
             service=None if body.get("service") is None else str(body.get("service")),
             style=None if body.get("style") is None else str(body.get("style")),
-            auto=None if body.get("auto") is None else bool(body.get("auto")),
+            auto=None if body.get("auto") is None else as_bool(body.get("auto")),
             max_chars=None if body.get("max_chars") is None
             else int(body.get("max_chars")),
             speed=None if body.get("speed") is None else float(body.get("speed")),
             volume=None if body.get("volume") is None else int(body.get("volume")),
             retry=None if body.get("retry") is None else int(body.get("retry")),
         )
-    except (OSError, TypeError, ValueError) as e:
+    except OSError as e:
         return JSONResponse(status_code=500, content={
             "code": "save", "message": f"写入配置失败：{e}", "hint": ""})
+    except (TypeError, ValueError) as e:
+        return JSONResponse(status_code=400, content={
+            "code": "bad_request", "message": f"语音设置参数不合法：{e}", "hint": ""})
     # 声线可能换了（style 改了），别让 2 秒缓存把旧结果顶回去
     voice.reset_cache()
     return {"ok": True, **voice.status()}

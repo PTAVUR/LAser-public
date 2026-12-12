@@ -30,6 +30,13 @@ VERSION = 1
 # 一次中断最多记几步的结果：够 write_file(from_step) / render_report 引用，
 # 又不会把文件撑大（实测普通聚合结果每步 2~8 KB）。
 MAX_RESULT_CHARS = 24000
+# 单条结果超限时，**先截断文本再考虑丢数据**：text/results 这类字段是后续
+# write_file/render_report 真正要用的正文，整段删掉等于让续跑凭空少一段内容。
+MAX_TEXT_CHARS = 4000
+MAX_LIST_ITEMS = 20
+MAX_ATTR_DEPTH = 4
+# 多条结果合计超过这个体积时，只有"后续步骤还引用得到"的结果保留 data。
+MAX_TOTAL_RESULT_CHARS = 200_000
 # DataFrame 快照：只给"后面还没执行的步骤引用到"的已完成步骤存。
 # 行数和总字符数都封顶，避免把一份几十万行的表写进 resume.json。
 MAX_FRAME_ROWS = 2000
@@ -89,25 +96,104 @@ def clear(run_dir: Path | str) -> None:
         pass
 
 
-def pack_results(results: dict, done: list[str]) -> dict:
+def _clip_json(value, depth: int = 0):
+    """把超大 JSON 值压到可落盘的体积，返回 `(值, 是否截断)`。
+
+    - 字符串按 `MAX_TEXT_CHARS` 截断（text / results 的正文靠它保住）；
+    - 列表只留前 `MAX_LIST_ITEMS` 项，逐项继续压；
+    - dict 逐键压，最多递归 `MAX_ATTR_DEPTH` 层；
+    - DataFrame 这类进程内对象不进快照（走 `pack_frames` 的 frame 通道）。
+    """
+    if isinstance(value, str):
+        if len(value) <= MAX_TEXT_CHARS:
+            return value, False
+        return value[:MAX_TEXT_CHARS] + "\n…（已截断）", True
+    if isinstance(value, (list, tuple)):
+        truncated = len(value) > MAX_LIST_ITEMS
+        items = []
+        for item in list(value)[:MAX_LIST_ITEMS]:
+            got, cut = _clip_json(item, depth + 1)
+            items.append(got)
+            truncated = truncated or cut
+        return items, truncated
+    if isinstance(value, dict):
+        if depth >= MAX_ATTR_DEPTH:
+            return {str(k): str(v)[:200] for k, v in list(value.items())[:MAX_LIST_ITEMS]}, True
+        out = {}
+        truncated = False
+        for key, val in value.items():
+            got, cut = _clip_json(val, depth + 1)
+            out[str(key)] = got
+            truncated = truncated or cut
+        return out, truncated
+    if value is None or isinstance(value, (int, float, bool)):
+        return value, False
+    if hasattr(value, "to_json") or hasattr(value, "columns"):
+        # DataFrame / Series：不塞进 JSON data，由 pack_frames 负责。
+        return None, True
+    return value, False
+
+
+def _blob_size(blob: dict) -> int:
+    try:
+        return len(json.dumps(blob, ensure_ascii=False, default=str))
+    except (TypeError, ValueError):
+        return MAX_RESULT_CHARS + 1
+
+
+def pack_results(results: dict, done: list[str], needed: set[str] | None = None) -> dict:
     """把已完成步骤的 `ToolResult.trace_dict()` 收进快照（带体积上限）。
 
     `from_step` / `render_report` 要读前面步骤的结果，续跑时这些结果得在内存里重建；
     只存"结论"不存数据，续跑后那一步就会报"没有 x 这一步的结果"。
-    超过上限的（大表）只留结论 —— 宁可少几张明细表，也不让快照涨到几十 MB。
+
+    **不再整段删 data**：以前只要超过上限就 `pop("data")`，一份 2 万字的正文
+    （write_file 的 text、render_report 的 results）直接被删，续跑后成品少一段。
+    现在先截断文本并标 `data_truncated`，只有截断后仍然过大才丢 data。
+    DataFrame 本来就不在 trace_dict 里（`frame` 显式排除），由 `pack_frames` 单独存。
     """
     out: dict[str, dict] = {}
+    sizes: dict[str, int] = {}
     for sid in done:
         res = results.get(sid)
         if not isinstance(res, dict):
             continue
         blob = dict(res)
-        try:
-            if len(json.dumps(blob, ensure_ascii=False, default=str)) > MAX_RESULT_CHARS:
-                blob.pop("data", None)
-        except (TypeError, ValueError):
+        if blob.get("data") is not None:
+            clipped, cut = _clip_json(blob.get("data"))
+            blob["data"] = clipped
+            if cut:
+                blob["data_truncated"] = True
+        size = _blob_size(blob)
+        if size > MAX_RESULT_CHARS:
+            # 摘要/错误文本也压一压：它们通常才是撑爆快照的元凶。
+            for key in ("summary", "error"):
+                text = blob.get(key)
+                if isinstance(text, str) and len(text) > 3000:
+                    blob[key] = text[:3000] + "…（已截断）"
+                    blob["data_truncated"] = True
+            size = _blob_size(blob)
+        if size > MAX_RESULT_CHARS:
             blob.pop("data", None)
+            blob["data_truncated"] = True
+            size = _blob_size(blob)
         out[sid] = blob
+        sizes[sid] = size
+
+    # 整体过大时，只保留"后续还没执行的步骤真的引用到"的 data，
+    # 其余结果留摘要即可 —— 续跑不需要它们，没必要把 resume.json 撑到几十 MB。
+    if needed is not None and sum(sizes.values()) > MAX_TOTAL_RESULT_CHARS:
+        for sid in sorted(out, key=lambda x: sizes.get(x, 0), reverse=True):
+            if sum(sizes.values()) <= MAX_TOTAL_RESULT_CHARS:
+                break
+            if sid in needed or out[sid].get("data") is None:
+                continue
+            old = sizes[sid]
+            out[sid].pop("data", None)
+            out[sid]["data_truncated"] = True
+            sizes[sid] = _blob_size(out[sid])
+            if old <= sizes[sid]:
+                break
     return out
 
 
@@ -139,7 +225,13 @@ def pack_frames(results: dict, ids: list[str]) -> dict:
         if not blob or total + len(blob) > MAX_FRAME_CHARS:
             continue
         labels = getattr(frame, "attrs", {}).get("label_map") or {}
-        out[sid] = {"json": blob, "labels": dict(labels)}
+        # 全量口径也必须在断点里：只恢复截断帧 + label_map 会让续跑后的
+        # total_value/top3_share 按 top N 重算，重新出现“总量偏小”。
+        attrs = {
+            k: v for k, v in (getattr(frame, "attrs", {}) or {}).items()
+            if k != "label_map" and isinstance(v, (str, int, float, bool))
+        }
+        out[sid] = {"json": blob, "labels": dict(labels), "attrs": attrs}
         total += len(blob)
     return out
 
@@ -160,6 +252,11 @@ def unpack_frame(raw) -> object | None:
         labels = raw.get("labels")
         if isinstance(labels, dict) and labels:
             frame.attrs["label_map"] = dict(labels)
+        attrs = raw.get("attrs")
+        if isinstance(attrs, dict):
+            for k, v in attrs.items():
+                if isinstance(v, (str, int, float, bool)):
+                    frame.attrs[str(k)] = v
         return frame
     except Exception:  # noqa: BLE001 —— 旧快照/坏数据就当没有
         return None

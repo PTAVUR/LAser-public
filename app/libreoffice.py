@@ -24,6 +24,7 @@
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -56,17 +57,39 @@ OFFICE_PREVIEW_SUFFIXES = {
     ".xls", ".xlsx", ".xlsm", ".xlsb", ".ods",
     ".ppt", ".pptx", ".pptm", ".odp",
 }
-RENDER_VERSION = "lok-kit-pdf-v3"
+RENDER_VERSION = "lok-kit-pdf-v4"
 PAGE_WIDTH = 1600
 CONVERT_TIMEOUT = 180.0
 MAX_OUTPUT_BYTES = 256 * 1024 * 1024
 MAX_IMAGE_RESOLUTION = 300
+# 预览上限：几百页的 PDF 全量栅格化会把内存/磁盘/CPU 一起打满。
+MAX_PREVIEW_PAGES = 80
+MAX_PREVIEW_PIXELS = 16_000_000       # 单页宽×高（像素）上限
+MAX_PREVIEW_BYTES = 512 * 1024 * 1024  # 单份预览 JPG 总量上限
 
 _KIT_CACHE: tuple[str, str] | None = None
 _SOFFICE_CACHE: str | None = None
 _VERSION_CACHE: str = ""
 _LOCKS: dict[str, threading.Lock] = {}
 _LOCKS_GUARD = threading.Lock()
+# 转换/栅格化是重活：同一时间最多两件，避免并发预览把线程池拖死。
+_RENDER_SEM = threading.Semaphore(2)
+
+
+@contextlib.contextmanager
+def _render_slot(timeout: float = 30.0):
+    """最多等 30 秒的重活名额；等不到就放弃，别把同步端点的线程全堵死。
+
+    返回值表示是否拿到名额。调用方拿不到就按“缓存未命中”处理（返回 None），
+    而不是无限期挂在 Semaphore 上 —— 80 张预览图一起请求时，线程池会被拖干，
+    `/api/run`、`/api/data` 这些同步端点也跟着没线程。
+    """
+    got = _RENDER_SEM.acquire(timeout=timeout)
+    try:
+        yield got
+    finally:
+        if got:
+            _RENDER_SEM.release()
 
 
 class LibreOfficeError(RuntimeError):
@@ -385,7 +408,10 @@ def _cache_root() -> Path:
     try:
         from .config import CONFIG
 
-        root = Path(getattr(CONFIG, "workspace", _base_dir())) / "preview_cache" / "libreoffice"
+        base = getattr(CONFIG, "preview_cache_dir", None)
+        root = (Path(base) if base else
+                Path(getattr(CONFIG, "workspace", _base_dir())) / "preview_cache")
+        root = root / "libreoffice"
     except Exception:  # noqa: BLE001
         import tempfile
 
@@ -396,11 +422,20 @@ def _cache_root() -> Path:
 
 def _lock(key: str) -> threading.Lock:
     with _LOCKS_GUARD:
+        # 缓存 key 每个文件一份锁；长期运行会无限累积。这里顺手清掉已经空闲的
+        # 旧锁（最多保留 512 个），正在使用的锁不会动。
+        if len(_LOCKS) > 512:
+            for old, lock in list(_LOCKS.items()):
+                if len(_LOCKS) <= 512:
+                    break
+                if old != key and not lock.locked():
+                    _LOCKS.pop(old, None)
         return _LOCKS.setdefault(key, threading.Lock())
 
 
-def _prune(folder: Path, keep: Path | None = None, max_items: int = 80) -> None:
-    """缓存只留最近 80 份 / 7 天，避免预览一次就永久占盘。"""
+def _prune(folder: Path, keep: Path | None = None, max_items: int = 20,
+           max_days: int = 2) -> None:
+    """缓存只留最近 N 份 / N 天，避免预览一次就永久占盘。"""
     try:
         items = [p for p in folder.iterdir() if p.is_dir()]
         items.sort(key=lambda p: p.stat().st_mtime if p.exists() else 0, reverse=True)
@@ -409,13 +444,50 @@ def _prune(folder: Path, keep: Path | None = None, max_items: int = 80) -> None:
             if keep is not None and p.resolve() == keep.resolve():
                 continue
             try:
-                stale = now - p.stat().st_mtime > 7 * 86400
+                stale = now - p.stat().st_mtime > max_days * 86400
             except OSError:
                 stale = False
             if i >= max_items or stale:
                 shutil.rmtree(p, ignore_errors=True)
     except OSError:
         pass
+
+
+def _prune_cfg(folder: Path, keep: Path | None = None) -> None:
+    """按用户的 PREVIEW_KEEP_* 配置清理；配置不可用时退回保守默认。"""
+    try:
+        from .config import CONFIG
+
+        _prune(folder, keep,
+               max_items=int(getattr(CONFIG, "preview_keep_items", 20) or 20),
+               max_days=int(getattr(CONFIG, "preview_keep_days", 2) or 2))
+    except Exception:  # noqa: BLE001
+        _prune(folder, keep)
+
+
+_PRUNE_PENDING: set[str] = set()
+
+
+def _prune_async(folder: Path, keep: Path | None = None) -> None:
+    """把缓存清理挪出预览请求路径：删目录是纯维护工作，不该让用户等。
+
+    startup_prune 仍会每天扫一遍兜底；这里只是让长时间运行的进程不至于把
+    缓存攒到几十份。同一个父目录同时只排一个清理线程，避免两次渲染互相删。
+    """
+    key = str(folder)
+    with _LOCKS_GUARD:
+        if key in _PRUNE_PENDING:
+            return
+        _PRUNE_PENDING.add(key)
+
+    def run() -> None:
+        try:
+            _prune_cfg(folder, keep)
+        finally:
+            with _LOCKS_GUARD:
+                _PRUNE_PENDING.discard(key)
+
+    threading.Thread(target=run, daemon=True, name="laser-lo-prune").start()
 
 
 def _file_key(path: Path, extra: str = "") -> str:
@@ -458,7 +530,7 @@ def to_pdf(src: Path, timeout: float = CONVERT_TIMEOUT) -> Path:
             if final.exists():
                 final.unlink(missing_ok=True)
             os.replace(tmp, final)
-            _prune(folder.parent, folder)
+            _prune_async(folder.parent, folder)
         finally:
             try:
                 tmp.unlink(missing_ok=True)
@@ -480,7 +552,8 @@ def _manifest(folder: Path, key: str) -> list[Path] | None:
     return None
 
 
-def _render_pdf(pdf: Path, folder: Path, width: int) -> list[Path]:
+def _render_pdf(pdf: Path, folder: Path, width: int) -> tuple[list[Path], int]:
+    """PDF 逐页栅格化。返回 (图片列表, PDF 总页数)；超过上限只渲染前 N 页。"""
     import pypdfium2 as pdfium
 
     doc = pdfium.PdfDocument(str(pdf))
@@ -489,18 +562,29 @@ def _render_pdf(pdf: Path, folder: Path, width: int) -> list[Path]:
         total = len(doc)
         if total <= 0:
             raise LibreOfficeError("PDF 里没有页面", code="LO_EMPTY")
-        for i in range(total):
+        used_bytes = 0
+        for i in range(min(total, MAX_PREVIEW_PAGES)):
             page = doc[i]
             pw = float(page.get_width() or 1)
+            ph = float(page.get_height() or 1)
             scale = max(0.4, float(width) / pw)
-            bitmap = page.render(scale=scale)
+            # 单页像素上限：宽度按 1600 走时，超长海报/工程图还要再压一次。
+            if pw > 0 and ph > 0 and pw * scale * ph * scale > MAX_PREVIEW_PIXELS:
+                scale = (MAX_PREVIEW_PIXELS / (pw * ph)) ** 0.5
+            bitmap = page.render(scale=max(scale, 0.2))
             image = bitmap.to_pil().convert("RGB")
             name = f"page-{i + 1:03d}.jpg"
             # JPEG 88：PPT 文字边缘仍然清楚，但 40 页的预览不会变成几十 MB。
             image.save(folder / name, "JPEG", quality=88, optimize=True)
+            try:
+                used_bytes += (folder / name).stat().st_size
+            except OSError:
+                pass
             names.append(name)
             page.close()
-        return [folder / n for n in names]
+            if used_bytes >= MAX_PREVIEW_BYTES:
+                break
+        return [folder / n for n in names], total
     finally:
         try:
             doc.close()
@@ -509,46 +593,73 @@ def _render_pdf(pdf: Path, folder: Path, width: int) -> list[Path]:
 
 
 def render_office_pages(src: Path, width: int = PAGE_WIDTH,
-                        timeout: float = CONVERT_TIMEOUT) -> tuple[str, list[Path]] | None:
-    """Office/PDF → 逐页 JPG。成功返回 (cache_key, 图片列表)，失败返回 None。"""
+                        timeout: float = CONVERT_TIMEOUT,
+                        allow_render: bool = True) -> tuple[str, list[Path]] | None:
+    """Office/PDF → 逐页 JPG。成功返回 (cache_key, 图片列表)，失败返回 None。
+
+    `allow_render=False` 只读已有缓存，不启动 LibreOffice/PDFium —— 远程预览
+    不该因为手机点了一下就在电脑上跑 180 秒的转换。远端只看电脑已经生成过的
+    页图；缓存没有就返回 None。
+    """
     src = Path(src).resolve()
     if not src.is_file():
         return None
     suffix = src.suffix.lower()
     if suffix not in DOC_SUFFIXES and suffix != ".pdf":
         return None
-    try:
-        pdf = to_pdf(src, timeout) if suffix != ".pdf" else src
-    except LibreOfficeError:
-        return None
-    key = _file_key(pdf, f"w{width}")
+    # 缓存键按**源文件**算，而不是先转 PDF 再算：远程只读缓存时也必须
+    # 在“不转换”的前提下找到同一份 key。
+    key = _file_key(src, f"w{width}")
     folder = _cache_root() / "pages" / key
     good = _manifest(folder, key)
     if good:
         return key, good
-    with _lock("pages:" + key):
+    if not allow_render:
+        return None
+    with _render_slot() as _slot:
+        if not _slot:
+            return None
         good = _manifest(folder, key)
         if good:
             return key, good
-        tmp = folder.parent / f".{key}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
-        shutil.rmtree(tmp, ignore_errors=True)
-        tmp.mkdir(parents=True, exist_ok=True)
         try:
-            files = _render_pdf(pdf, tmp, width)
-            (tmp / "pages.json").write_text(json.dumps({
-                "key": key, "version": RENDER_VERSION, "width": width,
-                "files": [p.name for p in files], "source": src.name,
-            }, ensure_ascii=False), encoding="utf-8")
-            if folder.exists():
-                shutil.rmtree(folder, ignore_errors=True)
-            os.replace(tmp, folder)
-            _prune(folder.parent, folder)
-        except Exception:  # noqa: BLE001
-            shutil.rmtree(tmp, ignore_errors=True)
+            pdf = to_pdf(src, timeout) if suffix != ".pdf" else src
+        except LibreOfficeError:
             return None
+        with _lock("pages:" + key):
+            good = _manifest(folder, key)
+            if good:
+                return key, good
+            tmp = folder.parent / f".{key}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+            shutil.rmtree(tmp, ignore_errors=True)
+            tmp.mkdir(parents=True, exist_ok=True)
+            try:
+                files, total = _render_pdf(pdf, tmp, width)
+                (tmp / "pages.json").write_text(json.dumps({
+                    "key": key, "version": RENDER_VERSION, "width": width,
+                    "files": [p.name for p in files], "source": src.name,
+                    "total": total, "rendered": len(files),
+                    "truncated": len(files) < total,
+                }, ensure_ascii=False), encoding="utf-8")
+                if folder.exists():
+                    shutil.rmtree(folder, ignore_errors=True)
+                os.replace(tmp, folder)
+                _prune_async(folder.parent, folder)
+            except Exception:  # noqa: BLE001
+                shutil.rmtree(tmp, ignore_errors=True)
+                return None
     return key, _manifest(folder, key) or []
 
 
 def page_count(src: Path) -> int:
     res = render_office_pages(src, width=400)
-    return len(res[1]) if res else 0
+    if not res:
+        return 0
+    key, images = res
+    # 超过预览上限时，页数仍应报 PDF 的真实总页数。
+    try:
+        meta = json.loads((_cache_root() / "pages" / key / "pages.json")
+                          .read_text(encoding="utf-8"))
+        return int(meta.get("total") or len(images))
+    except (OSError, ValueError, TypeError):
+        return len(images)

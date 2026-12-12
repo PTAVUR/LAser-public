@@ -45,9 +45,16 @@ DOCS = ("ORCHESTRATOR.md", "REMOTE.md", "TAILSCALE.md")
 # 抓取数据不得再分发。首次查询时 planner 会按需联网获取。
 ROUTE_FILES = ("planner.py", "app.py", "scrape.py", "README.md", "NOTICE.md")
 SENSITIVE_SUFFIXES = (".env", ".key", ".pem", ".p12", ".pfx")
+# 文档写明"开箱可用"的工具箱子项；其它 skills/tools/<名字> 都是用户/测试生成的，
+# 只留在发送者本机，不随发布包发出去。laser.spec 里保持同一份名单。
+BUNDLED_TOOL_SKILLS = (
+    "merge_tables", "split_table", "files_by_date",
+    "docx_tables_to_xlsx", "xlsx_sheets_to_csv",
+)
 
 ENV_TEMPLATE = """\
-# 这份配置是打包时生成好的：**不用改就能用**。
+# 这份配置只是默认值：**首次打开请在「设置 → 接入 API」填自己的 Key**。
+# 打包者若内置了备用 Key（下面 FALLBACK_API_KEY 非空），不填也能先跑。
 # 想换成自己的额度（推荐）：点右上角状态胶囊 → 设置 → 接入 API 填 Key → 保存，
 # 会自动写回本文件的 OPENAI_API_KEY，并优先于下面那把备用 Key。
 OPENAI_API_KEY=
@@ -215,12 +222,13 @@ def _copy_tree(src: Path, dst: Path, skip: tuple[str, ...] = (),
     return n
 
 
-def _copy_skill_base(name: str) -> int:
+def _copy_skill_base(name: str, bundled: tuple[str, ...] = ()) -> int:
     """只复制技能本体，不复制 teach/ 下的课程、tools/ 下用户造的工具。
 
     这些子目录是使用过程中生成的，属于发送者的数据；跟着发布包出去既占体积，
     也可能把用户让助手写过的脚本/资料一起发给别人。技能本体（prompt.md/
     skill.json 与 tools/*.py）仍然保留，收包人第一次用时功能是可用的。
+    `bundled` 里的预置工具箱子项是例外：文档承诺开箱可用，必须随包。
     """
     src = ROOT / "skills" / name
     dst = DIST / "skills" / name
@@ -240,6 +248,18 @@ def _copy_skill_base(name: str) -> int:
                 continue
             (dst / "tools").mkdir(parents=True, exist_ok=True)
             shutil.copy2(s, dst / "tools" / s.name)
+            n += 1
+    for sub in bundled:
+        sub_src = src / sub
+        if not sub_src.is_dir():
+            continue
+        for f in sub_src.iterdir():
+            if (not f.is_file() or f.suffix == ".pyc"
+                    or f.name == "__pycache__" or _sensitive_file(f.name)):
+                continue
+            sub_dst = dst / sub
+            sub_dst.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(f, sub_dst / f.name)
             n += 1
     return n
 
@@ -273,8 +293,8 @@ def build(with_route: bool, with_scripts: bool, with_key: bool = False) -> int:
         n = _copy_tree(ROOT / "skills", DIST / "skills",
                        skip_top=("teach", "tools"))
         n += _copy_skill_base("teach")
-        n += _copy_skill_base("tools")
-        print(f"  复制 skills/（{n} 个文件；不包含 teach/tools 下用户生成内容）")
+        n += _copy_skill_base("tools", bundled=BUNDLED_TOOL_SKILLS)
+        print(f"  复制 skills/（{n} 个文件；不含 teach/ 课程与 tools/ 下用户生成工具）")
 
     if with_route and (ROOT / "ext" / "route").is_dir():
         n = _copy_route(DIST / "ext" / "route")
@@ -326,6 +346,13 @@ def build(with_route: bool, with_scripts: bool, with_key: bool = False) -> int:
             if p.is_file():
                 z.write(p, Path("LAser-win64") / p.relative_to(DIST))
     print(f"  压缩 → {zip_path}（{zip_path.stat().st_size / 1048576:.1f} MB）")
+    # 哈希文件必须跟着 zip 一起更新：以前只写 zip，旧 .sha256 让用户校验失败。
+    import hashlib
+
+    digest = hashlib.sha256(zip_path.read_bytes()).hexdigest().upper()
+    (OUT / "LAser-win64.zip.sha256").write_text(
+        f"{digest}  LAser-win64.zip\n", encoding="utf-8")
+    print(f"  SHA256 {digest}")
     return 0
 
 
@@ -353,14 +380,26 @@ def verify(with_route: bool) -> list[str]:
         bad.append("skills/.trash 被打进去了（那是发送者卸载过的东西）")
 
     # teach/ 下的课程、tools/ 下用户造的工具：只允许技能本体和 tools/*.py，
-    # 不能再把用户生成的数据随包发出去。
+    # 不能再把用户生成的数据随包发出去。预置工具箱子项按名单放行。
     for name in ("teach", "tools"):
         base = DIST / "skills" / name
         if not base.is_dir():
             continue
         for child in base.iterdir():
-            if child.is_dir() and child.name not in ("tools", "__pycache__"):
-                bad.append(f"skills/{name}/{child.name} 是用户生成内容，不能打进发布包")
+            if not child.is_dir() or child.name in ("tools", "__pycache__"):
+                continue
+            if name == "tools" and child.name in BUNDLED_TOOL_SKILLS:
+                continue
+            bad.append(f"skills/{name}/{child.name} 是用户生成内容，不能打进发布包")
+
+    # 预置工具箱子项是文档承诺的开箱能力：缺了 skill.json/prompt.md/tool.py
+    # 说明发布包不完整（例如只复制了父技能、漏了子目录）。
+    if (DIST / "skills").is_dir():
+        for sub in BUNDLED_TOOL_SKILLS:
+            base = DIST / "skills" / "tools" / sub
+            for fname in ("skill.json", "prompt.md", "tool.py"):
+                if not (base / fname).is_file():
+                    bad.append(f"预置工具箱子项不完整：skills/tools/{sub}/{fname}")
 
     # 隐藏文件与私钥/环境配置：根目录的 .env/.env.example 是模板，允许；
     # 其它位置出现 .env/.key/.pem/.p12/.pfx 一律视为夹带。
@@ -377,6 +416,44 @@ def verify(with_route: bool) -> list[str]:
     exe_mb = (DIST / "LAser.exe").stat().st_size / 1048576 if (DIST / "LAser.exe").is_file() else 0
     if exe_mb < 20:
         bad.append(f"LAser.exe 只有 {exe_mb:.1f} MB，看着不像打好包的文件")
+
+    # 权利不清晰的 splash 音频不能进发布包：zip 和 exe 两处都查。
+    # （发布源目录 DIST 本来就不复制 web/，以前那一条检查永远不成立。）
+    zip_path = OUT / "LAser-win64.zip"
+    if zip_path.is_file():
+        try:
+            with zipfile.ZipFile(zip_path) as z:
+                names = z.namelist()
+            leaked = [n for n in names
+                      if n.lower().replace("\\", "/").startswith("laser-win64/web/splash/audio/")]
+            if leaked:
+                bad.append(f"zip 里仍含 splash 音频：{leaked[:3]}")
+        except (OSError, zipfile.BadZipFile) as e:
+            bad.append(f"zip 自检失败：{e}")
+    if (DIST / "LAser.exe").is_file():
+        # zip 里的 exe 必须就是刚打的这份：否则“发布了但用户下到旧 exe”。
+        try:
+            import hashlib
+
+            dist_hash = hashlib.sha256((DIST / "LAser.exe").read_bytes()).hexdigest()
+            if zip_path.is_file():
+                with zipfile.ZipFile(zip_path) as z:
+                    inside = z.read("LAser-win64/LAser.exe")
+                if hashlib.sha256(inside).hexdigest() != dist_hash:
+                    bad.append("zip 里的 LAser.exe 与 dist 里的不一致（打包后又换过 exe？）")
+        except (OSError, KeyError, zipfile.BadZipFile) as e:
+            bad.append(f"zip 内 exe 校验失败：{e}")
+        try:
+            from PyInstaller.archive.readers import CArchiveReader
+
+            arc = CArchiveReader(str(DIST / "LAser.exe"))
+            leaked = [n for n in arc.toc
+                      if str(n).lower().replace("\\", "/").startswith(
+                          "web/splash/audio/")]
+            if leaked:
+                bad.append(f"exe 里仍含 splash 音频：{leaked[:3]}")
+        except Exception:  # noqa: BLE001 —— 非 PyInstaller 包/版本差异不阻断
+            pass
 
     if with_route and not (DIST / "ext" / "route" / "planner.py").is_file():
         bad.append("要带路线程序，但 ext/route/planner.py 不在包里")

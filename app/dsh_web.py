@@ -32,7 +32,9 @@ import json
 import os
 import queue
 import re
+import shutil
 import subprocess
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -74,14 +76,21 @@ def _already_in_profile(home: Path, plugin_id: str) -> bool:
     return False
 
 
-def _overlay(plugins: list, home: Path) -> Path | None:
+def _overlay(plugins: list, home: Path, folder: Path) -> Path | None:
     """把 LAser 装的 dsh 插件写成 dsh 的 patch 覆盖层。没有可加的就不写。"""
     rows = []
     for plugin in plugins:
         if getattr(plugin, "kind", "") != "dsh" or not plugin.path:
             continue
+        if (not re.fullmatch(r"[a-z0-9._-]{1,64}", str(plugin.id or ""))
+                or str(plugin.id) in (".", "..")):
+            continue
         entry = plugin.path / plugin.entry
         if not entry.is_file() or _already_in_profile(home, plugin.id):
+            continue
+        try:
+            entry.resolve().relative_to(plugin.path.resolve())
+        except (OSError, ValueError):
             continue
         rows.append((plugin.id, entry.as_posix()))
     if not rows:
@@ -91,8 +100,19 @@ def _overlay(plugins: list, home: Path) -> Path | None:
     for pid, path in rows:
         lines.append(f"    - id: laser-{pid}")
         lines.append(f"      name: 'file:///{path.lstrip('/')}'")
-    target = Path(os.getenv("TEMP", ".")) / "laser-dsh-ui-overlay.yml"
-    target.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    target = folder / "overlay.yml"
+    # O_EXCL：私有目录里也坚持独占创建；覆盖层内容会进 dsh 的启动参数，
+    # 不能被同机其它进程提前放一个同名文件替换掉。
+    fd = os.open(str(target), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+    except BaseException:
+        try:
+            target.unlink()
+        except OSError:
+            pass
+        raise
     return target
 
 
@@ -107,14 +127,26 @@ def launch(packages: Path | None, plugins: list, timeout: float = 120.0) -> dict
         binary = _dsh_bin(packages)
         if binary is None:
             return {"ok": False, "error": "没找到 dsh 的命令行入口，无法打开它的界面"}
+        from .dsh_host import _find_node
+
+        node = _find_node()
+        if not node:
+            return {"ok": False, "error": "没找到 Node，无法打开 dsh 界面"}
 
         home = Path(os.getenv("DSH_HOME") or (Path.home() / ".dsh")).expanduser()
-        overlay = _overlay(plugins, home)
+        # 私有临时目录：覆盖层里有本机插件路径，不能放在共享 TEMP 的固定文件名上；
+        # 每次启动一个 mkdtemp，进程拿到地址/失败后立刻删掉。
+        tmpdir = Path(tempfile.mkdtemp(prefix="laser-dsh-ui-"))
+        try:
+            overlay = _overlay(plugins, home, tmpdir)
+        except BaseException:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+            raise
 
         # `--patch` 必须紧跟 `--profile web`：它是**启动器**的参数，放在
         # `--host/--port` 之后会被当成 web app 的参数，报 `unknown option '--patch'`
         # （而且这个错只有把子进程的输出读回来才看得见，否则就是"没起来"）。
-        argv = ["node", str(binary), "--profile", "web"]
+        argv = [node, str(binary), "--profile", "web"]
         if overlay is not None:
             argv += ["--patch", str(overlay)]
         argv += ["--host", "127.0.0.1", "--port", "0", "--no-open"]
@@ -130,13 +162,17 @@ def launch(packages: Path | None, plugins: list, timeout: float = 120.0) -> dict
                 break
         flags = subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
         from .childenv import clean_env
-        proc = subprocess.Popen(
-            argv, cwd=str(workdir) if workdir else None,
-            env=clean_env(),
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True, encoding="utf-8", errors="replace", bufsize=1,
-            creationflags=flags,
-        )
+        try:
+            proc = subprocess.Popen(
+                argv, cwd=str(workdir) if workdir else None,
+                env=clean_env(),
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, encoding="utf-8", errors="replace", bufsize=1,
+                creationflags=flags,
+            )
+        except BaseException:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+            raise
 
         # stdout 的 readline 是阻塞的：子进程一直不吐换行时，主循环里的
         # deadline 永远不会被检查，请求线程会无限挂住。用一个读线程把行
@@ -183,12 +219,15 @@ def launch(packages: Path | None, plugins: list, timeout: float = 120.0) -> dict
                 proc.kill()
             except OSError:
                 pass
+            shutil.rmtree(tmpdir, ignore_errors=True)
             # 把子进程最后几行带上：起不来的原因（缺包、profile 坏了）都在这几句里，
             # 只回一句"没起来"等于让用户去猜。
             reason = " / ".join(t for t in tail[-3:] if t)[:300]
             return {"ok": False,
                     "error": f"dsh 界面试了 {timeout:.0f} 秒没起来" + (f"：{reason}" if reason else "")}
 
+        # dsh 已在启动时读完 patch；临时覆盖层和它所在目录都可以删了。
+        shutil.rmtree(tmpdir, ignore_errors=True)
         _state.update({"proc": proc, "url": url, "error": "",
                        "plugins": [p.id for p in plugins]})
         # 读线程会继续把 stdout 读空（拿到地址后只丢弃），不必再起一个 _drain：

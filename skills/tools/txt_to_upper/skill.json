@@ -1,0 +1,21 @@
+{
+ "id": "txt_to_upper",
+ "name": "txt_to_upper",
+ "summary": "读取一个 txt 文件，把全部内容转成大写，另存为一份新文件到成品目录（原文件不动）。",
+ "params": {
+  "path": {
+   "type": "string",
+   "required": true,
+   "description": "要转换的 txt 文件路径"
+  },
+  "output": {
+   "type": "string",
+   "required": false,
+   "description": "成品文件名，留空用 uppercase.txt"
+  }
+ },
+ "created_at": "2026-12-05 00:11",
+ "generated": true,
+ "runs": 6,
+ "last_used": "2026-12-05 10:46"
+}

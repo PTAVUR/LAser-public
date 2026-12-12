@@ -49,10 +49,11 @@ final class TokenStore {
             return;
         }
         try {
-            byte[] iv = new byte[IV_BYTES];
-            new SecureRandom().nextBytes(iv);
             Cipher cipher = Cipher.getInstance(TRANSFORMATION);
-            cipher.init(Cipher.ENCRYPT_MODE, key(), new GCMParameterSpec(TAG_BITS, iv));
+            // 不要传调用方 IV：Android Keystore 默认 setRandomizedEncryptionRequired，
+            // 会抛 "Caller-provided IV not permitted"。让 Keystore 自己生成并取回 IV。
+            cipher.init(Cipher.ENCRYPT_MODE, key());
+            byte[] iv = cipher.getIV();
             byte[] enc = cipher.doFinal(value.getBytes(StandardCharsets.UTF_8));
             String packed = Base64.encodeToString(iv, Base64.NO_WRAP) + ":"
                     + Base64.encodeToString(enc, Base64.NO_WRAP);

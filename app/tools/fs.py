@@ -20,30 +20,319 @@ from ..output_layout import OutputNameError, output_path
 from ..registry import Tool, ToolContext, read_csv_smart
 from ..sandbox import SandboxError
 from ..schemas import ToolResult
+from .office_text import clean_line, is_agenda_title, is_end_title, is_noise_line
 
 TEXT_SUFFIX = {
     ".txt", ".md", ".markdown", ".json", ".jsonl", ".csv", ".tsv", ".log",
     ".yml", ".yaml", ".ini", ".toml", ".xml", ".html", ".htm", ".py", ".js",
 }
 MAX_TEXT_BYTES = 4 * 1024 * 1024     # 单文件读取上限，防止一个日志把内存吃满
+# Office 是压缩容器，正文只占一小部分；按文本的 4MB 上限会把正常 PPTX/DOCX
+# 直接拒掉。单独放宽，同时交给 preview._office_guard 做 zip 炸弹/条目数检查。
+MAX_OFFICE_BYTES = 32 * 1024 * 1024
 MAX_TABLE_BYTES = 256 * 1024 * 1024  # 表格整份读入上限；再大请先抽样/拆分
 
 
-def _encodings() -> tuple[str, ...]:
-    # Windows 上 CSV/TXT 的编码是必踩的坑：UTF-8 带 BOM、GBK 各占一半
-    return ("utf-8-sig", "gbk", "utf-8", "latin-1")
+def _encodings(has_bom: bool = False) -> tuple[str, ...]:
+    # Windows 上 CSV/TXT 的编码是必踩的坑：UTF-8 带 BOM、GBK 各占一半。
+    # **没有 BOM 就不能先用 utf-8-sig**：它虽然能解 ASCII/UTF-8，但返回的编码名
+    # 会让 edit_file 写回时凭空加一个 BOM。
+    return ("utf-8-sig", "gbk", "utf-8", "latin-1") if has_bom \
+        else ("utf-8", "gbk", "latin-1")
 
 
 def _read_text_file(path: Path) -> tuple[str, str]:
     """返回（文本, 实际编码）。按常见编码依次试，最后用 latin-1 兜底不抛异常。"""
     with path.open("rb") as f:
         raw = f.read(MAX_TEXT_BYTES)
-    for enc in _encodings():
+    has_bom = raw.startswith((b"\xef\xbb\xbf", b"\xff\xfe", b"\xfe\xff"))
+    for enc in _encodings(has_bom):
+        if raw.startswith((b"\xff\xfe", b"\xfe\xff")) and enc in ("utf-8-sig", "utf-8"):
+            # utf-8-sig 只认 EF BB BF；UTF-16 的 BOM 交给 utf-16。
+            enc = "utf-16"
         try:
             return raw.decode(enc), enc
-        except UnicodeDecodeError:
+        except (UnicodeDecodeError, ValueError):
             continue
     return raw.decode("utf-8", errors="replace"), "utf-8(替换)"
+
+
+def _detect_text_encoding(path: Path) -> str:
+    """覆盖已有文本时沿用它原来的编码（GBK 文件被写成 UTF-8 会乱码）。
+
+    先看 BOM，再按 utf-8 → gbk 顺序试：ASCII-only 的文件必须按 utf-8 处理，
+    否则会被判成 utf-8-sig 并在覆盖时多写一个 BOM。
+    """
+    try:
+        with path.open("rb") as f:
+            raw = f.read(4096)
+    except OSError:
+        return "utf-8"
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return "utf-8-sig"
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return "utf-16"
+    try:
+        raw.decode("utf-8")
+        return "utf-8"
+    except UnicodeDecodeError:
+        pass
+    for enc in ("gb18030", "utf-16-le"):
+        try:
+            raw.decode(enc)
+            return enc
+        except UnicodeDecodeError:
+            continue
+    return "utf-8"
+
+
+def _pptx_iter_shapes(shapes):
+    """递归展开组合形状；组合里的文本框也要读到。"""
+    from pptx.enum.shapes import MSO_SHAPE_TYPE
+
+    for shape in shapes:
+        try:
+            if shape.shape_type == MSO_SHAPE_TYPE.GROUP:
+                yield from _pptx_iter_shapes(shape.shapes)
+                continue
+        except Exception:  # noqa: BLE001
+            pass
+        yield shape
+
+
+def _pptx_shape_lines(shape) -> list[str]:
+    """读一个形状里的正文；页脚/页码/日期占位符直接跳过。"""
+    from pptx.enum.shapes import PP_PLACEHOLDER
+
+    lines: list[str] = []
+    try:
+        ph = shape.placeholder_format.type
+        if ph in (PP_PLACEHOLDER.SLIDE_NUMBER, PP_PLACEHOLDER.FOOTER,
+                  PP_PLACEHOLDER.DATE, PP_PLACEHOLDER.HEADER):
+            return lines
+    except Exception:  # noqa: BLE001  普通文本框没有 placeholder_format
+        pass
+    if getattr(shape, "has_text_frame", False):
+        for p in shape.text_frame.paragraphs:
+            text = clean_line(p.text)
+            if text and not is_noise_line(text):
+                lines.append(text)
+    if getattr(shape, "has_table", False):
+        try:
+            for row in shape.table.rows:
+                cells = [clean_line(c.text) for c in row.cells]
+                cells = [c for c in cells if c and not is_noise_line(c)]
+                if cells:
+                    lines.append(" | ".join(cells))
+        except Exception:  # noqa: BLE001
+            pass
+    return lines
+
+
+def _pptx_shape_size(shape) -> float:
+    sizes: list[float] = []
+    try:
+        for p in shape.text_frame.paragraphs:
+            for r in p.runs:
+                if r.font.size is not None:
+                    sizes.append(float(r.font.size.pt))
+    except Exception:  # noqa: BLE001
+        pass
+    return max(sizes) if sizes else 0.0
+
+
+def _extract_pptx_text(path: Path) -> str:
+    """提取幻灯片正文，跳过封面/目录/章节页/页眉页脚/页码。
+
+    旧实现把所有文本框原样倒出来，模型重排时会把 `LASER · PRESENTATION`、
+    `SECTION 01`、`03/13` 当成章节标题，生成的 deck 全是重复标签。这里按
+    “标题 + 正文”整理；没有正文的页只保留标题，交给上层判断是否够用。
+    """
+    from pptx import Presentation
+    from pptx.enum.shapes import PP_PLACEHOLDER
+
+    prs = Presentation(str(path))
+    slide_h = int(prs.slide_height or 0)
+    footer_top = slide_h - int(0.45 * 914400) if slide_h else 0
+    footer_h = int(0.4 * 914400)
+    slides: list[dict] = []
+    for index, slide in enumerate(prs.slides, 1):
+        title_shape = None
+        try:
+            title_shape = slide.shapes.title
+        except Exception:  # noqa: BLE001
+            title_shape = None
+        if title_shape is not None and not _pptx_shape_lines(title_shape):
+            title_shape = None
+        if title_shape is None:
+            for shape in _pptx_iter_shapes(slide.shapes):
+                try:
+                    ph = shape.placeholder_format.type
+                except Exception:  # noqa: BLE001
+                    continue
+                if ph in (PP_PLACEHOLDER.TITLE, PP_PLACEHOLDER.CENTER_TITLE):
+                    title_shape = shape
+                    break
+
+        entries: list[dict] = []
+        has_section = False
+        has_branding = False
+        has_agenda = False
+        has_conclusion = False
+        for shape in _pptx_iter_shapes(slide.shapes):
+            raw = ""
+            if getattr(shape, "has_text_frame", False):
+                raw = "\n".join(str(p.text or "")
+                                for p in shape.text_frame.paragraphs)
+            elif getattr(shape, "has_table", False):
+                try:
+                    raw = "\n".join(
+                        " | ".join(str(c.text or "") for c in row.cells)
+                        for row in shape.table.rows
+                    )
+                except Exception:  # noqa: BLE001
+                    raw = ""
+            low = raw.lower()
+            if "section" in low:
+                has_section = True
+            if "laser" in low and "presentation" in low:
+                has_branding = True
+            if "contents" in low or ("目录" in raw and len(raw.strip()) <= 20):
+                has_agenda = True
+            if "conclusion" in low:
+                has_conclusion = True
+            lines = _pptx_shape_lines(shape)
+            if lines:
+                top = int(getattr(shape, "top", 0) or 0)
+                height = int(getattr(shape, "height", 0) or 0)
+                # 页脚（底部 0.45 英寸内、高度不超过 0.4 英寸）不是正文。
+                if footer_top and top >= footer_top and height <= footer_h:
+                    continue
+                entries.append({
+                    "shape": shape,
+                    "lines": lines,
+                    "top": top,
+                    "size": _pptx_shape_size(shape),
+                })
+
+        title = ""
+        if title_shape is not None:
+            for entry in entries:
+                if entry["shape"] is title_shape:
+                    title = entry["lines"][0]
+                    entry["lines"] = entry["lines"][1:]
+                    break
+        if not title and entries:
+            candidates = [e for e in entries if e["lines"]]
+            if candidates:
+                # 没有标题占位符时，标题通常在页面顶部且字号明显大于正文。
+                # 不能只看最大字号：KPI 数字（40pt）会比标题（28pt）更大。
+                best = min(candidates, key=lambda e: (
+                    0 if e["size"] >= 16 else 1, e["top"], -e["size"]))
+                title = best["lines"][0]
+                best["lines"] = best["lines"][1:]
+
+        body: list[str] = []
+        for entry in entries:
+            body.extend(entry["lines"])
+        if has_conclusion:
+            # 结论页常见结构：小标签 CONCLUSION + 一段总结 + 页脚“总结”。
+            # 把总结句留给正文，标题统一成“总结”，别让整段话变成标题。
+            statement = max((x for x in body + [title] if len(x) >= 12),
+                            key=len, default="")
+            if statement:
+                title = "总结"
+                body = [statement] + [x for x in body
+                                      if x != statement and x != "总结"]
+        title_key = clean_line(title)
+        cleaned_body: list[str] = []
+        seen_body: set[str] = set()
+        for line in body:
+            key = clean_line(line)
+            if not key or key == title_key or key in seen_body:
+                continue
+            seen_body.add(key)
+            cleaned_body.append(line)
+
+        slides.append({
+            "index": index,
+            "title": clean_line(title),
+            "body": cleaned_body,
+            "has_section": has_section,
+            "has_branding": has_branding,
+            "has_agenda": has_agenda,
+        })
+
+    total = len(slides)
+    if total > 1:
+        # 每页都重复的短行（页脚、栏目名）不是正文，统一去掉。
+        counts: dict[str, int] = {}
+        for slide in slides:
+            for line in {clean_line(x) for x in slide["body"]}:
+                if line:
+                    counts[line] = counts.get(line, 0) + 1
+        threshold = max(3, int(total * 0.6 + 0.5))
+        for slide in slides:
+            slide["body"] = [
+                line for line in slide["body"]
+                if counts.get(clean_line(line), 0) < threshold
+            ]
+
+    deck_title = slides[0]["title"] if slides else ""
+    out: list[str] = []
+    for slide in slides:
+        title = slide["title"]
+        body = slide["body"]
+        if not title and not body:
+            continue
+        if slide["has_agenda"] or is_agenda_title(title):
+            continue
+        if slide["has_section"] and not body:
+            continue
+        if is_end_title(title) and not body:
+            continue
+        if slide["index"] == 1 and total > 1 and (
+                not body or slide["has_branding"]):
+            continue
+        if slide["has_branding"] and len(body) <= 1:
+            continue
+        if title == deck_title and slide["index"] > 1 and len(body) <= 1:
+            continue
+        if not title and body:
+            title = body.pop(0)
+        out.append(f"## 第 {slide['index']} 页")
+        if title:
+            out.append(f"## {title}")
+        out.extend(f"- {line}" for line in body)
+
+    if not out and slides:
+        first = slides[0]
+        if first["title"]:
+            out = [f"## 第 {first['index']} 页", f"## {first['title']}"]
+    return "\n".join(out)
+
+
+def _extract_office_text(path: Path) -> tuple[str, str]:
+    """从 .pptx/.docx 提取可读文字；不要把这些二进制当 latin-1 文本读。"""
+    suffix = path.suffix.lower()
+    lines: list[str] = []
+    if suffix in (".pptx", ".pptm", ".potx"):
+        return _extract_pptx_text(path), "pptx"
+    if suffix in (".docx", ".docm"):
+        from docx import Document
+
+        doc = Document(str(path))
+        for p in doc.paragraphs:
+            text = str(p.text or "").strip()
+            if text:
+                lines.append(text)
+        for table in doc.tables:
+            for row in table.rows:
+                cells = [str(c.text or "").strip() for c in row.cells]
+                if any(cells):
+                    lines.append(" | ".join(cells))
+        return "\n".join(lines), "docx"
+    raise ValueError(f"{suffix} 不是文本文件；请用对应的读取工具")
 
 
 def _entries(directory: Path, limit: int = 40) -> list[dict]:
@@ -235,15 +524,48 @@ def _read_text(ctx: ToolContext, path: str, max_chars: int = 4000,
     target = ctx.sandbox.resolve(path, must_exist=True)
     if not target.is_file():
         return ToolResult(ok=False, error_code="NOT_A_FILE", error=f"不是文件：{path}")
+    suffix = target.suffix.lower()
+    office = (".pptx", ".pptm", ".potx", ".docx", ".docm")
     size = target.stat().st_size
-    if size > MAX_TEXT_BYTES:
+    limit = MAX_OFFICE_BYTES if suffix in office else MAX_TEXT_BYTES
+    if size > limit:
         return ToolResult(
             ok=False, error_code="TOO_LARGE",
-            error=f"文件 {size // 1024 // 1024}MB，超过 {MAX_TEXT_BYTES // 1024 // 1024}MB 上限；"
+            error=f"文件 {size // 1024 // 1024}MB，超过 {limit // 1024 // 1024}MB 上限；"
                   "表格请用 read_table，或者先用 search_files 定位到需要的片段",
         )
+    if suffix and suffix not in TEXT_SUFFIX and suffix not in office:
+        return ToolResult(
+            ok=False, error_code="UNSUPPORTED",
+            error=f"read_text 只读文本/Office；{target.name} 是 {suffix}，"
+                  "表格请用 read_table，二进制请用对应工具或先转换。",
+        )
+    try:
+        if suffix in office:
+            # Office 是 zip：先挡压缩包炸弹/条目数，再交给解析库。
+            from ..preview import _office_guard
 
-    text, enc = _read_text_file(target)
+            guard = _office_guard(target)
+            if guard:
+                code = "TOO_LARGE" if "超过" in guard else "UNSUPPORTED"
+                return ToolResult(
+                    ok=False, error_code=code,
+                    error=f"read_text 没读 {target.name}：{guard.replace('预览上限', '读取上限')}",
+                )
+            text, enc = _extract_office_text(target)
+        else:
+            text, enc = _read_text_file(target)
+    except Exception as e:  # noqa: BLE001
+        return ToolResult(
+            ok=False, error_code="READ_FAILED",
+            error=f"读取 {target.name} 失败：{type(e).__name__}: {e}",
+        )
+    # 后缀伪装/二进制文件：不要把 PK... 或含 NUL 的内容当正文。
+    if text.startswith("PK") or "\x00" in text[:200]:
+        return ToolResult(
+            ok=False, error_code="UNSUPPORTED",
+            error=f"{target.name} 看起来是二进制文件，不能当文本正文。",
+        )
     lines = text.splitlines()
     rel = ctx.sandbox.rel(target)
 
@@ -264,7 +586,15 @@ def _read_text(ctx: ToolContext, path: str, max_chars: int = 4000,
             warnings=warnings,
         )
 
-    start = min(int(offset), max(len(lines) - 1, 0))
+    start = max(0, int(offset))
+    if start >= len(lines):
+        return ToolResult(
+            ok=True,
+            data={"path": rel, "encoding": enc, "total_lines": len(lines),
+                  "offset": start, "returned_lines": 0, "truncated": False,
+                  "text": ""},
+            summary=f"offset={start} 已超过 {rel} 的总行数（{len(lines)} 行），没有更多内容",
+        )
     body, used = [], 0
     for ln in lines[start:]:
         if used + len(ln) + 1 > max_chars:
@@ -408,6 +738,7 @@ def _body_from_step(ctx: ToolContext, step_id: str) -> tuple[str, str]:
         got.append(res)
 
     summary_md: list[str] = []
+    text_md: list[str] = []
     rows_md: list[str] = []
     ev_parts: list[str] = []
     ev_offset = 0
@@ -416,11 +747,43 @@ def _body_from_step(ctx: ToolContext, step_id: str) -> tuple[str, str]:
     for idx, res in enumerate(got):
         # 内部列名（value）必须换成人话再落盘：表头写 value 等于没告诉用户是什么
         labels = (getattr(res.frame, "attrs", {}) or {}).get("label_map") or {}
+        data = res.data if isinstance(res.data, dict) else {}
+        text_data = data.get("text")
+        results = data.get("results")
+        evidence = data.get("evidence")
+        table = data.get("table")
 
-        if res.summary:
-            summary_md.append(res.summary if len(got) == 1 else f"- {res.summary}")
-
-        table = res.data.get("table") if isinstance(res.data, dict) else None
+        # summary 只是“读了多少行/搜到几条”的元信息，不能当正文。
+        # 以前把它塞进正文，PPT 里就会出现一页“读了 xxx 的第 1-39 行”。
+        if isinstance(text_data, str) and text_data.strip():
+            if len(got) > 1:
+                text_md.append(f"### {sids[idx]}")
+            text_md.append(text_data.strip())
+        elif isinstance(results, list) and results:
+            # web_search 真正能用的内容是 results[].title/snippet，不是摘要。
+            if len(got) > 1:
+                text_md.append(f"### {sids[idx]}")
+            search_md: list[str] = []
+            for item in results[:10]:
+                if not isinstance(item, dict):
+                    continue
+                title = str(item.get("title") or "").strip()
+                snippet = str(item.get("snippet") or "").strip()
+                url = str(item.get("url") or "").strip()
+                line = f"- **{title}**" if title else "-"
+                if snippet:
+                    line += f"：{snippet}" if title else f" {snippet}"
+                if url:
+                    line += f"（{url}）"
+                search_md.append(line)
+            if search_md:
+                text_md.append("## 搜索结果\n\n" + "\n".join(search_md))
+        elif isinstance(evidence, str) and evidence.strip():
+            # 依据在 evidence 里；摘要“检出 N 段”只是元信息。
+            pass
+        elif res.summary:
+            summary_md.append(res.summary if len(got) == 1
+                              else f"- {res.summary}")
         if isinstance(table, list) and table and isinstance(table[0], dict):
             keys = list(table[0].keys())
             if len(got) > 1:
@@ -446,7 +809,10 @@ def _body_from_step(ctx: ToolContext, step_id: str) -> tuple[str, str]:
         # 不认它的话，"把检索到的规定整理成文档"就只能拿到一句"检出 N 段"。
         # evidence 的每段以「资料N｜文档 › 标题（第 k 块）」开头，转成 ### 小节。
         # 多步合并时编号要接着上一步往下排，否则两份证据都叫「资料1」，读者没法引用。
-        ev = res.data.get("evidence") if isinstance(res.data, dict) else None
+        if data.get("truncated"):
+            note_md.append("- 源文本还有后续内容，当前只取到前一段；"
+                           "需要完整内容时用 offset 继续读")
+        ev = data.get("evidence")
         if isinstance(ev, str) and ev.strip():
             offset = ev_offset
 
@@ -462,6 +828,8 @@ def _body_from_step(ctx: ToolContext, step_id: str) -> tuple[str, str]:
     blocks: list[str] = []
     if summary_md:
         blocks.append("## 结果\n\n" + "\n".join(summary_md))
+    if text_md:
+        blocks.append("## 正文\n\n" + "\n\n".join(text_md))
     if rows_md:
         blocks.append("## 明细\n\n" + "\n".join(rows_md))
     if ev_parts:
@@ -508,13 +876,17 @@ def _write_file(
     # 模型于是改写成 summary_v2.md —— 用户要的文件名没变，却多出一个副本。
     # 内容相同等于"没有数据会被破坏"，这道确认没有意义。
     # **必须放在确认之前**：放后面等于白写，确认早把那一步拦掉了。
+    encoding = "utf-8"
+    if target.exists():
+        encoding = _detect_text_encoding(target)
     if target.exists() and not overwrite:
         try:
             if target.stat().st_size <= MAX_TEXT_BYTES and \
-                    target.read_text(encoding="utf-8") == content:
+                    target.read_text(encoding=encoding) == content:
                 return ToolResult(
                     ok=True,
-                    data={"path": rel, "bytes": len(content.encode("utf-8")), "unchanged": True},
+                    data={"path": rel, "bytes": len(content.encode("utf-8")),
+                          "unchanged": True},
                     summary=f"{rel} 内容与上次完全相同，未重复写入",
                     artifacts=[rel],
                 )
@@ -541,7 +913,7 @@ def _write_file(
     target.parent.mkdir(parents=True, exist_ok=True)
     try:
         from ..atomic import atomic_write_text
-        atomic_write_text(target, content, encoding="utf-8")
+        atomic_write_text(target, content, encoding=encoding)
     except OSError as e:
         return ToolResult(
             ok=False,

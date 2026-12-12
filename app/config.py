@@ -25,7 +25,7 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-from .atomic import atomic_write_json
+from .atomic import atomic_write_json, atomic_write_text
 
 FROZEN = bool(getattr(sys, "frozen", False))
 
@@ -212,6 +212,23 @@ def _float(name: str, default: float) -> float:
         return float(os.getenv(name, "") or default)
     except ValueError:
         return default
+
+
+def _path_override(name: str) -> Path | None:
+    """可选的目录覆盖（RUNS_DIR / PREVIEW_CACHE_DIR）。
+
+    自测、benchmark 和实验脚本用它把运行记录/缓存写进临时目录，
+    不能污染用户真实的 workspace。相对路径按程序目录解析。
+    """
+    raw = (os.getenv(name) or "").strip().strip('"')
+    if not raw:
+        return None
+    p = Path(raw).expanduser()
+    return p if p.is_absolute() else (BASE_DIR / p)
+
+
+def _env_flag(name: str) -> bool:
+    return (os.getenv(name) or "").strip().lower() in ("1", "true", "yes", "on")
 
 
 def parse_plugin_env(raw: str, source: dict | None = None) -> dict[str, str]:
@@ -450,6 +467,17 @@ def _plugins_root() -> Path:
         p = Path(raw).expanduser()
         return p if p.is_absolute() else (BASE_DIR / p)
     return BASE_DIR / "plugins"
+
+
+def _opendesign_home() -> Path | None:
+    """用户关联的 OpenDesign 安装目录；空 = 未关联。"""
+    raw = (os.getenv("OPENDESIGN_HOME") or "").strip().strip('"')
+    if not raw:
+        return None
+    try:
+        return Path(raw).expanduser()
+    except OSError:
+        return None
 
 
 def _skills_enabled() -> frozenset[str]:
@@ -750,8 +778,8 @@ class Config:
     parallel_net: bool = (os.getenv("PARALLEL_NET") or "0").strip() in ("1", "true", "yes")
 
     # ── 多机器人（2026-11-22）：Orchestrator 式「规划 / 执行」双模型分工 ──
-    # classic      = 原来的「主 AI + 从 AI」多智能体（app/executor_loop.py）
-    # orchestrator = 新架构（app/orchestrator_loop.py）：规划/复核走主模型，
+    # classic      = 原来的「主 AI + 从 AI」多智能体（app/executor.py）
+    # orchestrator = 新架构（app/orchestrator.py）：规划/复核走主模型，
     #                执行侧的模型调用（步骤自救、并行批、子任务、收尾汇总）
     #                统一走 SUB_* 那套凭据。接线在 api/runs.py::_run_thread。
     # 注意：这是**架构开关**不是凭据开关 —— 执行模型就是「从 AI 的凭据」那一栏，
@@ -853,6 +881,10 @@ class Config:
     # 允许抓内网地址（校园网/公司内网站点会解析到 10.x、192.168.x）。
     # 默认关闭：本机回环地址无论开关如何都拒绝。
     net_allow_local: bool = (os.getenv("NET_ALLOW_LOCAL") or "0").strip() in ("1", "true", "yes")
+    # Clash/Mihomo/sing-box 的 fake-IP（198.18.0.0/15）：开着代理时 DNS 会把
+    # 公网域名解析成这个段。允许它只放行“代理哨兵”，回环/RFC1918/云元数据
+    # 仍照旧拦截；要彻底关闭可设 NET_ALLOW_PROXY=0。
+    net_allow_proxy: bool = (os.getenv("NET_ALLOW_PROXY") or "1").strip() in ("1", "true", "yes")
 
     root: Path = BASE_DIR
     workspace: Path = BASE_DIR / "workspace"
@@ -907,7 +939,24 @@ class Config:
     plugin_kernel: str = (os.getenv("PLUGIN_KERNEL") or "auto").strip().lower()
     # 给插件子进程的额外环境变量（见 parse_plugin_env）
     plugin_env: dict = field(default_factory=lambda: parse_plugin_env(os.getenv("PLUGIN_ENV", "")))
+    # OpenDesign 桥接：用户选中的安装目录 + 本地 daemon 地址。空目录 = 未关联。
+    opendesign_home: Path | None = _opendesign_home()
+    opendesign_daemon_url: str = (
+        (os.getenv("OPENDESIGN_DAEMON_URL") or "http://127.0.0.1:7456").strip()
+    )
     skills_enabled: frozenset[str] = _skills_enabled()
+    # 运行/缓存目录覆盖：自测和 benchmark 必须能指向临时目录。
+    runs_dir_override: Path | None = _path_override("RUNS_DIR")
+    preview_cache_override: Path | None = _path_override("PREVIEW_CACHE_DIR")
+    # 保留策略：用户 run 默认 30 天 / 最近 100 条；缓存/版本更短。
+    run_keep_days: int = _int("RUN_KEEP_DAYS", 30, 1, 3650)
+    run_keep_count: int = _int("RUN_KEEP_COUNT", 100, 1, 10000)
+    preview_keep_days: int = _int("PREVIEW_KEEP_DAYS", 2, 1, 365)
+    preview_keep_items: int = _int("PREVIEW_KEEP_ITEMS", 20, 1, 1000)
+    ppt_versions_keep: int = _int("PPT_VERSIONS_KEEP", 10, 1, 1000)
+    ppt_versions_days: int = _int("PPT_VERSIONS_DAYS", 30, 1, 3650)
+    # 默认不写 plan.json / board.json / token 级 trace；排错时再打开。
+    run_debug: bool = _env_flag("RUN_DEBUG")
     frozen: bool = FROZEN
     created_env: bool = _CREATED_ENV
 
@@ -928,8 +977,15 @@ class Config:
     @property
     def runs_dir(self) -> Path:
         """运行记录固定放在程序目录下，**不跟着读区/写区走** ——
-        否则用户把读区指到一个共享盘，trace 就跟着外泄了。"""
-        return self.workspace / "runs"
+        否则用户把读区指到一个共享盘，trace 就跟着外泄了。
+
+        自测/benchmark 可用 RUNS_DIR 或 runs_dir_override 指向临时目录。
+        """
+        return self.runs_dir_override or (self.workspace / "runs")
+
+    @property
+    def preview_cache_dir(self) -> Path:
+        return self.preview_cache_override or (self.workspace / "preview_cache")
 
     @property
     def custom_prompt(self) -> str:
@@ -948,7 +1004,7 @@ class Config:
 
     def ensure_dirs(self) -> None:
         for d in (self.workspace, *self.read_dirs, *self.write_dirs, self.runs_dir,
-                  self.voice_cache_dir):
+                  self.preview_cache_dir, self.voice_cache_dir):
             try:
                 d.mkdir(parents=True, exist_ok=True)
             except OSError:
@@ -1447,11 +1503,13 @@ def _update_env_file(updates: dict[str, str]) -> None:
 
     ENV_PATH.parent.mkdir(parents=True, exist_ok=True)
     # 同样走"临时文件 + 原子替换"：写一半崩掉会留下半截 .env，下次启动配置全丢。
-    # 临时文件名带进程号：`_ENV_LOCK` 只在进程内有效，双击两次程序时两个实例
-    # 共用同一个 `.env.tmp` 会互相写花。
-    tmp = ENV_PATH.with_name(f"{ENV_PATH.name}.{os.getpid()}.tmp")
-    tmp.write_bytes((newline.join(out).rstrip() + newline).encode("utf-8"))
-    os.replace(tmp, ENV_PATH)
+    # 编码固定 UTF-8；preserve_mode 让替换后的文件保持原来的权限位。
+    atomic_write_text(
+        ENV_PATH,
+        newline.join(out).rstrip() + newline,
+        encoding="utf-8",
+        preserve_mode=True,
+    )
 
 
 def apply_settings(api_key: str, base_url: str, model: str, mock: bool,
@@ -1698,6 +1756,13 @@ def apply_plugin_switch(cfg, pid: str, enabled: bool) -> None:
         })
         object.__setattr__(cfg, "plugins_on", frozenset(on))
         object.__setattr__(cfg, "plugins_off", frozenset(off))
+
+
+def apply_opendesign(home: str) -> None:
+    """保存 OpenDesign 安装目录；空字符串表示解除关联。"""
+    text = str(home or "").strip().strip('"')
+    path = Path(text).expanduser() if text else None
+    _env_hot_update({"OPENDESIGN_HOME": text}, {"opendesign_home": path})
 
 
 def apply_kernel_mode(cfg, mode: str) -> None:

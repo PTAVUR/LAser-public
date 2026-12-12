@@ -93,12 +93,28 @@ public class NotifyService extends Service {
 
     private void pollOnce() {
         if (!polling.compareAndSet(false, true)) return;
+        // 服务启动后电脑地址可能被重新生成（端口/IP/机器名变化），每轮都重读；
+        // 只认 onStartCommand 那一刻的地址会一直轮询旧机器。
+        String target = getSharedPreferences("laser", MODE_PRIVATE).getString("server", "");
+        if (target.isEmpty()) {
+            polling.set(false);
+            stopSelf();
+            return;
+        }
+        if (!target.equals(baseUrl)) {
+            // 换了一台电脑/一个端口：旧地址的 running/pending 不能带过来。
+            running.clear();
+            pending.clear();
+            primed = false;
+        }
+        baseUrl = target;
+        final String base = target;
         new Thread(() -> {
             try {
-                String cookie = CookieManager.getInstance().getCookie(baseUrl);
+                String cookie = CookieManager.getInstance().getCookie(base);
                 if (cookie == null || cookie.isEmpty()) return;   // 还没登录，别发请求
                 HttpURLConnection c = (HttpURLConnection)
-                        new URL(baseUrl + "/api/conversations?limit=20").openConnection();
+                        new URL(base + "/api/conversations?limit=20").openConnection();
                 c.setInstanceFollowRedirects(false);
                 c.setRequestProperty("Cookie", cookie);
                 c.setConnectTimeout(5000);

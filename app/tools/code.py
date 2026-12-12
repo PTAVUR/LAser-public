@@ -48,7 +48,7 @@ def _edit_file(ctx: ToolContext, path: str, old: str, new: str,
             return ToolResult(ok=False, error_code="TOO_BIG",
                               error=f"{target.name} 超过 {MAX_TEXT_BYTES // 1024}KB，"
                                     "先用 read_text 分段处理")
-        text, _ = _read_text_file(target)
+        text, enc = _read_text_file(target)
     except OSError as e:
         return ToolResult(ok=False, error_code="READ_FAILED",
                           error=f"读不到 {path}：{e}")
@@ -63,15 +63,16 @@ def _edit_file(ctx: ToolContext, path: str, old: str, new: str,
                   "或者 replace_all=true 全部替换")
     updated = text.replace(old, new) if replace_all else text.replace(old, new, 1)
     try:
-        atomic_write_text(target, updated, encoding="utf-8")
-    except OSError as e:
+        # 保留源文件编码：GBK 文件被无条件写成 UTF-8 会破坏原文件。
+        atomic_write_text(target, updated, encoding=enc or "utf-8")
+    except (OSError, UnicodeError) as e:
         return ToolResult(ok=False, error_code="WRITE_FAILED",
                           error=f"写不回去 {path}：{e}")
     rel = ctx.sandbox.rel(target)
     return ToolResult(
         ok=True,
         data={"path": rel, "replacements": count if replace_all else 1,
-              "bytes": len(updated.encode("utf-8"))},
+              "bytes": len(updated.encode(enc or "utf-8"))},
         summary=f"已修改 {rel}（替换 {count if replace_all else 1} 处）",
         artifacts=[rel],
     )
@@ -211,7 +212,19 @@ def _grep_text(ctx: ToolContext, pattern: str, path: str = ".",
 
     limit = max(1, min(int(limit), 200))
     matches: list[dict] = []
+    read_budget = 64 * 1024 * 1024
+    used = 0
     for p in files:
+        if ctx.cancelled():
+            return ToolResult(ok=False, error_code="USER_CANCELLED",
+                              error="你点了停止，搜索已中断")
+        try:
+            size = p.stat().st_size
+        except OSError:
+            continue
+        if used + size > read_budget:
+            break
+        used += size
         try:
             text, _ = _read_text_file(p)
         except OSError:

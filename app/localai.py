@@ -31,6 +31,7 @@ Sub-LAser 是另一个仓库里训练出来的 Gemma 4 E2B 特化模型（状态
 from __future__ import annotations
 
 import json
+import atexit
 import os
 import re
 import shutil
@@ -67,6 +68,27 @@ _LOCK = threading.RLock()
 # 起服务是"检查 → 算显存 → Popen"一长串，光靠 _STATE["starting"] 检查会
 # 让两个并发请求（界面按钮 + 启动自检）同时走到 Popen，塞两个模型进显存。
 _START_LOCK = threading.Lock()
+# 程序正在退出：启动中的线程若已经走到 Popen，必须自己把刚拉起的进程收掉，
+# 否则主进程退出后它就成了占端口/显存的孤儿（实测退出时 7.6 GB 不释放）。
+_STOPPING = threading.Event()
+# 本进程确实拉起过服务（含被 shutdown 保留的情况）。atexit 只在它成立时才停，
+# 避免测试/纯查询进程退出时还去探一次端口。
+_MANAGED = threading.Event()
+# 停止代际：每次 stop() +1。启动线程在 Popen 前记下代际，Popen 后发现已变
+# 就说明中途点过停止，必须把刚拉起的进程收掉，不能“点停止反而启动了”。
+_START_GEN = 0
+
+
+def _atexit_stop() -> None:
+    """控制台关窗/SIGTERM/异常退出都会绕过 lifespan，这里补一层兜底。"""
+    try:
+        if _MANAGED.is_set() or _STATE.get("proc") is not None:
+            shutdown()
+    except Exception:  # noqa: BLE001 —— 退出路径不能再抛
+        pass
+
+
+atexit.register(_atexit_stop)
 _STATE: dict = {
     "hw": None,            # 硬件探测结果（内存缓存 + 落盘）
     "proc": None,          # 服务进程
@@ -840,7 +862,7 @@ def _raw(pct: int, threads: int, tk: str, dev: dict, cur: dict) -> dict:
     # 显存：用**实测拟合**出来的（常驻项 + 每层），没有实测才退回理论值。
     # 内存：按"放了几层的权重"算，再加一点运行时开销。
     fixed, per_meas = _vram_model()
-    vram = fixed + layers_gpu * per_meas
+    vram = 0.0 if layers_gpu == 0 else fixed + layers_gpu * per_meas
     ram = LAYER_OVERHEAD_GB + layers_cpu * per_layer
     vram_cap = float(dev.get("vram_gb") or 0.0) if tk != "cpu" else 0.0
     ram_cap = float(hw.get("ram_gb") or 0.0)
@@ -1175,7 +1197,7 @@ def _post(path: str, payload: dict, timeout: float = 60.0) -> dict | None:
         return None
 
 
-def transcribe(wav: bytes, timeout: float = 240.0) -> dict:
+def transcribe(wav: bytes, timeout: float = 120.0) -> dict:
     """把手机录的 WAV 交给 Sub-LAser 的 Gemma 4 E2B 音频塔转文字。
 
     这是**唯一**的语音入口；不在这里做问答，也不把音频落盘到工作区。
@@ -1301,6 +1323,11 @@ def _fit_to_free(pl: dict, hw: dict, threads: int | None,
     """
     free = float((hw.get("gpu") or {}).get("vram_free_gb") or 0.0)
     cap = free * 0.95
+    if target != "cpu":
+        fixed, _ = _vram_model()
+        if fixed > cap + 0.01:
+            return pl, (f"显存只剩 {free:.1f} GB，而这个加载方式光常驻就要 "
+                        f"{fixed:.1f} GB（全放内存也一样）"), False
     if cap <= 0 or pl["vram_gb"] <= cap:
         return pl, "", True
     for p in range(max(1, int(pl["cpu_pct"])), 101):
@@ -1321,16 +1348,21 @@ def start(cpu_pct: int | None = None, wait: bool = True, *,
     `target` 支持 dgpu / igpu / cpu / auto：只有核显的机器可以选核显。
     """
     # 非阻塞占位：第二个并发调用直接返回"正在启动"，不重复 Popen。
+    if _STOPPING.is_set():
+        return {"ok": False, "error": "程序正在退出，不再启动本地小模型"}
     if not _START_LOCK.acquire(blocking=False):
         return {"ok": True, "starting": True, "url": _url()}
     try:
-        return _start(cpu_pct, wait, threads=threads, target=target)
+        with _LOCK:
+            gen = _START_GEN
+        return _start(cpu_pct, wait, threads=threads, target=target, gen=gen)
     finally:
         _START_LOCK.release()
 
 
 def _start(cpu_pct: int | None = None, wait: bool = True, *,
-           threads: int | None = None, target: str | None = None) -> dict:
+           threads: int | None = None, target: str | None = None,
+           gen: int | None = None) -> dict:
     # 有 ollama 模型就直接用它：不需要 spawn 进程、不用等 7.6 GB 加载。
     # 这条要在所有"算显存/算层数"之前判断 —— ollama 自己管显存，我们那套账不适用。
     be = backend()
@@ -1400,6 +1432,8 @@ def _start(cpu_pct: int | None = None, wait: bool = True, *,
                  f"端口上是 {have} 层/{have_thr} 线程/{have_dev}，"
                  f"要 {want} 层/{pl['threads']} 线程/{tk}：重启服务")
         stop()
+        with _LOCK:
+            gen = _START_GEN      # 这次 stop 是自己触发的重启，不是用户取消
 
     rd = readiness()
     if not rd["ok"]:
@@ -1460,10 +1494,27 @@ def _start(cpu_pct: int | None = None, wait: bool = True, *,
             _STATE["last_error"] = f"起不来：{type(e).__name__}: {e}"
         return {"ok": False, "error": _STATE["last_error"]}
     with _LOCK:
-        old = _STATE.get("logfh")
-        _STATE.update({"vram_base": base_mb, "vram_peak": None, "logfh": logfh,
-                       "proc": proc, "ready": False, "starting": True,
-                       "last_error": "", "started_at": time.time(), "phase": "loading"})
+        cancelled = _STOPPING.is_set() or (gen is not None and gen != _START_GEN)
+        if not cancelled:
+            old = _STATE.get("logfh")
+            _MANAGED.set()
+            _STATE.update({"vram_base": base_mb, "vram_peak": None, "logfh": logfh,
+                           "proc": proc, "ready": False, "starting": True,
+                           "last_error": "", "started_at": time.time(),
+                           "phase": "loading"})
+    if cancelled:
+        # stop()/shutdown() 在 Popen 期间发生：这里必须自己收尾，不能登记成
+        # “正在启动”，否则退出后会留下占显存/端口的孤儿。
+        try:
+            _kill_tree(proc.pid)
+        except Exception:  # noqa: BLE001
+            pass
+        if logfh is not None:
+            try:
+                logfh.close()
+            except OSError:
+                pass
+        return {"ok": False, "error": "启动被停止，已取消本次启动"}
     if old is not None and old is not logfh:
         try:
             old.close()
@@ -1555,6 +1606,8 @@ def shutdown() -> None:
     """
     from .config import CONFIG
 
+    # 先立“正在退出”的旗；正在启动的线程看到它会把刚拉起的进程收掉。
+    _STOPPING.set()
     if bool(getattr(CONFIG, "local_ai_keep_alive", False)) and backend()["kind"] == "service":
         st = status()
         if st.get("running"):
@@ -1592,7 +1645,10 @@ def stop() -> None:
     "只杀自己认识的进程"这条要守住：先问 /health，确认响应里有 `layers_total`
     （那是本服务独有的字段）才动手，避免误杀别的程序占着这个端口。
     """
+    global _START_GEN
     with _LOCK:
+        # 让正在 Popen 的启动线程看到“代际变了”，它会把刚拉起的进程收掉。
+        _START_GEN += 1
         proc = _STATE.get("proc")
         logfh = _STATE.get("logfh")
         _STATE.update({"proc": None, "ready": False, "starting": False,

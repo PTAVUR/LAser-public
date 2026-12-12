@@ -33,6 +33,7 @@ from __future__ import annotations
 import json
 import os
 import queue
+import re
 import shutil
 import subprocess
 import threading
@@ -227,8 +228,13 @@ class DshBridge:
             raise BridgeError(f"宿主脚本丢了：{HOST_SCRIPT}")
         self.mode = "emulate"
         self._popen([node, str(HOST_SCRIPT)])
-        # 仿制宿主的 ready 在加载插件时才发，这里只等进程活着
-        self._ready.wait(15.0)
+        # 仿制宿主的 ready 要等 load 时才发；这里只确认进程没立刻退出，
+        # 后面 load 用短超时，避免“宿主活着但不应答”把启动拖到 300 秒。
+        if not self._ready.wait(15.0):
+            proc = self.proc
+            if proc is None or proc.poll() is not None:
+                self._stop_proc()
+                raise BridgeError("dsh 仿制宿主启动失败")
 
     def _stop_proc(self) -> None:
         proc = self.proc
@@ -486,12 +492,18 @@ class DshBridge:
             raise BridgeError(f"转发给插件失败：{e}") from e
 
 
+_PLUGIN_ID_RE = re.compile(r"^[a-z0-9._-]{1,64}$")
+
+
 def _data_dir(cfg, plugin_id: str) -> Path:
     """插件的数据目录：和 .env / models.json 放一起，跟着程序走。
 
     为什么不放 workspace：workspace 是给模型读写的工作区，用户可能整个换掉。
     插件把状态放那儿，换一次工作区就"插件的配置全没了"。
     """
+    plugin_id = str(plugin_id or "")
+    if not _PLUGIN_ID_RE.match(plugin_id) or plugin_id in (".", ".."):
+        raise ValueError(f"插件 id 不合法：{plugin_id[:64]}")
     env_path = Path(getattr(cfg, "env_path", "") or "").expanduser()
     base = env_path.parent if str(env_path) else Path(".")
     path = base / ".plugin-data" / plugin_id
@@ -516,6 +528,10 @@ def activate_dsh(plugin, host, cfg) -> None:
     entry = (plugin.path / plugin.entry) if plugin.path else None
     if entry is None or not entry.is_file():
         raise FileNotFoundError(f"找不到 dsh 插件入口：{plugin.entry}")
+    try:
+        entry.resolve().relative_to(plugin.path.resolve())
+    except (OSError, ValueError):
+        raise FileNotFoundError(f"dsh 插件入口越界：{plugin.entry}") from None
 
     bridge = DshBridge(plugin, cfg)
     bridge.start()
@@ -529,9 +545,16 @@ def activate_dsh(plugin, host, cfg) -> None:
                 "pluginId": plugin.id,
                 "config": dict(host.config_snapshot or {}),
                 "options": {},
-            })
+            }, timeout=30.0)
         if bridge.error:
-            raise BridgeError(bridge.error)
+            # 部分插件在 apply 的最后一步报错，但工具/命令已经注册了。
+            # 有可用能力就保留桥，把错误写进 plugin.error；一个都没有才放弃。
+            if bridge.tools or bridge.commands:
+                plugin.error = bridge.error
+                plugin.reason = bridge.error
+                bridge.logs.append(f"插件报告错误（已保留可用能力）：{bridge.error}")
+            else:
+                raise BridgeError(bridge.error)
     except BridgeError:
         bridge.stop()
         raise
@@ -668,4 +691,7 @@ def _make_proxy_tool(plugin, bridge: DshBridge, spec: dict):
         category="compute",
         args_model=args_model,
         fn=fn,
+        # 代理工具在 Node 子进程里拥有本机写权限，保守按写工具处理；
+        # 远程无写入租约时由 ToolRegistry 统一拒绝。
+        write=True,
     )

@@ -132,6 +132,12 @@ def claim_path(folder: Path, name: str, limit: int = 200) -> Path:
             return True
         except FileExistsError:
             return False
+        except PermissionError:
+            # Windows 对“同名目录”返回 PermissionError 而不是 FileExistsError；
+            # 目录也算被占用，继续试 _2。真正没权限时（路径不存在）仍要报错。
+            if os.path.lexists(str(p)):
+                return False
+            raise
 
     if _make(target):
         return target
@@ -229,9 +235,15 @@ class Sandbox:
             if name in {".env.example", ".env.sample", ".env.template"}:
                 pass
             elif (name == ".env" or name.startswith(".env.")
-                    or name == "models.json" or name.startswith("models.json.")
+                    or (name.lstrip(".").startswith("models") and ".json" in name)
+                    or name == "sealed.py"
                     or name == "laser.log" or name.startswith("laser.log.")):
+                # models.json 的备份/隔离/原子写临时兄弟文件同样含明文 Key：
+                # models.json.bad-<时间>、.models.json.<pid>.<tid>.tmp、models.json.old。
                 return "系统配置/日志文件不对模型或远程文件接口开放。"
+            if parts & {"_backup", "release", "dist", "build", ".plugin-data",
+                        "node_modules"}:
+                return "备份/构建/插件数据目录不对模型或远程文件接口开放。"
             # 代码仓库里可能有历史密钥；SSH/证书目录同理。即使用户把
             # 整个项目目录加进读区，也不让模型/远程接口顺手读走。
             if parts & {".git", ".hg", ".svn", ".ssh"}:
@@ -267,6 +279,10 @@ class Sandbox:
     def sensitive_reason(self, path: str | Path) -> str:
         """列目录/搜索用：只判断，不抛异常；命中敏感路径时返回原因。"""
         return self._sensitive_reason(Path(path))
+
+    def is_own(self, path: str | Path) -> bool:
+        """是否落在程序自身目录（own_roots）里；删除/覆盖要额外谨慎。"""
+        return any(_inside(Path(path), r) for r in self.own_roots)
 
     def resolve(self, path: str, must_exist: bool = False, mode: str = READ) -> Path:
         candidate = self._to_absolute(path, mode)
@@ -483,12 +499,62 @@ class Sandbox:
         """虚拟路径 → 真实路径，不要求存在（产物可能刚被删）。"""
         return self.resolve(virtual_path, mode=READ)
 
+    def logical_path(self, path: str, mode: str = READ) -> Path:
+        """把虚拟路径映射成“解析前”的真实路径：不跟随符号链接/junction。
+
+        删除/安全检查必须在 resolve **之前**看逻辑路径，否则中间目录是
+        junction 时，resolve 会把它换成一个普通文件，事后就查不出来了。
+        这里只做挂载点映射和 `..`/UNC 拦截，不做存在性/权限校验。
+        """
+        raw = str(path or "").strip().replace("\\", "/")
+        if not raw:
+            raise SandboxError("路径为空", code="BAD_ARGS")
+        if raw.startswith("//") or raw.startswith("/?/") or raw.startswith("/./"):
+            raise SandboxError(f"不接受 UNC/设备路径：{path}", code="SANDBOX_VIOLATION")
+        if raw in (".", "./"):
+            return self.write_roots[0] if mode == WRITE else self.read_roots[0]
+        if Path(raw).is_absolute() or (len(raw) > 1 and raw[1] == ":"):
+            return Path(raw)
+        if ".." in Path(raw).parts:
+            raise SandboxError(f"路径包含 '..'，拒绝越界访问：{path}")
+        head, _, rest = raw.partition("/")
+        mount = self._by_name.get(head)
+        if mount is not None:
+            base = Path(mount["root"])
+            return base / rest if rest else base
+        base = self.write_roots[0] if mode == WRITE else self.read_roots[0]
+        return Path(base) / raw
+
     def safe_name(self, name: str) -> str:
         keep = "-_.() 0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
         cleaned = "".join(ch for ch in name if ch in keep or ord(ch) > 127).strip()
         return cleaned or "artifact"
 
     # ---------- 内部 ----------
+    def _own_readable(self, candidate: Path) -> bool:
+        """程序目录只开放白名单子目录；`_backup`/`.venv`/构建目录不因 BASE_DIR 被带进去。"""
+        try:
+            from .config import BASE_DIR, RESOURCE_DIR
+
+            allowed = {"app", "skills", "docs", "web", "ext", "scripts"}
+            guarded = {Path(BASE_DIR).resolve(), Path(RESOURCE_DIR).resolve()}
+        except Exception:  # noqa: BLE001
+            return True
+        for root in self.own_roots:
+            if not _inside(candidate, root):
+                continue
+            root = Path(root).resolve()
+            if root in guarded:
+                try:
+                    rel = candidate.resolve().relative_to(root)
+                except (OSError, ValueError):
+                    continue
+                if rel.parts and rel.parts[0].lower() in allowed:
+                    return True
+                continue
+            return True
+        return False
+
     def _allowed(self, candidate: Path, mode: str) -> bool:
         # runs/ 永远不可写：即使写区被设成了 workspace（包含 runs），
         # 也不能让模型伪造/删除运行记录和原件备份。
@@ -496,10 +562,11 @@ class Sandbox:
             return False
         if mode == WRITE:
             return any(_inside(candidate, r) for r in self.write_roots)
-        # 读：两个区 + 程序自己的目录都允许（产物要能读回来二次加工，
-        # 程序代码/技能/文档也要能被 AI 查到）。
-        return any(_inside(candidate, r)
-                   for r in (*self.read_roots, *self.write_roots, *self.own_roots))
+        # 读：两个区 + 程序自己的白名单目录都允许（产物要能读回来二次加工，
+        # 程序代码/技能/文档也要能被 AI 查到；备份/虚拟环境不开放）。
+        return (any(_inside(candidate, r)
+                    for r in (*self.read_roots, *self.write_roots))
+                or self._own_readable(candidate))
 
     def _to_absolute(self, path: str, mode: str = READ) -> Path:
         if path is None or str(path).strip() == "":

@@ -105,6 +105,6 @@
 
 - `app/model_check.py`：预检、并发探测、错误码。
 - `app/models.py`：模型库；`config_for_id()` 把库里的 id 解析成运行配置。
-- `app/orchestrator_loop.py`：规划/执行模型接线。
+- `app/orchestrator.py`：规划/执行模型接线。
 - `app/api/settings.py`：保存设置和 `/api/llm/concurrency`。
 - `web/index.html`：设置页的两个折叠选择器。

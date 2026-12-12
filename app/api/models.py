@@ -30,6 +30,7 @@ from ..models import rename_model as model_rename
 from ..models import rename_provider as model_rename_provider
 from ..models import reorder_providers as model_reorder_providers
 from ..models import toggle_model as model_toggle
+from ..models import toggle_provider as model_toggle_provider
 from ..models import upsert as model_upsert
 
 router = APIRouter()
@@ -154,16 +155,32 @@ def rename_model(payload: dict):
     return data
 
 
+@router.post("/api/models/providers/toggle")
+def toggle_provider(payload: dict):
+    body = payload or {}
+    if not isinstance(body.get("enabled"), bool):
+        raise HTTPException(400, "enabled 必须是 true/false")
+    try:
+        data = model_toggle_provider(
+            CONFIG,
+            str(body.get("id") or ""),
+            body["enabled"],
+        )
+    except ModelError as e:
+        raise HTTPException(400, str(e)) from e
+    return {**data, "settings": CONFIG.public()}
+
+
 @router.post("/api/models/toggle")
 def toggle_model(payload: dict):
     body = payload or {}
-    if "enabled" not in body:
-        raise HTTPException(400, "没说是启用还是停用")
+    if not isinstance(body.get("enabled"), bool):
+        raise HTTPException(400, "enabled 必须是 true/false")
     try:
         data = model_toggle(
             CONFIG,
             str(body.get("id") or ""),
-            bool(body.get("enabled")),
+            body["enabled"],
         )
     except ModelError as e:
         raise HTTPException(400, str(e)) from e

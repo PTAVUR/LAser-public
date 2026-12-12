@@ -31,10 +31,15 @@ from pathlib import Path
 
 
 def snapshot(folder: Path | str) -> dict[str, tuple[int, int]]:
-    """目录第一层文件的指纹：文件名 → (大小, mtime_ns)。"""
+    """目录下所有文件的指纹：相对路径 → (大小, mtime_ns)。
+
+    以前只扫第一层，`docs/pptx/x.pptx` 这类分类目录里的半成品完全看不到；
+    换成递归相对路径后，失败清理才能按完整虚拟路径判断，不再只认 basename。
+    """
     out: dict[str, tuple[int, int]] = {}
+    root = Path(folder)
     try:
-        entries = list(Path(folder).iterdir())
+        entries = list(root.rglob("*"))
     except OSError:
         return out
     for p in entries:
@@ -42,9 +47,10 @@ def snapshot(folder: Path | str) -> dict[str, tuple[int, int]]:
             if not p.is_file():
                 continue
             st = p.stat()
-        except OSError:
+            key = p.relative_to(root).as_posix()
+        except (OSError, ValueError):
             continue
-        out[p.name] = (int(st.st_size), int(st.st_mtime_ns))
+        out[key] = (int(st.st_size), int(st.st_mtime_ns))
     return out
 
 
@@ -59,12 +65,13 @@ def touched(before: dict[str, tuple[int, int]],
 
 
 def discard(folder: Path | str, names: list[str]) -> list[str]:
-    """删掉这些文件，返回真正删掉的。删不掉的静默跳过（可能被占用）。"""
+    """删掉这些相对路径文件，返回真正删掉的。删不掉的静默跳过（可能被占用）。"""
     dropped: list[str] = []
     base = Path(folder)
     for name in names or []:
         try:
-            (base / name).unlink()
+            p = base / name
+            p.unlink()
             dropped.append(name)
         except OSError:
             continue
@@ -77,11 +84,15 @@ def basenames(paths) -> set[str]:
             for v in (paths or []) if str(v).strip()}
 
 
+def _gone(path, gone: set[str]) -> bool:
+    norm = str(path or "").replace("\\", "/").lstrip("./")
+    return norm in gone or os.path.basename(norm) in gone
+
+
 def without(paths, dropped) -> list[str]:
-    """从产物路径清单里摘掉已删除的文件（按文件名比对）。"""
+    """从产物路径清单里摘掉已删除的文件（相对路径或文件名都能匹配）。"""
     gone = set(dropped or [])
-    return [p for p in (paths or [])
-            if os.path.basename(str(p).replace("\\", "/")) not in gone]
+    return [p for p in (paths or []) if not _gone(p, gone)]
 
 
 def forget(artifacts: list[dict], dropped) -> int:
@@ -94,7 +105,7 @@ def forget(artifacts: list[dict], dropped) -> int:
     if not gone or not artifacts:
         return 0
     keep = [a for a in artifacts
-            if os.path.basename(str((a or {}).get("path") or "").replace("\\", "/")) not in gone]
+            if not _gone((a or {}).get("path") or "", gone)]
     removed = len(artifacts) - len(keep)
     if removed:
         artifacts[:] = keep

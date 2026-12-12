@@ -155,6 +155,19 @@ class NativeApi:
         except ValueError:
             pass
 
+    def close_all_previews(self) -> bool:
+        """主窗关闭时一并销毁独立预览窗，避免 BrowserView.instances 让进程不退出。"""
+        try:
+            for win in list(self._previews):
+                try:
+                    win.destroy()
+                except Exception:  # noqa: BLE001
+                    pass
+            self._previews.clear()
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+
     def pick_folder(self, current: str = "") -> str:
         import webview
 
@@ -218,28 +231,35 @@ class ServerThread(threading.Thread):
         https: uvicorn.Server | None = None
         if self.remote_port and self.tls_cert and self.tls_key:
             if Path(self.tls_cert).is_file() and Path(self.tls_key).is_file():
-                # 自己建 SSLContext 并在后台续签时原地重载证书：uvicorn 只在
-                # 启动时读一次 ssl_certfile，程序连续跑过 leaf 有效期后
-                # 新连接会全部握手失败。这里把 context 留在手里，
-                # `load_cert_chain` 对后续握手生效，不用重启/断开会话。
-                ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-                ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-                ctx.load_cert_chain(self.tls_cert, self.tls_key)
-                self.tls_context = ctx
-                https_cfg = uvicorn.Config(
-                    fastapi_app,
-                    host="0.0.0.0",
-                    port=self.remote_port,
-                    log_level="warning",
-                    access_log=False,
-                    proxy_headers=False,
-                    lifespan="off",       # 关键：startup/shutdown 只跑一次
-                    ssl_context_factory=lambda cfg, default: ctx,
-                )
-                https = uvicorn.Server(https_cfg)
-                if self.tls_auto:
-                    threading.Thread(target=self._renew_tls_loop, daemon=True,
-                                     name="laser-tls-renew").start()
+                try:
+                    # 自己建 SSLContext 并在后台续签时原地重载证书：uvicorn 只在
+                    # 启动时读一次 ssl_certfile，程序连续跑过 leaf 有效期后
+                    # 新连接会全部握手失败。这里把 context 留在手里，
+                    # `load_cert_chain` 对后续握手生效，不用重启/断开会话。
+                    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+                    ctx.load_cert_chain(self.tls_cert, self.tls_key)
+                    self.tls_context = ctx
+                    https_cfg = uvicorn.Config(
+                        fastapi_app,
+                        host="0.0.0.0",
+                        port=self.remote_port,
+                        log_level="warning",
+                        access_log=False,
+                        proxy_headers=False,
+                        lifespan="off",       # 关键：startup/shutdown 只跑一次
+                        ssl_context_factory=lambda cfg, default: ctx,
+                    )
+                    https = uvicorn.Server(https_cfg)
+                    if self.tls_auto:
+                        threading.Thread(target=self._renew_tls_loop, daemon=True,
+                                         name="laser-tls-renew").start()
+                except Exception as e:  # noqa: BLE001
+                    # 证书损坏/权限问题只关闭远程 HTTPS，本地 HTTP 必须照常启动。
+                    self.tls_context = None
+                    https = None
+                    print(f"[LAser] 远程证书加载失败，LAN HTTPS 未启动："
+                          f"{type(e).__name__}: {e}", file=sys.stderr)
             else:
                 print("[LAser] 远程证书文件不存在，LAN HTTPS 未启动；"
                       "跨网络仍可走 Tailscale。", file=sys.stderr)
@@ -619,7 +639,7 @@ def _boot_window(window, server: ServerThread, url: str,
     time.sleep(0.15)
     server.start()
     print(f"[LAser] 后端启动中 {url}")
-    if not wait_ready(url + "/api/status", timeout=timeout):
+    if not wait_ready(url + "/api/health", timeout=timeout):
         print("[LAser] 后端启动超时；启动画面会在约 50 秒后提示查看 laser.log")
         return
     print(f"[LAser] 服务已就绪 {url}，正在加载界面")
@@ -720,6 +740,8 @@ def main(argv: list[str] | None = None) -> int:
         seeded = seed_default_skills(CONFIG)
         if seeded:
             print(f"[LAser] 已释放内置技能：{', '.join(seeded)}")
+            # state 在模块导入时已建过注册表；刚补进来的技能要立刻生效。
+            state.rebuild_registry()
     except Exception as e:  # noqa: BLE001  释放失败不该拦住启动
         print(f"[LAser] 内置技能释放跳过：{type(e).__name__}: {e}")
 
@@ -741,6 +763,16 @@ def main(argv: list[str] | None = None) -> int:
             globals()["_SINGLE_INSTANCE_HANDLE"] = handle
         except Exception:  # noqa: BLE001 —— 锁失败不该拦住启动
             pass
+
+    # 单实例锁拿到之后再跑保留清理：两个实例同时压同一个 run 会互相删文件。
+    # 后台线程不阻塞启动；用户 run 超期只压缩，缓存/版本按上限删。
+    try:
+        from .retention import startup_prune
+
+        threading.Thread(target=startup_prune, args=(CONFIG,),
+                         daemon=True).start()
+    except Exception:  # noqa: BLE001 清理失败绝不能拦住启动
+        pass
 
     # 远程 LAN 直连：有手动证书就用手动；否则自动生成本机 CA + leaf。
     # 证书失败不阻止程序启动；只是 LAN HTTPS 不可用，Tailscale 仍可走内部 HTTP。
@@ -795,7 +827,7 @@ def main(argv: list[str] | None = None) -> int:
     # ── 无界面模式（仅调试） ──────────────────────────────
     if args.selftest or args.headless:
         server.start()
-        if not wait_ready(url + "/api/status"):
+        if not wait_ready(url + "/api/health"):
             _release_blocked_handlers()
             server.stop()
             server.join(timeout=5)
@@ -804,8 +836,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[LAser] 服务已就绪 {url}")
 
         if args.selftest:
-            with _NO_PROXY_OPENER.open(url + "/api/status", timeout=3) as r:
-                print("[LAser] /api/status ->", r.read().decode("utf-8")[:160])
+            with _NO_PROXY_OPENER.open(url + "/api/health", timeout=3) as r:
+                print("[LAser] /api/health ->", r.read().decode("utf-8")[:160])
             # 导出的三个依赖是**可选能力**：缺了不该拦住启动，但打包后最容易漏，
             # 所以自检里单独报一声（漏了 docx 模板的话，Word 导出会在用户手里才炸）
             for mod, label in (("docx", "Word"), ("fpdf", "PDF"), ("openpyxl", "Excel")):
@@ -897,10 +929,57 @@ def main(argv: list[str] | None = None) -> int:
             js_api=native,          # 设置面板里的「选择…」按钮靠它弹原生目录框
         )
         native._window = window
-        # 关窗时记下位置和大小：下次打开回到原处。
-        # 不加这一条，程序永远开在屏幕正中同一个尺寸 —— 双屏用户每次都要手动挪。
+
+        def _on_closing():
+            # 关窗时记下位置和大小：下次打开回到原处。
+            _save_geom(window)
+            try:
+                from . import state
+
+                active = [s for s in list(state.RUNS.values()) if not s.finished]
+            except Exception:  # noqa: BLE001
+                try:
+                    native.close_all_previews()
+                except Exception:  # noqa: BLE001
+                    pass
+                return True          # 状态读不到也不能把窗口锁死
+            if not active:
+                try:
+                    native.close_all_previews()
+                except Exception:  # noqa: BLE001
+                    pass
+                return True
+            # pywebview 6.x：closing 处理器返回 **False = 取消关闭**，
+            # True/None = 放行。还有任务在跑时先问一句，避免误点 × 把
+            # 正在写的报告/PPT 拦腰截断。
+            try:
+                leave = window.create_confirmation_dialog(
+                    "还有任务在运行",
+                    f"还有 {len(active)} 个任务在运行。现在关闭会中断它们，确定要退出吗？",
+                )
+            except Exception:  # noqa: BLE001
+                try:
+                    native.close_all_previews()
+                except Exception:  # noqa: BLE001
+                    pass
+                return True          # 弹框失败时放行，不能因此永远关不掉
+            if not leave:
+                return False         # 用户点“取消” = 不关
+            # 用户确认退出：只发取消信号，立即放行。不要在 closing 里 sleep 等
+            # 线程收尾 —— 那会把窗口冻成“未响应”，而且等完仍返回 False 就永远关不掉。
+            for s in active:
+                try:
+                    s.cancel()
+                except Exception:  # noqa: BLE001
+                    pass
+            try:
+                native.close_all_previews()
+            except Exception:  # noqa: BLE001
+                pass
+            return True
+
         try:
-            window.events.closing += lambda: _save_geom(window)
+            window.events.closing += _on_closing
         except Exception:  # noqa: BLE001  pywebview 换 API 也不该让窗口起不来
             pass
         print(f"[LAser] 窗口就位 {time.strftime('%H:%M:%S')}")
@@ -908,14 +987,25 @@ def main(argv: list[str] | None = None) -> int:
         # 服务**在这里**才启动 —— 先让启动画面画出来，再让 pandas 去抢 CPU。
         webview.start(_boot_window, (window, server, url, entry_url))
     except Exception as e:  # noqa: BLE001
+        # 启动失败也必须把已经拉起的服务/本地模型/插件宿主收掉，否则缺 WebView2
+        # 这种首启失败会留下 node.exe 和 7.6GB 的模型进程。
+        try:
+            server.stop()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            _shutdown()
+        except Exception:  # noqa: BLE001
+            pass
         return _fatal(
             f"窗口启动失败：{type(e).__name__}: {e}\n\n"
             "最常见的原因是本机缺少 Edge WebView2 运行时。\n"
             "安装后重试：https://developer.microsoft.com/microsoft-edge/webview2/"
         )
 
-    _shutdown()
+    # 先停 HTTP（不再接新请求、让 lifespan 收尾），再收本地模型/插件。
     server.stop()
+    _shutdown()
     return 0
 
 

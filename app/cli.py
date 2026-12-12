@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import sys
 import time
+import uuid
 
 from .config import BASE_DIR, CONFIG, RESOURCE_DIR
 from .executor_loop import run_agent
@@ -123,7 +124,8 @@ def main() -> int:
         return 1
 
     task = " ".join(args)
-    run_id = "cli-" + time.strftime("%H%M%S")
+    # 和界面 run 同一套 id，历史/保留策略都能识别；不再产生隐藏的 cli-* 目录。
+    run_id = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
     session = CLISession(run_id, task)
     sandbox = Sandbox(CONFIG.read_dirs, CONFIG.write_dirs, CONFIG.runs_dir,
                       own_roots=(BASE_DIR, RESOURCE_DIR))

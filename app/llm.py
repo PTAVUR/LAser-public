@@ -735,6 +735,7 @@ class LLM:
         # 复读重试时关掉思考链：同一段推理已经证明会打转，再给它一次
         # “继续想”只会继续复读；直接让它按已有信息输出 JSON 更可靠。
         quiet_retry = False
+        _clean_retry = False
         for _attempt in range(retries + 1):
             self.last_finish_reason = None
             try:
@@ -753,6 +754,13 @@ class LLM:
                 last_err = e
                 if _attempt >= retries:
                     break
+                # 通知 UI 结束旧思考段，下一轮增量从新段开始，避免把第一轮
+                # 已显示的复读文字和第二轮继续拼在同一块面板里。
+                if on_delta is not None:
+                    try:
+                        on_delta("reset", "")
+                    except Exception:  # noqa: BLE001
+                        pass
                 quiet_retry = True
                 messages.append({"role": "assistant", "content": "（回答因复读被截断）"})
                 messages.append({
@@ -769,6 +777,20 @@ class LLM:
                         "- 仍未确定就输出当前最优计划，不要继续推演。"
                     ),
                 })
+                continue
+            if (on_delta is not None and "\ufffd" in raw
+                    and not _clean_retry):
+                # 有的网关会在流式 SSE 里把多字节汉字截成两半，SDK 解出来就是
+                # U+FFFD。规划 JSON 里的查询词一旦变成“简�?”，搜索就会跑偏。
+                # 这种情况改用非流式重取一次，拿完整的 UTF-8 文本。
+                _clean_retry = True
+                messages.append({"role": "assistant", "content": raw[:2000]})
+                messages.append({
+                    "role": "user",
+                    "content": ("上一次输出里出现了乱码替换字符（�）。请重新输出"
+                                "完整 JSON；中文必须是正常字符，不要用 � 代替。"),
+                })
+                on_delta = None
                 continue
             try:
                 return parse_json(raw)

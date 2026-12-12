@@ -60,6 +60,7 @@ import importlib.util
 import inspect
 import json
 import queue
+import re
 import sys
 import threading
 import time
@@ -81,6 +82,7 @@ except ImportError:  # pragma: no cover
 
 MANIFEST = "plugin.json"
 DEFAULT_ENTRY = "main.py"
+_PLUGIN_ID_RE = re.compile(r"^[a-z0-9._-]{1,64}$")
 
 # 分发给插件的事件。**只发里程碑**，不发 thinking_delta 那种高频流 ——
 # 那会让插件线程变成瓶颈，而插件对"模型正在想第几个字"也做不了什么。
@@ -435,10 +437,32 @@ class PluginHost:
             try:
                 self._activate(plugin, cfg)
             except Exception as e:  # noqa: BLE001 —— 单个插件坏了不能拖垮程序
+                # setup 可能已经注册了一半工具/路由：失败时必须撤回，
+                # 否则“不可用”的插件仍会出现在工具清单里，调用就报错。
+                self._rollback(plugin)
                 plugin.available = False
                 plugin.error = f"{type(e).__name__}: {e}"
                 plugin.reason = "加载失败，详见错误"
         self._loaded = True
+
+    def _rollback(self, plugin: Plugin) -> None:
+        """撤回一个插件已经注册到宿主里的工具/提示词/路由/命令/事件。"""
+        pid = getattr(plugin, "id", "")
+        if not pid:
+            return
+        self._tools = [(p, t) for p, t in self._tools if getattr(p, "id", "") != pid]
+        self._prompts = [(p, s) for p, s in self._prompts if getattr(p, "id", "") != pid]
+        self._routes = [r for r in self._routes if getattr(r[0], "id", "") != pid]
+        self._commands = {k: v for k, v in self._commands.items()
+                          if getattr(v[0], "id", "") != pid}
+        for event, handlers in list(self._handlers.items()):
+            self._handlers[event] = [
+                (p, h) for p, h in handlers if getattr(p, "id", "") != pid]
+        try:
+            plugin.tools.clear()
+            plugin.commands.clear()
+        except Exception:  # noqa: BLE001
+            pass
 
     def _reset(self) -> None:
         # 先关掉上一批插件的**外部进程**再清空列表。
@@ -507,7 +531,10 @@ class PluginHost:
 
     # ── 给主程序用的读取口 ──────────────────────────────────
     def tools(self) -> list[Any]:
-        return [t for _, t in self._tools]
+        # 只暴露已启用且加载成功的插件：失败插件即使残留注册项也不能给模型看到。
+        return [t for p, t in self._tools
+                if bool(getattr(p, "enabled", True))
+                and bool(getattr(p, "available", True))]
 
     def prompt_text(self) -> str:
         if not self._prompts:
@@ -674,7 +701,16 @@ def _wrap_route(plugin: Plugin, handler: Callable):
                 except Exception:  # noqa: BLE001
                     payload = {}
             kwargs = {"body": payload, "query": dict(request.query_params)}
-            result = handler(**kwargs) if _accepts_kwargs(handler) else handler()
+            call = (lambda: handler(**kwargs) if _accepts_kwargs(handler)
+                    else handler())
+            if inspect.iscoroutinefunction(handler):
+                result = call()
+            else:
+                # 原生插件的 handler 多半是同步阻塞函数（读文件/发 HTTP）。
+                # 直接放在事件循环里会把 SSE 心跳和其它请求一起卡住。
+                from starlette.concurrency import run_in_threadpool
+
+                result = await run_in_threadpool(call)
             if inspect.isawaitable(result):
                 result = await result
             return JSONResponse(result if isinstance(result, (dict, list)) else {"data": result})
@@ -739,6 +775,12 @@ def _is_enabled(cfg, plugin: Plugin) -> bool:
     return plugin.id in raw
 
 
+def _flag(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    return str(value or "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def _read_manifest(path: Path) -> Plugin | None:
     try:
         data = json.loads((path / MANIFEST).read_text(encoding="utf-8-sig"))
@@ -747,7 +789,9 @@ def _read_manifest(path: Path) -> Plugin | None:
     if not isinstance(data, dict):
         return None
     pid = str(data.get("id") or path.name).strip()
-    if not pid:
+    if not _PLUGIN_ID_RE.match(pid) or pid in (".", ".."):
+        # 插件 id 会参与目录名/模块名/HTTP 路由；只允许稳定的小写字符，
+        # 防止 `../` 或平台保留字符把落点带到别处。
         return None
     return Plugin(
         id=pid,
@@ -759,8 +803,8 @@ def _read_manifest(path: Path) -> Plugin | None:
         contributes=data.get("contributes") if isinstance(data.get("contributes"), dict) else {},
         credit=data.get("credit") if isinstance(data.get("credit"), dict) else {},
         source=data.get("source") if isinstance(data.get("source"), dict) else {},
-        by_default=bool(data.get("default", True)),
-        enabled=bool(data.get("default", True)),
+        by_default=_flag(data.get("default", True)),
+        enabled=_flag(data.get("default", True)),
     )
 
 
@@ -768,6 +812,12 @@ def _load_module(plugin: Plugin):
     entry = (plugin.path / plugin.entry) if plugin.path else None
     if entry is None or not entry.is_file():
         raise FileNotFoundError(f"找不到入口文件：{plugin.entry}")
+    # 清单里的 entry 是用户可改的：必须仍落在插件自己目录内，
+    # 不能写成 `../../app/xxx.py` 把宿主代码当插件加载。
+    try:
+        entry.resolve().relative_to(plugin.path.resolve())
+    except (OSError, ValueError):
+        raise FileNotFoundError(f"插件入口越界：{plugin.entry}") from None
     name = f"laser_plugin_{plugin.id}"
     spec = importlib.util.spec_from_file_location(name, entry)
     if spec is None or spec.loader is None:

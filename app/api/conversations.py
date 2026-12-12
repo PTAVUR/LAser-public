@@ -7,19 +7,12 @@ from pathlib import Path
 
 from fastapi import APIRouter, HTTPException
 
+from . import as_bool as _as_bool
 from .. import state
 from ..config import CONFIG
 from ..conversation import CID_RE, Conversation
 
 router = APIRouter()
-
-
-
-def _as_bool(value) -> bool:
-    """前端/脚本传 `{"pinned": "false"}` 时不能当成 True（`bool("false")` 是 True）。"""
-    if isinstance(value, str):
-        return value.strip().lower() in ("1", "true", "yes", "on")
-    return bool(value)
 
 
 def _context_info(conv) -> dict:
@@ -101,10 +94,19 @@ def set_conversation_head(cid: str, payload: dict):
       · `mode="branch"`：点某一轮下面的「分支」，**在这儿开新分支**，显示截断到这一轮。
     """
     conv = _conv_or_404(cid)
-    node_id = str(payload.get("node_id") or "").strip()
+    payload = payload or {}
+    node_id = payload.get("node_id")
+    if node_id is not None and not isinstance(node_id, str):
+        raise HTTPException(400, "node_id 必须是字符串")
+    node_id = (node_id or "").strip()
     if not node_id:
         raise HTTPException(400, "缺少 node_id")
-    mode = str(payload.get("mode") or "view").strip().lower()
+    mode = payload.get("mode")
+    if mode is not None and not isinstance(mode, str):
+        raise HTTPException(400, "mode 必须是字符串")
+    mode = (mode or "view").strip().lower()
+    if mode not in ("view", "branch"):
+        raise HTTPException(400, "mode 只能是 view 或 branch")
     if not conv.set_head(node_id, peek=(mode != "branch")):
         raise HTTPException(404, "这一轮不存在（可能已被清理）")
     data = conv.public()
@@ -122,9 +124,15 @@ def set_conversation_meta(cid: str, payload: dict):
     `title` 传空串 = 恢复成"用第一句任务当标题"，传 null/不传 = 不改。
     """
     conv = _conv_or_404(cid)
+    payload = payload or {}
     title = payload.get("title", None)
     pinned = payload.get("pinned", None)
     archived = payload.get("archived", None)
+    if title is not None and not isinstance(title, str):
+        raise HTTPException(400, "title 必须是字符串")
+    for key, value in (("pinned", pinned), ("archived", archived)):
+        if value is not None and not isinstance(value, (bool, str)):
+            raise HTTPException(400, f"{key} 必须是布尔值")
     if title is None and pinned is None and archived is None:
         raise HTTPException(400, "没有要改的字段")
     conv.set_meta(title=title,
@@ -144,7 +152,11 @@ def set_conversation_main(cid: str, payload: dict):
     `node_id` 传空串 = 恢复默认。
     """
     conv = _conv_or_404(cid)
-    node_id = str(payload.get("node_id") or "").strip()
+    payload = payload or {}
+    node_id = payload.get("node_id")
+    if node_id is not None and not isinstance(node_id, str):
+        raise HTTPException(400, "node_id 必须是字符串")
+    node_id = (node_id or "").strip()
     if not conv.set_main(node_id):
         raise HTTPException(404, "这一轮不存在（可能已被清理）")
     return conv.public()
@@ -162,7 +174,11 @@ def rollback_conversation(cid: str, payload: dict | None = None):
     所以必须由前端指名道姓，否则会退错轮次。
     """
     conv = _conv_or_404(cid)
-    node_id = str((payload or {}).get("node_id") or "").strip()
+    body = payload or {}
+    node_id = body.get("node_id")
+    if node_id is not None and not isinstance(node_id, str):
+        raise HTTPException(400, "node_id 必须是字符串")
+    node_id = (node_id or "").strip()
     why = conv.rollback(node_id)
     if why:
         raise HTTPException(409, why)
@@ -176,7 +192,8 @@ def drop_conversation(cid: str):
         raise HTTPException(400, "会话编号格式不对")
     if state.live_run(cid):
         raise HTTPException(409, "这段对话还在跑，先停止或等它结束再删除")
-    state.CONVS.drop(cid)
+    if not state.CONVS.drop(cid):
+        raise HTTPException(404, "这段对话不存在（可能已经被删除）")
     return {"ok": True}
 
 
@@ -201,7 +218,8 @@ def purge_trash(cid: str):
     """彻底删掉回收站里的一条。不可恢复 —— 界面要二次确认。"""
     if not CID_RE.match(cid):
         raise HTTPException(400, "会话编号格式不对")
-    state.CONVS.purge(cid)
+    if not state.CONVS.purge(cid):
+        raise HTTPException(404, "回收站里没有这条记录（可能已经被彻底删除）")
     return {"ok": True}
 
 

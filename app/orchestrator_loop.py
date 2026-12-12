@@ -13,25 +13,48 @@ import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
 
 from . import attempts, board, evidence, log, resume
 from .atomic import atomic_write_json
 from .config import Config
 from .context_window import info as context_info
-from .loop_common import (DELIVERABLE_KINDS, DIAG_LABELS, INTERNAL_ERROR_CODES,
-                       NEED_INPUT_CODES, TITLE_SYSTEM, ThinkPump, WaitHint,
-                       _diagnose, _ensure_network, _fact_line, _now,
-                       _remember_turn, memory_for_prompt, pick_parallel_batch)
-from .llm import TIMEOUT, LLM, call_with_timeout
-from .planner import (PlanAbort, PlanFailed, PlanProgress, PlanRedirected,
-                      Planner, RunCancelled, _arg_refs, answer_insufficient,
-                      env_text)
+from .executor import (
+    DELIVERABLE_KINDS,
+    DIAG_LABELS,
+    INTERNAL_ERROR_CODES,
+    NEED_INPUT_CODES,
+    NO_RETRY_CODES,
+    TITLE_SYSTEM,
+    ThinkPump,
+    ThreadLLM,
+    WaitHint,
+    _diagnose,
+    _ensure_network,
+    _fact_line,
+    _now,
+    _remember_turn,
+    memory_for_prompt,
+    pick_parallel_batch,
+)
+from .llm import LLM, TIMEOUT, call_with_timeout
+from .planner import (
+    PlanAbort,
+    PlanFailed,
+    Planner,
+    PlanProgress,
+    PlanRedirected,
+    RunCancelled,
+    _arg_refs,
+    answer_insufficient,
+    env_text,
+)
 from .progress import ProgressLedger
 from .registry import ToolContext, ToolRegistry
 from .runtime import RunSession
 from .sandbox import Sandbox
 from .schemas import KIND_MAP, Plan, Step, ToolResult
-from .subagent import _FIXABLE, _ask, sub_config, run_step, run_sub_task
+from .subagent import _FIXABLE, _ask, run_step, run_sub_task, sub_config
 
 
 def run_agent(session: RunSession, task: str, cfg: Config,
@@ -102,7 +125,7 @@ class Orchestrator:
       · `self._fix_attempts` —— 自救一共试了几次（**不占 MAX_STEPS**，见 `_exec_self_fix`）。
     """
 
-    # ── 常量：与双模型架构的原始常量保持一致；数值不要随手改 ──
+    # ── 常量：与 app/orchestrator.py 保持一致；数值不要随手改 ──
     # 标题提示词与 executor.TITLE_SYSTEM 保持一致。
     _TITLE_SYSTEM = (
         "把用户这句话缩成一个标题，用来认出这段对话。"
@@ -133,7 +156,7 @@ class Orchestrator:
     )
     _PLAN_REDIRECT_MAX = 3
 
-    # 复核提示词：与双模型架构原始的 VERIFY_SYSTEM 保持一致。
+    # 复核提示词：与 app/orchestrator.py 的 VERIFY_SYSTEM 保持一致。
     VERIFY_SYSTEM = """你是 LAser 的规划模型。执行模型刚按你的计划把活干完，现在由你复核。
 只输出一个 JSON 对象，不要任何解释文字：
 
@@ -181,7 +204,7 @@ class Orchestrator:
         self.out_dir = self.cfg.write_dir / self.run_id
         self.run_dir.mkdir(parents=True, exist_ok=True)
         self.out_dir.mkdir(parents=True, exist_ok=True)
-        (self.run_dir / "task.txt").write_text(self.task, encoding="utf-8")
+        # task 已在 meta.json 里；不再单独写 task.txt。
         # 读区与写区重叠时打开"原件保护"：运行前就存在的文件，改写前先备份到
         # runs/<run_id>/backup/（放在运行记录里，不污染产物目录）。
         # 不重叠时这是一次空操作（guard 为 None）。
@@ -225,6 +248,9 @@ class Orchestrator:
 
         # 规划模型：设置里选的规划模型；没选才沿用当前主模型。
         self.planner = Planner(self.planner_cfg, self.registry, self.ctx)
+        # 执行期扩写（create_pptx 等）走**执行模型**，不占规划模型实例：
+        # 并行时按线程各建一个，避免 last_finish_reason 互相覆盖。
+        self.ctx.llm = ThreadLLM(self.new_exec_llm)
 
         # 执行模型：设置里选的执行模型；没选才沿用 SUB_* 那套凭据。
         # **每次调用都新建 LLM 实例**：`last_finish_reason` / `usage` 是实例属性，
@@ -284,15 +310,23 @@ class Orchestrator:
                            "message": "读区与写区重叠：原有文件改写前会先备份到运行记录，"
                                       "收尾会列出改动了哪几个。"})
 
-
-
+    
+    
     def emit(self, event: dict) -> None:
         if event.get("type") == "assistant_reply":
             self.answer_text = str(event.get("text") or "")
         event["ts_iso"] = _now()
+        if (event.get("type") == "thinking_delta"
+                and not getattr(self.cfg, "run_debug", False)):
+            self.session.emit(event)
+            return
         with self._emit_lock, self.trace_path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(event, ensure_ascii=False, default=str) + "\n")
         self.session.emit(event)
+    
+    def _save_plan(self, plan) -> None:
+        if getattr(self.cfg, "run_debug", False):
+            atomic_write_json(self.run_dir / "plan.json", plan.public(), indent=2)
 
     def write_meta(self, **fields) -> None:
         payload = {
@@ -306,6 +340,8 @@ class Orchestrator:
             "artifacts": [],
             "started_at": self.started_at,
             "conversation_id": getattr(self.conversation, "id", "") if self.conversation else "",
+            # 远程发起的轮次：远程历史列表只能看到自己的，不能枚举电脑本机的任务。
+            "remote": bool(getattr(self.session, "remote_run", False)),
         }
         payload.update(fields)
         try:
@@ -317,7 +353,7 @@ class Orchestrator:
         llm = LLM(self.exec_cfg)
         with self._agent_lock:
             self._sub_llms.append(llm)
-        return llm
+        return llm    
 
     def _snap(self) -> board.Snap:
         return board.snapshot(
@@ -330,15 +366,15 @@ class Orchestrator:
             facts=getattr(self, "turn_facts", None) or [],
             assumptions=getattr(getattr(self, "plan", None), "assumptions", None) or [],
         )
-
+            
     @staticmethod
     def _usage_snap(llm) -> tuple[int, int, int]:
         raw = getattr(llm, "usage", None) or {}
         return (int(raw.get("prompt", 0) or 0),
                 int(raw.get("completion", 0) or 0),
-                int(raw.get("calls", 0) or 0))
+                int(raw.get("calls", 0) or 0))        
 
-    def _note_handoff(self, phase: str, llm, chars: int=0,
+    def _note_handoff(self, phase: str, llm, chars: int=0, 
                       before: tuple[int, int, int] | None=None) -> None:
         try:
             prompt, comp, calls = self._usage_snap(llm)
@@ -368,7 +404,7 @@ class Orchestrator:
             for k in keys:
                 total[k] += d[k]
         return {"total": total, "by_phase": by}
-
+        
 
     def _spawn(self, goal: str, hint: str="") -> ToolResult:
         if not (getattr(self.cfg, "parallel", False)
@@ -378,12 +414,20 @@ class Orchestrator:
         with self._agent_lock:
             self.agent_seq += 1
             agent_no = self.agent_seq
+        # 子智能体看不到主对话/现场投影：把最近几步结论各截 300 字带过去，
+        # 让它知道前面查过什么、数据长什么样；整段带会把提示词撑爆。
+        recent = [b[:300] for b in self.step_briefs[-4:] if b]
+        if recent:
+            extra = "【前面步骤的结论（摘要，可能已截断）】\n" + "\n".join(
+                f"- {b}" for b in recent)
+            hint = f"{hint}\n{extra}" if hint else extra
+            hint = hint[:1200]
         llm = self.new_exec_llm()
         out = run_sub_task(goal, hint, self.ctx, self.registry,
                            llm, self.cfg, agent=f"task-{agent_no}")
         self._note_handoff("spawn", llm, chars=len(goal) + len(hint))
         return out
-
+            
     def _init_state(self) -> None:
         if self.plan is None:
             return
@@ -392,7 +436,8 @@ class Orchestrator:
         self.idx = 0
         self.executed = 0
         self.replans = 0
-        self.status = "done"
+        # 运行中一律 running；终态由 `_finish` 写，避免 record_step 落的断点是 done。
+        self.status = "running"
         self.message = ""
         self.degraded: list[str] = []
         self.skipped: list[str] = []
@@ -415,13 +460,15 @@ class Orchestrator:
             self.step_briefs = [str(x) for x in (self._resume_data.get("briefs") or [])]
             self.step_summaries = [str(x) for x in (self._resume_data.get("summaries") or [])]
             self.turn_facts = [str(x) for x in (self._resume_data.get("facts") or [])]
+            self.skipped = [str(x) for x in (self._resume_data.get("skipped") or [])]
 
         if self.plan.kind == "chat":
+            self.status = "done"
             self.message = "对话结束"
             self.emit({"type": "assistant_reply",
                        "text": self.plan.reply or "我在，你说。"})
             self.replied = True
-
+        
 
     def execute(self) -> None:
         """规划 → 执行 → 复核 → 收尾（契约第 6 节：finally 里必须收尾）。"""
@@ -430,7 +477,7 @@ class Orchestrator:
         try:
             self.plan = self._try_resume() or self._plan_phase()
             if self.plan is None:
-                return
+                return 
             self._init_state()
             state_ready = True
             self._run_steps()
@@ -470,6 +517,15 @@ class Orchestrator:
         if self._finished_emitted:
             return
         message = f"运行失败：{type(e).__name__}: {e}"
+        node_id = ""
+        try:
+            node_id = _remember_turn(
+                self.conversation, self.session.run_id, self.task,
+                getattr(self.plan, "kind", "task"), "failed", message,
+                list(getattr(self, "turn_facts", []) or []), [],
+                parent=self.home_node)
+        except Exception:  # noqa: BLE001
+            node_id = ""
         try:
             self.write_meta(status="failed", message=message, finished_at=_now())  # noqa: F821
         except Exception:  # noqa: BLE001
@@ -477,7 +533,7 @@ class Orchestrator:
         try:
             self.emit({"type": "run_finished", "run_id": self.run_id, "status": "failed",
                        "kind": getattr(self.plan, "kind", "task"), "message": message,
-                       "node_id": "", "duration_ms": int((time.time() - self.started) * 1000),  # noqa: F821
+                       "node_id": node_id, "duration_ms": int((time.time() - self.started) * 1000),  # noqa: F821
                        "artifacts": [], "replans": 0, "steps": 0})
         except Exception:  # noqa: BLE001
             pass
@@ -497,7 +553,7 @@ class Orchestrator:
                          f"{got['before']:.0f}% → {got['after']:.0f}%")
         except Exception as e:  # noqa: BLE001
             log.warn("orchestrator/compact", f"压缩没做成（不影响这一轮）：{type(e).__name__}: {e}")
-
+        
     def _kick_title(self) -> None:
         conv = self.conversation
         if conv is None or self.cfg.mock:
@@ -530,7 +586,7 @@ class Orchestrator:
                 log.warn("orchestrator/title", f"标题没写进去（原文 {str(raw or '')[:40]!r}）")
         except Exception as e:  # noqa: BLE001
             log.warn("orchestrator/title", f"起标题失败：{type(e).__name__}: {e}")
-
+        
     def _plan_with_checks(self, think) -> Plan:
         guide = ""
         for attempt in range(self._PLAN_REDIRECT_MAX):
@@ -568,13 +624,16 @@ class Orchestrator:
         raise PlanFailed(
             "按你的说明重排了几次，还是没定下来。"
             "先把范围缩小一点（比如只做第一章），再试一次。")
-
+        
 
     def _plan_tap(self, think, progress: PlanProgress):
         def tap(kind: str, text: str) -> None:
+            if kind == "reset":
+                think.reset()
+                return
             progress.feed(kind, text)
             think(kind, text)
-        return tap
+        return tap        
     def _watch_plan(self, th, box, progress: PlanProgress, abort: PlanAbort):
         check_s = float(getattr(self.cfg, "plan_check_s", 240.0) or 0)
         next_check = time.time() + check_s if check_s > 0 else 0.0
@@ -596,7 +655,7 @@ class Orchestrator:
         if "plan" not in box:
             return "fail", PlanFailed("规划调用结束了，但没有拿到计划")
         return "ok", box["plan"]
-
+            
     def _check_plan_progress(self, progress: PlanProgress, abort: PlanAbort, th):
         waited = time.time() - self._plan_t0
         direction = progress.direction()
@@ -622,7 +681,7 @@ class Orchestrator:
         if choice == "quick":
             abort.set(self._QUICK_GUIDE)
             return "redirect", self._QUICK_GUIDE
-        return None
+        return None        
 
     def _ask_plan_stall(self, waited: float, progress: PlanProgress, th) -> str:
         request = {
@@ -733,7 +792,7 @@ class Orchestrator:
                 slow.cancel()
 
         self.write_meta(kind=self.plan.kind)
-        atomic_write_json(self.run_dir / "plan.json", self.plan.public(), indent=2)
+        self._save_plan(self.plan)
         return self.plan
 
 
@@ -743,28 +802,31 @@ class Orchestrator:
         done = [st.id for st in self.steps if st.status == "done"]
         needed: set[str] = set()
         for st in self.steps:
-            if st.status != "done":
+            if st.status not in ("done", "skipped"):
                 needed |= set(st.depends_on) | _arg_refs(st.args)
         frame_ids = [sid for sid in done if sid in needed]
         payload = {
             "run_id": self.run_id,
             "task": self.task,
-            "status": status or getattr(self, "status", "") or "running",
+            # 运行期一律 running；终态只在 `_finish` 显式传入。
+            "status": status or "running",
             "message": getattr(self, "message", "") or "",
             "plan": self.plan.public(),
             "done": done,
             "total": len(self.steps),
+            "skipped": list(getattr(self, "skipped", []) or []),
             "briefs": self.step_briefs[-8:],
             "summaries": self.step_summaries[-8:],
             "facts": self.turn_facts[-6:],
             "results": resume.pack_results(
-                {sid: r.trace_dict() for sid, r in self.ctx.step_results.items()}, done),
+                {sid: r.trace_dict() for sid, r in self.ctx.step_results.items()},
+                done, needed=needed),
             "frames": resume.pack_frames(self.ctx.step_results, frame_ids),
             "artifacts": [a.get("path", "") for a in self.session.artifacts][-12:],
         }
         resume.save(self.run_dir, payload)
         return payload
-
+     
     def _crashed_run(self) -> str:
         conv = self.conversation
         if conv is None:
@@ -791,7 +853,7 @@ class Orchestrator:
                 continue
             return run_dir.name
         return ""
-
+    
     def _try_resume(self) -> Plan | None:
         conv = self.conversation
         if conv is None:
@@ -807,8 +869,9 @@ class Orchestrator:
             return None
 
         data = resume.load(self.cfg.runs_dir / run_id)
-        if not data or str(data.get("status") or "") == "done":
+        if not data:
             return None
+        # 以完成步数/总步数判可续跑，不直接因 status=done 放弃（旧快照可能误写 done）。
         try:
             plan = Plan.model_validate(data.get("plan") or {})
         except Exception:  # noqa: BLE001
@@ -818,11 +881,16 @@ class Orchestrator:
 
         done = [sid for sid in (data.get("done") or [])
                 if any(st.id == sid for st in plan.steps)]
-        if not done:
+        if not done or len(done) >= len(plan.steps):
             return None
 
+        # 只把原本没跑过的步骤重置为 pending；skipped/failed 保留终态，
+        # 续跑不会重做用户明确跳过的步骤，也不会把被替换的失败步再执行一次。
         for st in plan.steps:
-            st.status = "done" if st.id in done else "pending"
+            if st.id in done:
+                st.status = "done"
+            elif st.status not in ("skipped", "failed"):
+                st.status = "pending"
         for sid, raw in (data.get("results") or {}).items():
             try:
                 self.ctx.step_results[sid] = ToolResult(**raw)
@@ -840,9 +908,12 @@ class Orchestrator:
             if frame is not None:
                 self.ctx.data_store[str(sid)] = frame
 
-        pending = [i for i, st in enumerate(plan.steps) if st.id not in done]
+        pending = [i for i, st in enumerate(plan.steps)
+                   if st.status not in ("done", "skipped")]
+        if not pending:
+            return None
         self._resume_data = data
-        self._resume_start = pending[0] if pending else len(plan.steps)
+        self._resume_start = pending[0]
         self._resume_done = list(done)
 
         nxt = plan.steps[self._resume_start] if self._resume_start < len(plan.steps) else None
@@ -852,15 +923,19 @@ class Orchestrator:
         self.emit({"type": "plan", "plan": plan.public(), "source": "resume"})
         results = data.get("results") or {}
         for st in plan.steps:
+            if st.status == "skipped":
+                self.emit({"type": "step_end", "step_id": st.id, "status": "skipped",
+                           "duration_ms": None, "summary": "上一轮已跳过（不会重做）",
+                           "result": None, "resumed": True})
             if st.status != "done":
                 continue
             res = results.get(st.id) or {}
             self.emit({"type": "step_end", "step_id": st.id, "status": "done",
                        "duration_ms": None, "summary": str(res.get("summary") or ""),
                        "result": res or None, "resumed": True})
-        atomic_write_json(self.run_dir / "plan.json", plan.public(), indent=2)
+        self._save_plan(plan)
         self.write_meta(kind=plan.kind)
-        return plan
+        return plan        
 
     def record_step(self, st: Step, res: ToolResult, tool: str, args: dict) -> None:
         if res.ok and (res.summary or res.warnings):
@@ -874,16 +949,85 @@ class Orchestrator:
             self.step_summaries.append(text)
         if res.ok:
             self.turn_facts.append(_fact_line(tool, args, res.summary))
-        if res.artifacts:
+        if res.ok and res.artifacts:
             self.ctx.step_artifacts[st.id] = list(res.artifacts)
         self.ctx.step_results[st.id] = res
-        for a in res.artifacts:
-            entry = {"path": a, "step": st.id}
-            if entry not in self.session.artifacts:
-                self.session.artifacts.append(entry)
+        if res.ok:
+            for a in res.artifacts:
+                entry = {"path": a, "step": st.id}
+                if entry not in self.session.artifacts:
+                    self.session.artifacts.append(entry)
         self._save_resume()
 
-    def run_batch(self, idxs: list[int]) -> int | None:
+    def _drop_new_written(self, before: int, protected: set[str]) -> list[str]:
+        """按 ctx.written 清理分类目录里的半成品（不只 output/<run_id> 第一层）。"""
+        dropped: list[str] = []
+        for p in list(self.ctx.written[before:]):
+            try:
+                rel = self.ctx.sandbox.rel(p)
+            except Exception:  # noqa: BLE001
+                rel = str(p)
+            if rel in protected or p.name in protected:
+                continue
+            try:
+                if p.is_file():
+                    p.unlink()
+                    dropped.append(rel)
+                    self.ctx.written.remove(p)
+            except (OSError, ValueError):
+                continue
+        return dropped
+
+    def _replan_on_warnings(self, step: Step, result: ToolResult) -> str:
+        """并行批"成功但结果不可信"的统一重规划入口（每批主循环只决定一次）。"""
+        if not result.ok or not result.needs_replan:
+            return "none"
+        reason = result.replan_reason or "结果不可信"
+        can_replan = (self.replans < self.cfg.max_replans
+                      and step.tool not in ("render_report", "create_pptx", "edit_pptx"))
+        if not can_replan:
+            return "none"
+
+        self.replans += 1
+        self.emit({"type": "notice", "level": "warn",
+                   "message": f"第 {step.id} 步结果异常：{reason}，"
+                              f"交回规划模型修计划（第 {self.replans} 次）"})
+        think = ThinkPump(self.emit, "replan", "规划模型正在修计划")
+        try:
+            done_steps = [s for s in self.steps if s.status == "done"]
+            new_steps, why = self.planner.replan(
+                self.task, done_steps, step, result, on_delta=think,
+                existing=[*self.steps[: self.idx + 1],
+                          *[s for s in self.steps[self.idx + 1:]
+                            if s.status == "done"]],
+                board=board.planner_text(self._snap(), budget=self._PLAN_HANDOFF_CHARS))
+            think.close(True)
+        except RunCancelled:
+            think.close(False)
+            self.status = "cancelled"
+            self.message = "已按你的要求停止本次运行"
+            self.emit({"type": "notice", "level": "warn", "message": self.message})
+            return "cancelled"
+        except Exception as e:  # noqa: BLE001
+            think.close(False)
+            new_steps, why = [], f"重规划本身失败：{type(e).__name__}: {e}"
+
+        if not new_steps:
+            self.emit({"type": "notice", "level": "warn",
+                       "message": f"重规划未给出新步骤（{why}），继续按原计划推进"})
+            return "none"
+
+        self.emit({"type": "replan", "reason": why,
+                   "failed_step": step.id, "added": len(new_steps)})
+        keep_done = [s for s in self.steps[self.idx + 1:] if s.status == "done"]
+        self.steps = (self.steps[: self.idx + 1] + keep_done + new_steps)
+        self.plan.steps = self.steps
+        self.idx += 1
+        self._save_resume("running")
+        self.emit({"type": "plan", "plan": self.plan.public(), "source": "replan"})
+        return "replanned"
+
+    def run_batch(self, idxs: list[int]) -> tuple[int | None, list[tuple[int, object]]]:
         """并行跑一批（移植自 executor.py:1230；从 AI 在这里就是执行模型）。"""
         with self._agent_lock:
             base = self.agent_seq
@@ -904,6 +1048,7 @@ class Orchestrator:
         # 逐线程各算一次只会白花 CPU。等这批收完，下一批自然拿到新快照。
         snap = self._snap()
         files_before = attempts.snapshot(self.out_dir)
+        written_before = len(self.ctx.written)
 
         def one(j: int, agent: str) -> tuple[int, object]:
             st = self.steps[j]
@@ -924,15 +1069,26 @@ class Orchestrator:
                 log.exc("[orch/exec]", e, note=f"步骤 {st.id}（{st.tool}）")
                 return j, None
 
-        with ThreadPoolExecutor(max_workers=max(1, len(idxs))) as pool:
-            futures = [pool.submit(one, j, f"sub-{base + k + 1}")
-                      for k, j in enumerate(idxs)]
+        pool = ThreadPoolExecutor(max_workers=max(1, len(idxs)))
+        futures = [pool.submit(one, j, f"sub-{base + k + 1}")
+                   for k, j in enumerate(idxs)]
+        cancelled = False
+        try:
             for f in as_completed(futures):
+                if self.session.cancelled.is_set():
+                    cancelled = True
+                    for g in futures:
+                        g.cancel()
+                    break
                 j, r = f.result()
                 out[j] = r
+        finally:
+            pool.shutdown(wait=True, cancel_futures=cancelled)
 
         first_bad: int | None = None
+        warn: list[tuple[int, object]] = []   # 成功但结果不可信，交主循环统一决定
         claimed: set[str] = set()
+        claimed_paths: set[str] = set()
         for j in idxs:
             st = self.steps[j]
             r = out.get(j)
@@ -965,13 +1121,20 @@ class Orchestrator:
             if res.ok:
                 self.done_ids.add(st.id)
                 claimed |= attempts.basenames(res.artifacts)
+                claimed_paths |= {str(a) for a in (res.artifacts or [])}
+                if res.needs_replan:
+                    warn.append((j, r))
             elif first_bad is None:
                 first_bad = j
 
         if first_bad is not None:
             touched = attempts.touched(files_before, attempts.snapshot(self.out_dir))
             dropped = attempts.discard(
-                self.out_dir, [n for n in touched if n not in claimed])
+                self.out_dir,
+                [n for n in touched if Path(n).name not in claimed])
+            # 清理要按 path + basename 一起认：两个目录里的同名文件不能互相放过。
+            dropped += self._drop_new_written(written_before, claimed | claimed_paths)
+            dropped = list(dict.fromkeys(dropped))
             if dropped:
                 attempts.purge(self.session.artifacts, self.ctx.step_artifacts, dropped)
                 self.emit({"type": "notice", "level": "info",
@@ -983,7 +1146,7 @@ class Orchestrator:
         self.par_batches += 1
         self.par_steps += len(idxs)
         self.par_wall_ms += int((time.time() - batch_t0) * 1000)
-        return first_bad
+        return first_bad, warn
 
     def _fixable_tools(self) -> set[str]:
         cached = getattr(self, "_fix_tools", None)
@@ -997,7 +1160,7 @@ class Orchestrator:
                 continue
             out.add(name)
         self._fix_tools = out
-        return out
+        return out       
 
     def _fix_candidates(self, step: Step, code: str | None, allowed: set[str] | None=None) -> set[str]:
         allowed = allowed if allowed is not None else self._fixable_tools()
@@ -1022,7 +1185,7 @@ class Orchestrator:
             if name not in picked:
                 picked.append(name)
         return set(picked)
-
+     
     def _exec_self_fix(self, step: Step, result: ToolResult) -> tuple[ToolResult, str, str | None, dict | None]:
         allowed = self._fixable_tools()
         if (result.ok or self.cfg.mock
@@ -1052,7 +1215,7 @@ class Orchestrator:
             return result, "", None, None
         new_tool, new_args = fix["tool"], fix["args"]
         if new_tool == step.tool and new_args == step.args:
-            return result, "", None, None
+            return result, "", None, None          
         self._fix_seen.add(step.id)
         self._fix_attempts += 1
         if getattr(self.session, "remote_run", False):
@@ -1064,7 +1227,7 @@ class Orchestrator:
                                               if fix.get("why") else "")
         step.tool, step.args = new_tool, dict(new_args)
         step.note = note
-        return retry, note, new_tool, new_args
+        return retry, note, new_tool, new_args        
 
     def _missing_escalate(self, step, result) -> str | None:
         if result.error_code != "MISSING_ARGS" or not result.notes:
@@ -1082,7 +1245,7 @@ class Orchestrator:
         if not escalate:
             return None
         return self._ask_text(step.tool, result.notes)
-
+    
     def _ask_text(self, tool: str, fields: list) -> str:
         t = self.registry.get(tool)
         bits = []
@@ -1094,7 +1257,7 @@ class Orchestrator:
             bits.append(desc if desc else f)
         need = "、".join(dict.fromkeys(bits))
         return f"要往下做，还差一点信息：{need}。能说一下具体是什么吗？"
-
+          
     def _ask_step_fail(self, step, result) -> str:
         request = {
             "kind": "step_fail", "tool": step.tool,
@@ -1107,7 +1270,7 @@ class Orchestrator:
             return self.session.ask_choice(request, list(self._FAIL_CHOICES))
         except Exception:  # noqa: BLE001
             return "stop"
-
+        
     def _over_budget(self) -> str:
         wall = float(getattr(self.cfg, "max_wall_s", 0) or 0)
         if wall > 0:
@@ -1128,7 +1291,8 @@ class Orchestrator:
 
     def _run_steps(self) -> None:
         while self.idx < len(self.steps):
-            while self.idx < len(self.steps) and self.steps[self.idx].status == "done":
+            while (self.idx < len(self.steps)
+                   and self.steps[self.idx].status in ("done", "skipped")):
                 self.idx += 1
             if self.idx >= len(self.steps):
                 break
@@ -1158,15 +1322,26 @@ class Orchestrator:
             if len(batch) > 1:
                 self.emit({"type": "parallel_start",
                            "steps": [self.steps[j].id for j in batch], "count": len(batch)})
-                bad = self.run_batch(batch)
+                bad, warns = self.run_batch(batch)
                 if bad is None:
                     self.idx = batch[-1] + 1
+                    if warns:
+                        j, r = warns[0]
+                        self.idx = j
+                        action = self._replan_on_warnings(self.steps[j], r.result)
+                        if action == "cancelled":
+                            break
+                        if action != "replanned":
+                            self.idx = batch[-1] + 1
                     continue
                 for j in batch:
                     if self.steps[j].status == "failed":
                         self.steps[j].status = "pending"
                         self.steps[j].parallel = False
                         self.steps[j].retry_solo = True
+                # retry_solo 随 plan.public() 持久化（schemas.Step 已不再 exclude），
+                # 这里再存一次，保证批失败后立刻停止也有标记。
+                self._save_resume("running")
                 self.idx = bad
                 continue
 
@@ -1197,6 +1372,7 @@ class Orchestrator:
                 self.ctx.allow_write = LEASE.active()
             t0 = time.time()
             files_before = attempts.snapshot(self.out_dir)
+            written_before = len(self.ctx.written)
             result = self.registry.call(step.tool, step.args, self.ctx)
             cost = int((time.time() - t0) * 1000)
             self.executed += 1
@@ -1217,6 +1393,8 @@ class Orchestrator:
                 keep = attempts.basenames(result.artifacts) if result.ok else set()
                 dropped = attempts.discard(
                     self.out_dir, [n for n in touched if n not in keep])
+                dropped += self._drop_new_written(written_before, keep)
+                dropped = list(dict.fromkeys(dropped))
                 if dropped:
                     # 文件没了，产物清单也得跟着清：失败步可能先上报过它
                     result.artifacts = attempts.without(result.artifacts, dropped)
@@ -1256,6 +1434,16 @@ class Orchestrator:
             if result.error_code in INTERNAL_ERROR_CODES:
                 self.status = "failed"
                 self.message = f"第 {step.id} 步执行失败：{result.error}"
+                self.emit({"type": "notice", "level": "err", "message": self.message})
+                break
+
+            if result.error_code in NO_RETRY_CODES:
+                # 确定性/环境性错误：重规划绕不过去，直接停、交给人处理。
+                self.status = "failed"
+                self.message = (
+                    f"第 {step.id} 步执行失败（{result.error_code}）："
+                    f"{result.error or result.summary or '需要你处理后才能继续'}"
+                )
                 self.emit({"type": "notice", "level": "err", "message": self.message})
                 break
 
@@ -1305,14 +1493,17 @@ class Orchestrator:
                 # 联网步骤失败但已搜到东西：跳过它继续
                 if not result.ok and self.registry.is_network(step.tool) and self.ctx.web_notes:
                     self.degraded.append(f"{step.id}:{result.error_code}")
+                    step.status = "skipped"
                     self.emit({"type": "notice", "level": "warn",
                                "message": f"第 {step.id} 步联网失败（{result.error_code}），"
                                           "跳过它，用已检索到的资料继续"})
+                    self._save_resume("running")
                     self.idx += 1
                     continue
 
-                reason = (result.error if not result.ok else "；".join(result.warnings)) \
-                    or "结果不可信"
+                reason = result.replan_reason or (
+                    result.error if not result.ok else ""
+                ) or "结果不可信"
 
                 # 停滞检测：同一个「工具|错误码」反复出现，说明换的算法根本没换到点子上，
                 # 再重规划一次也只会得到同一类失败（`_retry_count` 按 step id 计，
@@ -1328,7 +1519,8 @@ class Orchestrator:
                 stuck = hits >= self._FAIL_SIG_MAX
 
                 can_replan = (self.replans < self.cfg.max_replans
-                              and not (step.tool == "render_report" and result.ok)
+                              and not (step.tool in ("render_report", "create_pptx", "edit_pptx")
+                                       and result.ok)
                               and not stuck)
                 if stuck:
                     self.emit({"type": "notice", "level": "warn",
@@ -1348,6 +1540,9 @@ class Orchestrator:
                         # 条数与字数有上限（旧版是 10 条 × 800 = 8000 字，且没有失败原因）。
                         new_steps, why = self.planner.replan(
                             self.task, done_steps, step, result, on_delta=think,
+                            existing=[*self.steps[: self.idx + 1],
+                                      *[s for s in self.steps[self.idx + 1:]
+                                        if s.status == "done"]],
                             board=board.planner_text(self._snap(),
                                                      budget=self._PLAN_HANDOFF_CHARS))
                         think.close(True)
@@ -1365,9 +1560,14 @@ class Orchestrator:
                         self.emit({"type": "replan", "reason": why,
                                    "failed_step": step.id, "added": len(new_steps)})
                         keep_done = [s for s in self.steps[self.idx + 1:] if s.status == "done"]
+                        # 被新步骤取代的失败步标终态 skipped：续跑不会把它重置成
+                        # pending 再撞一遍同一个错。
+                        if not result.ok:
+                            step.status = "skipped"
                         self.steps = (self.steps[: self.idx + 1] + keep_done + new_steps)
                         self.plan.steps = self.steps
                         self.idx += 1
+                        self._save_resume("running")
                         self.emit({"type": "plan", "plan": self.plan.public(),
                                    "source": "replan"})
                         continue
@@ -1391,9 +1591,11 @@ class Orchestrator:
                                               "还是不行，这次按失败处理"})
                     if pick == "skip":
                         self.skipped.append(f"{step.id}")
+                        step.status = "skipped"
                         self.emit({"type": "notice", "level": "warn",
                                    "message": f"第 {step.id} 步失败（{result.error}），"
                                               "已按你的选择跳过，继续执行后面的步骤"})
+                        self._save_resume("running")
                         self.idx += 1
                         continue
                     self.status = "failed"
@@ -1403,6 +1605,10 @@ class Orchestrator:
             if step.status == "done":
                 self.done_ids.add(step.id)
             self.idx += 1
+
+        # 正常跑完才写 done；运行期的默认状态是 running（见 `_init_state`）。
+        if self.status == "running":
+            self.status = "done"
 
     def _verify_ok_to_run(self) -> bool:
         max_steps = int(getattr(self.cfg, "max_steps", 0) or 0)
@@ -1415,7 +1621,7 @@ class Orchestrator:
                 and self.executed > 0
                 and self.replans < int(getattr(self.cfg, "max_replans", 0) or 0)
                 and remaining > 0)
-
+    
     def _deliverables_satisfied(self) -> bool:
         task = str(self.task or "").lower()
         wants = any(k in task for k in (
@@ -1460,7 +1666,7 @@ class Orchestrator:
             if len(s) >= 60 and ("结论：" in s or "正文：" in s) and re.search(r"\d", s):
                 return True
         return False
-
+       
 
     def _verify_phase(self) -> None:
         if not self._verify_ok_to_run() or self.verify_rounds >= 1:
@@ -1527,6 +1733,10 @@ class Orchestrator:
                 raw.get("steps") or [], self.steps, synth)
         except Exception:  # noqa: BLE001
             new_steps = []
+        dropped = getattr(self.planner, "last_dropped", []) or []
+        if dropped:
+            self.emit({"type": "notice", "level": "warn",
+                       "message": "规划复核丢弃了部分步骤：" + "；".join(dropped[:3])})
 
         if not new_steps:
             self._verify_note = f"规划复核发现缺口：{why}（没能补出可执行的步骤）"
@@ -1692,7 +1902,7 @@ class Orchestrator:
 
     def _sanity_block(self, sanity: dict) -> str:
         try:
-            from .loop_common import _sanity_block
+            from .executor import _sanity_block
 
             return _sanity_block(sanity)
         except Exception:  # noqa: BLE001
@@ -1713,7 +1923,7 @@ class Orchestrator:
                        "message": f"{self.par_batches} 批共 {self.par_steps} 步同时执行，"
                                   f"这些批一共用了 {self.par_wall_ms / 1000:.1f} 秒"})
 
-        atomic_write_json(self.run_dir / "plan.json", self.plan.public(), indent=2)
+        self._save_plan(self.plan)
 
         if self.session.cancelled.is_set() and self.status == "done":
             self.status = "cancelled"
@@ -1777,8 +1987,12 @@ class Orchestrator:
                                "message": "摘要不足以回答，正在打开排名靠前的原文核对…"})
                     got = 0
                     for u in self.ctx.web_urls[:3]:
+                        if self.session.cancelled.is_set():
+                            break
                         r = self.registry.call("fetch_url", {"url": u, "max_chars": 3000}, self.ctx)
-                        if r.ok:
+                        data = r.data if isinstance(r.data, dict) else {}
+                        if (r.ok and str(data.get("text") or "").strip()
+                                and data.get("mode") not in ("snippet", "unavailable")):
                             got += 1
                         if got >= 2:
                             break
@@ -1875,7 +2089,7 @@ class Orchestrator:
             if self.status == "done":
                 resume.clear(self.run_dir)
             else:
-                pending = resume.digest(self._save_resume())
+                pending = resume.digest(self._save_resume(self.status))
 
         node_id = _remember_turn(self.conversation, self.session.run_id, self.task,
                                  self.plan.kind, self.status, turn_reply,
@@ -1940,10 +2154,11 @@ class Orchestrator:
 
         # 把两边看到的现场落一份：事后能回答"模型当时看到的到底是什么"，
         # 也是"上下文投影有没有漏东西"的第一手证据（2026-11-23）。
-        try:
-            board.dump(self.run_dir, self._snap())
-        except Exception as exc:  # noqa: BLE001
-            log.exc("[board]", exc)
+        if getattr(self.cfg, "run_debug", False):
+            try:
+                board.dump(self.run_dir, self._snap())
+            except Exception as exc:  # noqa: BLE001
+                log.exc("[board]", exc)
 
         self.write_meta(
             status=finished["status"],

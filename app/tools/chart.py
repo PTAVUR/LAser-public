@@ -91,7 +91,16 @@ def _nice_max(v: float) -> float:
 def _svg_bar(labels, values, title, x_label, y_label) -> str:
     W, H, ml, mr, mt, mb = 720, 400, 68, 32, 64, 78
     pw, ph = W - ml - mr, H - mt - mb
-    vmax = _nice_max(max(values) if values else 1)
+    vmin = min([0.0, *[float(v) for v in values]]) if values else 0.0
+    vmax = max([0.0, *[float(v) for v in values]]) if values else 1.0
+    if vmax == vmin:
+        vmax = vmin + 1.0
+    span = vmax - vmin
+
+    def y_of(v: float) -> float:
+        return mt + ph - (float(v) - vmin) / span * ph
+
+    zero_y = y_of(0)
     n = max(len(labels), 1)
     slot = pw / n
     bw = min(slot * 0.6, 64)
@@ -103,8 +112,8 @@ def _svg_bar(labels, values, title, x_label, y_label) -> str:
         f'<text x="{ml}" y="34" font-size="17" font-weight="500" fill="#1F2328">{_esc(title)}</text>',
     ]
     for i in range(5):
-        v = vmax * i / 4
-        y = mt + ph - (v / vmax) * ph
+        v = vmin + span * i / 4
+        y = y_of(v)
         p.append(
             f'<line x1="{ml}" y1="{y:.1f}" x2="{ml + pw}" y2="{y:.1f}" '
             f'stroke="#E8E8E4" stroke-width="1"/>'
@@ -113,22 +122,25 @@ def _svg_bar(labels, values, title, x_label, y_label) -> str:
             f'<text x="{ml - 10}" y="{y + 4:.1f}" text-anchor="end" font-size="11" '
             f'fill="#8A8A85">{_fmt(v)}</text>'
         )
+    # 零轴单独加深：有负数时，柱子从 0 往上/往下画，基线不能还是画布底部。
     p.append(
-        f'<line x1="{ml}" y1="{mt + ph}" x2="{ml + pw}" y2="{mt + ph}" '
+        f'<line x1="{ml}" y1="{zero_y:.1f}" x2="{ml + pw}" y2="{zero_y:.1f}" '
         f'stroke="#B4B2A9" stroke-width="1"/>'
     )
 
     for i, (lab, v) in enumerate(_pairs(labels, values)):
         cx = ml + slot * i + slot / 2
-        h = max((v / vmax) * ph, 0.5)
-        y = mt + ph - h
+        yv = y_of(v)
+        top = min(zero_y, yv)
+        h = max(abs(zero_y - yv), 0.5)
         color = PALETTE[i % len(PALETTE)]
         p.append(
-            f'<rect x="{cx - bw / 2:.1f}" y="{y:.1f}" width="{bw:.1f}" height="{h:.1f}" '
+            f'<rect x="{cx - bw / 2:.1f}" y="{top:.1f}" width="{bw:.1f}" height="{h:.1f}" '
             f'rx="3" fill="{color}"/>'
         )
+        label_y = yv - 7 if float(v) >= 0 else yv + 16
         p.append(
-            f'<text x="{cx:.1f}" y="{y - 7:.1f}" text-anchor="middle" font-size="11" '
+            f'<text x="{cx:.1f}" y="{label_y:.1f}" text-anchor="middle" font-size="11" '
             f'fill="#3C3C38">{_fmt(v)}</text>'
         )
         p.append(
@@ -152,7 +164,15 @@ def _svg_bar(labels, values, title, x_label, y_label) -> str:
 def _svg_line(labels, values, title, x_label, y_label) -> str:
     W, H, ml, mr, mt, mb = 720, 400, 68, 32, 64, 78
     pw, ph = W - ml - mr, H - mt - mb
-    vmax = _nice_max(max(values) if values else 1)
+    vmin = min([0.0, *[float(v) for v in values]]) if values else 0.0
+    vmax = max([0.0, *[float(v) for v in values]]) if values else 1.0
+    if vmax == vmin:
+        vmax = vmin + 1.0
+    span = vmax - vmin
+
+    def y_of(v: float) -> float:
+        return mt + ph - (float(v) - vmin) / span * ph
+
     n = max(len(labels), 2)
     step = pw / (n - 1)
 
@@ -163,8 +183,8 @@ def _svg_line(labels, values, title, x_label, y_label) -> str:
         f'<text x="{ml}" y="34" font-size="17" font-weight="500" fill="#1F2328">{_esc(title)}</text>',
     ]
     for i in range(5):
-        v = vmax * i / 4
-        y = mt + ph - (v / vmax) * ph
+        v = vmin + span * i / 4
+        y = y_of(v)
         p.append(
             f'<line x1="{ml}" y1="{y:.1f}" x2="{ml + pw}" y2="{y:.1f}" '
             f'stroke="#E8E8E4" stroke-width="1"/>'
@@ -173,9 +193,7 @@ def _svg_line(labels, values, title, x_label, y_label) -> str:
             f'<text x="{ml - 10}" y="{y + 4:.1f}" text-anchor="end" font-size="11" '
             f'fill="#8A8A85">{_fmt(v)}</text>'
         )
-    pts = [
-        (ml + step * i, mt + ph - (v / vmax) * ph) for i, v in enumerate(values)
-    ]
+    pts = [(ml + step * i, y_of(v)) for i, v in enumerate(values)]
     d = " ".join(f"{x:.1f},{y:.1f}" for x, y in pts)
     p.append(
         f'<polyline points="{d}" fill="none" stroke="#378ADD" stroke-width="2.5" '
@@ -299,12 +317,31 @@ def _make_chart(
             error=f"按 {x}/{y} 取数后为空，无法出图",
         )
 
+    # 折线图的 X 是时间/数值时，必须先按 X 排序：CSV 里日期乱序时，
+    # 连线会来回折，看起来像剧烈波动，实际只是行序问题。
+    if chart_type == "line":
+        try:
+            if pd.api.types.is_numeric_dtype(work[x]):
+                work = work.sort_values(x, kind="stable")
+            else:
+                parsed = pd.to_datetime(work[x], errors="coerce")
+                if len(parsed) and bool(parsed.notna().all()):
+                    work = (work.assign(_laser_sort=parsed)
+                            .sort_values("_laser_sort", kind="stable")
+                            .drop(columns="_laser_sort"))
+        except (TypeError, ValueError):
+            pass
+
     labels = [str(v) for v in work[x].tolist()]
     values = [float(v) for v in work[y].tolist()]
     title = title or f"{y} 按 {x} 分布"
 
     if chart_type == "pie":
-        values = [max(v, 0.0) for v in values]
+        if any(v < 0 for v in values):
+            return ToolResult(
+                ok=False, error_code="BAD_ARGS",
+                error="饼图不能表示负数；请改用柱状图/折线图，或先取绝对值并说明口径。",
+            )
         svg = _svg_pie(labels, values, title)
     elif chart_type == "line":
         svg = _svg_line(labels, values, title, x, y_label)
@@ -336,7 +373,8 @@ def _make_chart(
                           error=str(e))
     name = target.name
     try:
-        target.write_text(svg, encoding="utf-8")
+        from ..atomic import atomic_write_text
+        atomic_write_text(target, svg)
     except Exception:
         try:
             target.unlink(missing_ok=True)

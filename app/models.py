@@ -140,6 +140,7 @@ def _from_config(cfg) -> dict:
         "provider_name": pname,
         "provider_order": 0,
         "enabled": True,
+        "provider_enabled": True,
     }
 
 
@@ -158,6 +159,9 @@ def _normalize_item(raw: dict, cfg) -> dict:
     enabled = item.get("enabled")
     if not isinstance(enabled, bool):
         enabled = True
+    p_enabled = item.get("provider_enabled")
+    if not isinstance(p_enabled, bool):
+        p_enabled = True
     return {
         "id": _clean(item.get("id"), 40) or _new_id(),
         "name": _clean(item.get("name"), 80) or model or "未命名模型",
@@ -176,7 +180,15 @@ def _normalize_item(raw: dict, cfg) -> dict:
         "provider_name": _clean(item.get("provider_name"), 80) or _provider_name(base),
         "provider_order": porder,
         "enabled": enabled,
+        # 提供商级开关：停用后保留 Key/模型，只是不参与选择与调用。
+        "provider_enabled": p_enabled,
     }
+
+
+def _effective(item: dict) -> bool:
+    """模型和它所属的提供商都启用，才真正参与选择/调用。"""
+    return (bool(item.get("enabled", True))
+            and bool(item.get("provider_enabled", True)))
 
 
 def _repair_data(data: dict) -> bool:
@@ -212,6 +224,8 @@ def _repair_data(data: dict) -> bool:
     for order, (_pid, group) in enumerate(ordered):
         pname = next((x["provider_name"] for x in group if x.get("provider_name")), "")
         pname = pname or _provider_name(group[0]["base_url"])
+        # 同组共用一个提供商开关；旧库缺字段时默认开。
+        p_enabled = all(x.get("provider_enabled", True) for x in group)
         for x in group:
             if x.get("provider_order") != order:
                 x["provider_order"] = order
@@ -219,15 +233,19 @@ def _repair_data(data: dict) -> bool:
             if x.get("provider_name") != pname:
                 x["provider_name"] = pname
                 changed = True
+            if x.get("provider_enabled", True) != p_enabled:
+                x["provider_enabled"] = p_enabled
+                changed = True
 
-    if items and not any(x.get("enabled", True) for x in items):
+    if items and not any(_effective(x) for x in items):
         items[0]["enabled"] = True
+        items[0]["provider_enabled"] = True
         changed = True
 
     by_id = {x["id"]: x for x in items}
     active = data.get("active")
-    if active not in by_id or not by_id[active].get("enabled", True):
-        first = next((x for x in items if x.get("enabled", True)), None)
+    if active not in by_id or not _effective(by_id[active]):
+        first = next((x for x in items if _effective(x)), None)
         if first is not None and data.get("active") != first["id"]:
             data["active"] = first["id"]
             changed = True
@@ -383,6 +401,7 @@ def sync_from_plugin(cfg, plugin_id: str, provider: str, models: list[dict]) -> 
             "provider_name": pname,
             "provider_order": porder,
             "enabled": True,
+            "provider_enabled": True,
         })
         changed = True
 
@@ -464,7 +483,9 @@ def _public_item(it: dict, cfg) -> dict:
         "provider_id": it["provider_id"],
         "provider_name": it["provider_name"],
         "provider_order": it["provider_order"],
-        "enabled": it.get("enabled", True),
+        "enabled": _effective(it),
+        "model_enabled": bool(it.get("enabled", True)),
+        "provider_enabled": bool(it.get("provider_enabled", True)),
     }
 
 
@@ -485,6 +506,7 @@ def public(cfg) -> dict:
             "order": first["provider_order"],
             "has_key": first["has_key"],
             "key_masked": first["key_masked"],
+            "enabled": all(x["provider_enabled"] for x in group),
             "model_count": len(group),
             "enabled_count": sum(1 for x in group if x["enabled"]),
             "models": group,
@@ -521,6 +543,8 @@ def config_for_id(cfg, mid: str):
     data = load(cfg)
     mid = str(mid or "").strip()
     item = _find(data, mid)
+    if not item.get("provider_enabled", True):
+        raise ModelError("这个模型所属的提供商已停用，先在设置里启用该提供商")
     if not item.get("enabled", True):
         raise ModelError("这个模型已停用，先在设置里启用它")
     win = resolve_limit(item.get("context_window"), item["model"],
@@ -607,6 +631,7 @@ def upsert(cfg, payload: dict) -> dict:
             "provider_name": pname,
             "provider_order": _next_provider_order(data["items"]),
             "enabled": True,
+            "provider_enabled": True,
         }
         data["items"].append(item)
 
@@ -665,6 +690,8 @@ def activate(cfg, mid: str) -> dict:
 
     data = load(cfg)
     item = _find(data, mid)
+    if not item.get("provider_enabled", True):
+        raise ModelError("这个模型所属的提供商已停用，先在设置里启用该提供商")
     if not item.get("enabled", True):
         raise ModelError("这个模型已停用，先在设置里启用它")
     # 先记下切换前的 .env 值：save(data) 若失败，.env 已经改了，
@@ -1147,6 +1174,7 @@ def add_provider(cfg, name: str, base_url: str, api_key: str,
                 "provider_name": pname,
                 "provider_order": porder,
                 "enabled": True,
+                "provider_enabled": True,
                 "source": "",
             })
         _repair_data(data)
@@ -1260,6 +1288,7 @@ def refresh_providers(cfg, provider_id: str = "") -> dict:
                     "provider_name": group[0]["provider_name"],
                     "provider_order": group[0]["provider_order"],
                     "enabled": True,
+                    "provider_enabled": True,
                     "source": "",
                 })
                 added += 1
@@ -1296,14 +1325,16 @@ def toggle_model(cfg, mid: str, enabled: bool) -> dict:
     switched = False
     if not enabled:
         others = [x for x in data["items"]
-                  if x["id"] != item["id"] and x.get("enabled", True)]
+                  if x["id"] != item["id"] and _effective(x)]
         if not others:
-            raise ModelError("至少保留一个启用的模型")
+            raise ModelError("至少保留一个可用的模型（提供商也要处于启用状态）")
         item["enabled"] = False
         if data["active"] == item["id"]:
             data["active"] = others[0]["id"]
             switched = True
     else:
+        if not item.get("provider_enabled", True):
+            raise ModelError("这个模型所属的提供商已停用，先启用提供商")
         item["enabled"] = True
     _repair_data(data)
     try:
@@ -1317,6 +1348,45 @@ def toggle_model(cfg, mid: str, enabled: bool) -> dict:
             from . import log
 
             log.warn("models/toggle", f"启停失败后回滚模型库也失败：{e}")
+        raise
+    return public(cfg)
+
+
+@_locked
+def toggle_provider(cfg, provider_id: str, enabled: bool) -> dict:
+    """启用/停用一个提供商：保留 Key 和模型，只是不参与选择/调用。"""
+    data = load(cfg)
+    group = [x for x in data["items"] if x["provider_id"] == provider_id]
+    if not group:
+        raise ModelError("没找到这个提供商")
+    old_data = copy.deepcopy(data)
+    old_active = data.get("active")
+    enabled = bool(enabled)
+    switched = False
+    if not enabled:
+        others = [x for x in data["items"]
+                  if x["provider_id"] != provider_id and _effective(x)]
+        if not others:
+            raise ModelError("至少保留一个可用的提供商")
+    for x in group:
+        x["provider_enabled"] = enabled
+    if not enabled and old_active in {x["id"] for x in group}:
+        data["active"] = others[0]["id"]
+        switched = True
+    _repair_data(data)
+    if data.get("active") != old_active:
+        switched = True
+    try:
+        save(cfg, data)
+        if switched:
+            return activate(cfg, data["active"])
+    except Exception:
+        try:
+            save(cfg, old_data)
+        except Exception as e:  # noqa: BLE001
+            from . import log
+
+            log.warn("models/toggle_provider", f"启停失败后回滚模型库也失败：{e}")
         raise
     return public(cfg)
 
@@ -1359,14 +1429,14 @@ def delete_provider(cfg, provider_id: str) -> dict:
     kept = [x for x in data["items"] if x["provider_id"] != provider_id]
     if not kept:
         raise ModelError("这是最后一个提供商，删掉就没得用了")
-    if not any(x.get("enabled", True) for x in kept):
-        raise ModelError("删除后没有启用的模型，请先启用别的提供商的模型")
+    if not any(_effective(x) for x in kept):
+        raise ModelError("删除后没有可用的模型，请先启用别的提供商的模型")
     removed_ids = {x["id"] for x in group}
     old_data = copy.deepcopy(data)
     switched = data["active"] in removed_ids
     data["items"] = kept
     if switched:
-        first = next(x for x in kept if x.get("enabled", True))
+        first = next(x for x in kept if _effective(x))
         data["active"] = first["id"]
     _repair_data(data)
     try:

@@ -37,6 +37,7 @@ CLI 的 `--output` 只允许单结果（多个会直接报错）。所以多文�
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import subprocess
@@ -265,6 +266,20 @@ def _fail(e: _CliError, password: str = "") -> ToolResult:
     return ToolResult(ok=False, error_code=e.code, error=message)
 
 
+# 复用记录放成品目录的隐藏子目录：键是"源文件绝对路径 + 目标格式"，
+# 不靠文件名猜 —— `2025/report.docx` 与 `2024/report.pdf` 同 stem 时会串。
+_CONVERT_CACHE = ".convert-cache"
+
+
+def _cache_key(src: Path, target: str) -> str:
+    raw = f"{src.resolve()}|{target}".encode("utf-8", "replace")
+    return hashlib.sha1(raw).hexdigest()[:16]
+
+
+def _cache_file(dest_dir: Path, src: Path, target: str) -> Path:
+    return dest_dir / _CONVERT_CACHE / f"{_cache_key(src, target)}.json"
+
+
 def _fresh_output(src: Path, dest_dir: Path, target: str) -> Path | None:
     """同一份源文件上次已经转好、且目标比源文件新 → 直接复用，不再转一遍。
 
@@ -272,20 +287,44 @@ def _fresh_output(src: Path, dest_dir: Path, target: str) -> Path | None:
     就得到 `a.pdf`、`a (1).pdf`、`a (2).pdf` —— 而转换是幂等的，
     同样的输入没必要再跑一次（每次还要多花 1~2 秒启动 Electron）。
 
-    只用 mtime 判断，不比对内容：**源文件改过就重转**（mtime 变新），
-    用户主动删掉目标就重转，剩下那种"目标在、比源新"的情况，
-    基本就是"我刚转完，又想转一次"。
-
-    只对**单文件一对一**的转换启用：PPT 转图、多页导出这类一次可能产出多个
-    文件，没法用一个固定名字判断，硬套反而会误命中。
+    复用键**必须带上源文件身份**（绝对路径/大小/mtime），不能只看 stem：
+    `2025/report.docx` 和 `2024/report.pdf` 都会得到 `report.<target>`，
+    只按 stem 命中就会把去年的成品当今年的交付。记录写在
+    `<成品目录>/.convert-cache/`，没记录一律重转。
     """
-    candidate = dest_dir / f"{src.stem}.{target}"
+    sidecar = _cache_file(dest_dir, src, target)
     try:
-        if candidate.is_file() and candidate.stat().st_mtime >= src.stat().st_mtime:
+        data = json.loads(sidecar.read_text(encoding="utf-8"))
+        st = src.stat()
+        if (str(data.get("src") or "") != str(src.resolve())
+                or int(data.get("size") or -1) != st.st_size
+                or int(data.get("mtime_ns") or -1) != st.st_mtime_ns):
+            return None
+        name = Path(str(data.get("output") or "")).name
+        if not name:
+            return None
+        candidate = dest_dir / name
+        if candidate.is_file() and candidate.stat().st_mtime >= st.st_mtime:
             return candidate
-    except OSError:
+    except (OSError, ValueError, TypeError):
         return None
     return None
+
+
+def _remember_output(dest_dir: Path, src: Path, target: str, name: str) -> None:
+    """转换成功后记下"这份源文件 → 这个成品"，下次同源同目标才允许复用。"""
+    try:
+        st = src.stat()
+        sidecar = _cache_file(dest_dir, src, target)
+        sidecar.parent.mkdir(parents=True, exist_ok=True)
+        sidecar.write_text(json.dumps({
+            "src": str(src.resolve()),
+            "size": st.st_size,
+            "mtime_ns": st.st_mtime_ns,
+            "output": Path(str(name)).name,
+        }, ensure_ascii=False), encoding="utf-8")
+    except (OSError, ValueError):
+        pass
 
 
 def _collect(ctx: ToolContext, payload: dict) -> list[dict]:
@@ -390,6 +429,10 @@ def _convert_file(ctx: ToolContext, files: list[str], to: str, output_dir: str =
         return ToolResult(ok=False, error_code="NO_OUTPUT",
                           error="转换程序没有报错，但也没产出文件。换个目标格式再试，"
                                 "或先查一下这个文件支持转成什么（format_targets）")
+
+    # 只记"单源 → 单成品"：PPT 转图这类一次出多张，记下来反而会让下次只认一张。
+    if len(sources) == 1 and len(outs) == 1:
+        _remember_output(dest, sources[0], target, outs[0]["name"])
 
     warnings = sorted({w for o in outs for w in o["warnings"]})
     head = (f"把 {sources[0].name} 转成 {target}" if len(sources) == 1

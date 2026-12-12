@@ -93,3 +93,8 @@ workspace/metrics.jsonl*
 # 本地小模型的运行时状态：硬件探测缓存 + 实测速度点（每台机器都不一样）
 workspace/local_ai_hw.json
 workspace/local_ai_speed.jsonl
+
+# 不公开的生成文档与运行时状态
+docs/report/
+docs/shots/
+data/splash.json

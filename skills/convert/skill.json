@@ -41,6 +41,12 @@
       "id": "convert",
       "name": "通用格式互转",
       "module": "convert",
+      "tools": [
+        "convert_file",
+        "format_targets",
+        "images_to_pdf",
+        "merge_pdfs"
+      ],
       "summary": "docx/pdf/xlsx/图片/音视频/电子书互转（由 FlyingMouse Format 执行）"
     },
     {

@@ -205,9 +205,14 @@ PLAN_SYSTEM = """你是 LAser 的规划器。你把用户的一句话任务拆�
    - `aggregate.top` 默认只取 10 组；按日期画趋势或分组多时设 30~50。
    - 数据质量/重复检查用 `profile_data`，不要用 aggregate 把全部列当 group_by。
 3. tool 必须严格取自工具清单里的 name，不能自创工具。
-   做 PPT 直接用 `create_pptx`，不要再 `tool_make` 造 PPT 工具；要设计版式/背景/
-   字体/图片/图表时给 `create_pptx.spec`（JSON），有现成母版就给 `template`。
-   改已有文本用 `edit_file`，找文件用 `glob_files`/`search_files`，搜正文用 `grep_text`。
+   做 PPT 用 create_pptx。数据类先 aggregate/profile_data，再 create_pptx(tables=[聚合步骤])；
+   不要把 read_table/read_text/搜索词条当 from_step 正文。介绍/景点/机构/历史类先 web_search
+    获取具体事实与来源，再 fetch_url 1 个官网/权威页面，然后写每页判断句标题+3-5 条事实/数据（正文至少 6 页）；正式 deck 用
+   spec(scenario/design_system+slides)，版式 cover/agenda/section/kpi/chart/comparison/
+   timeline/matrix/process/cards/conclusion/table；8 页以上加 2 个 section，数字用
+   kpi/chart，明细放 table。design_system 不确定就留空，程序会按主题自动选。改旧 PPT：
+   read_text 看内容后用 edit_pptx 按 page 改 title/bullets/notes；不要
+   create_pptx(from_step=旧PPT文本)。参考稿/OpenDesign 给 reference_deck/opendesign_uri。
 4. args 必须严格匹配该工具的参数名。列名必须来自【数据环境】里给出的真实列名，严禁编造。
 5. 步骤 id 用 s1、s2、s3……。需要使用上游结果时，把 source 写成上游步骤 id（如 "source":"s2"）。
 6. source 可指 read_table / profile_data / aggregate / make_chart / 媒体步骤的 id；
@@ -226,8 +231,8 @@ PLAN_SYSTEM = """你是 LAser 的规划器。你把用户的一句话任务拆�
    不能绝对路径、不能 `..`、不能 Windows 非法字符/保留名；不确定文件在哪先 `list_dir`
    看概览；表格用 `read_table`，文本用 `read_text`，找句子用 `search_files`；
    不要修改 data/ 原文件，也不要拼绝对路径。
-10. 【联网】web_search / fetch_url 需要用户授权。一次任务里 1 次 web_search +
-    最多 2 次 fetch_url 足够，不要堆很多次搜索。禁止访问内网或 127.0.0.1 类的地址。
+10. 【联网】web_search / fetch_url / fetch_urls 需要用户授权。1 次 web_search 后
+    用 fetch_urls 一次抓 2-3 个候选最省轮次；403/429 换来源，不要重试同一链接。
 11. 【并行】默认 `false`；只有只读同一已完成步骤、彼此不读对方结果时才 true。
     **依赖前一步不等于不能并行**；判断标准是“彼此要不要对方的结果”，
     不是「有没有依赖前面」。参数含步骤 id 时依赖它，写文件步骤一律 false。
@@ -278,6 +283,42 @@ s4 要用它们的结果，必须等）：
  {"id":"s2","title":"按品类汇总销量","tool":"aggregate","args":{"source":"s1","group_by":["品类"],"metric":"销量","agg":"sum"},"depends_on":["s1"],"parallel":true},
  {"id":"s3","title":"按区域汇总销量","tool":"aggregate","args":{"source":"s1","group_by":["区域"],"metric":"销量","agg":"sum"},"depends_on":["s1"],"parallel":true},
  {"id":"s4","title":"生成对比报告","tool":"render_report","args":{"title":"品类与区域销量对比"},"depends_on":["s2","s3"],"parallel":false}]}"""
+
+# PPT 专用字段表：只在任务像 PPT 时追加，普通数据任务不背这段（提示词预算）。
+PPT_FIELD_HINT = """【PPT 页字段】按版式取用，别自造字段名：
+kpi=`kpis:[{label,value,delta?,desc?}]`；chart=`chart:{type,categories,series:[{name,values}]}`；
+comparison=`columns:[{title,items:[{title,desc?}]}]`；timeline=`items:[{time,title,desc?}]`；
+table=`table:{columns,rows}`；cards/process/matrix 用 `items:[{title,desc?}]`；每页可加 `insight`。
+KPI 页的 value 必须是数字，没有数字就用 cards，不要把“大幅降低/国际领先”当数值。
+【深度】正文尽量 6-10 页；每页一个判断句标题 + 3-5 条具体事实/数字/案例，
+至少有一处对比或趋势；不要只写封面+目录+结论，也不要把原始明细整段搬上去。
+【设计】除非用户明确点名要内置风格，否则**不要填 design_system**：留空会自动
+优先使用 OpenDesign 自带设计系统，没连接或读不到才回退内置主题。用户点名
+OpenDesign 风格时，先 `opendesign_resource(kind="design-systems")` 查可用 id，
+再把 `opendesign_uri=od://design-systems/<id>/DESIGN.md` 传给 create_pptx。
+【版式】按内容关系选版式：时间/历史用 timeline，步骤/实施用 process，层级/
+架构用 architecture，前后/优劣用 comparison，关键数字用 kpi，数据趋势用 chart；
+同一份 deck 不要连续 3 页同一版式。
+【正文】不要把工具返回的 summary/quality/error_code/warnings/notes/artifacts/
+“内容/设计检查 N 分”或步骤 id 写进页面；PPT 正文只放结论、事实、数据与案例。"""
+
+
+def _looks_like_ppt(task: str) -> bool:
+    low = str(task or "").lower()
+    return any(k in low for k in ("ppt", "pptx", "演示文稿", "幻灯片"))
+
+
+def _ppt_depth_hint(task: str) -> str:
+    """用户说“详细/深入”时提高页数和每页信息量，否则模型仍按最低配写。"""
+    low = str(task or "").lower()
+    deep = any(k in low for k in ("详细", "详尽", "深入", "丰富", "具体", "展开",
+                                  "多一点", "细致", "完整"))
+    if not deep:
+        return ""
+    return ("【详细模式】正文目标 12-16 页：按章节拆页，每页 4-6 条具体事实/数据/案例，"
+            "至少 2 页用关系型版式（时间线/流程/对比/分层），不要把所有内容压进 5 页。"
+            "内容多时用多个 `# 章节` 分段，不要为了省页数删事实。")
+
 
 REPLAN_SYSTEM = """你是 LAser 的重规划器。用户的任务在执行中出了问题，你要给出**剩余需要执行的步骤**。
 
@@ -409,6 +450,51 @@ def _remap_refs(value, mapping: dict[str, str]):
         return tuple(_remap_refs(v, mapping) for v in value)
     if isinstance(value, dict):
         return {k: _remap_refs(v, mapping) for k, v in value.items()}
+    return value
+
+
+_DROP_REF = object()        # `_drop_refs` 的“整个值都要删掉”哨兵
+
+
+def _drop_refs(value, drop: set[str]):
+    """把参数里指向 `drop` 的步骤引用移除。
+
+    和 `_remap_refs` 同一套口径：只认整值 / 逗号分隔的整 token，文件名里的
+    `s3` 不能被误删。整个值只剩被删引用时返回哨兵，调用方会把该键一起删掉，
+    让工具按“缺参数”明确报错，而不是拿到空字符串或失败步骤的空结果。
+    """
+    if isinstance(value, str):
+        token = value.strip()
+        if token in drop:
+            return _DROP_REF
+        if "," in token:
+            parts = [p.strip() for p in token.split(",")]
+            kept = [p for p in parts if p not in drop]
+            if len(kept) != len(parts):
+                joined = ",".join(kept)
+                return joined if joined else _DROP_REF
+        return value
+    if isinstance(value, list):
+        out = []
+        for v in value:
+            got = _drop_refs(v, drop)
+            if got is not _DROP_REF:
+                out.append(got)
+        return out
+    if isinstance(value, tuple):
+        out = []
+        for v in value:
+            got = _drop_refs(v, drop)
+            if got is not _DROP_REF:
+                out.append(got)
+        return tuple(out)
+    if isinstance(value, dict):
+        out = {}
+        for k, v in value.items():
+            got = _drop_refs(v, drop)
+            if got is not _DROP_REF:
+                out[k] = got
+        return out
     return value
 
 
@@ -760,6 +846,9 @@ class Planner:
         self.ctx = ctx
         self.llm = LLM(cfg)
         self.last_source = "llm"
+        # 最近一次重规划/复核被丢弃的步骤原因；执行器把这句话带给用户，
+        # 避免“模型给了 3 步、执行器悄悄只跑 2 步”的静默少一步。
+        self.last_dropped: list[str] = []
         # 降级原因。为空表示这一轮大模型是通的；非空时执行器会把这句话带到最终回复里，
         # 否则"规则规划器凑出来的结果"会被当成模型产出（演示时最容易翻车的地方）。
         # 一次遍历同时得到"前 4 个文件的列名"和"全量文件名清单"，别再扫两遍读区。
@@ -777,8 +866,14 @@ class Planner:
         执行时每一步都返回 `NO_SPAWN`。
         """
         names = set(self.registry.names())
+        if str(getattr(self.cfg, "net_consent", "ask") or "ask").lower() == "never":
+            names = {n for n in names if not self.registry.is_network(n)}
         if not getattr(self.cfg, "parallel_delegate", False):
             names.discard("spawn_task")
+        # 远程会话看不到只能在电脑本机跑的工具：否则计划里排进去，执行时才
+        # 报 LOCAL_ONLY，白烧一次规划和一轮步数。
+        if bool(getattr(self.ctx, "remote", False)):
+            names = {n for n in names if not self.registry.is_local_only(n)}
         return names
 
     def tool_spec(self) -> str:
@@ -813,8 +908,13 @@ class Planner:
 
     def system_prompt_for(self, task: str) -> str:
         """按任务只加载相关技能的完整规则；没匹配到的技能只留一行索引。"""
-        return self._with_custom_prompt(
-            PLAN_SYSTEM + self.registry.skill_prompt_text(task, compact=True))
+        base = PLAN_SYSTEM + self.registry.skill_prompt_text(task, compact=True)
+        if _looks_like_ppt(task):
+            base += "\n\n" + PPT_FIELD_HINT
+            depth = _ppt_depth_hint(task)
+            if depth:
+                base += "\n\n" + depth
+        return self._with_custom_prompt(base)
 
     # ---------- 对外 ----------
     def _guard_cancel(self, on_delta, abort: PlanAbort | None = None):
@@ -864,7 +964,8 @@ class Planner:
                     continue
         # v4 起把**提示词指纹**也算进来：装了/卸了插件会改规则，
         # 只按任务+数据做键的话，会拿旧计划去套新规则（计划本身没错，但规则变了）
-        prompt_fp = hashlib.sha1(self.system_prompt.encode("utf-8")).hexdigest()[:16]
+        prompt_fp = hashlib.sha1(
+            (self.system_prompt + PPT_FIELD_HINT).encode("utf-8")).hexdigest()[:16]
         # 技能规则不进常驻提示词了，但规则文件改了缓存仍必须失效。
         skill_fp = hashlib.sha1("|".join(
             f"{getattr(s, 'id', '')}:{getattr(s, 'prompt', '')}"
@@ -1144,7 +1245,8 @@ class Planner:
             raise PlanFailed(detail) from e
 
     def _prepare_replan_steps(self, raw_steps, done: list[Step],
-                              failed: Step) -> list[Step]:
+                              failed: Step,
+                              existing: list[Step] | None = None) -> list[Step]:
         """重规划结果也走一遍清洗：工具名、id、依赖、并行标记。
 
         初始计划会经过 `_sanitize` + `fix_deps`，重规划以前**没有** —— 模型在
@@ -1152,15 +1254,20 @@ class Planner:
         并行调度又会拿不到上游数据。这里补齐，规则与初始计划一致。
         """
         valid = self.visible_tool_names()
-        reserved = {s.id for s in done} | {failed.id}
+        # 保留名要覆盖**计划里现存的所有步骤**（含此前失败/跳过、不在 done 里的），
+        # 否则模型按现场清单又用一次旧 id，就会出现两个 s4 互相覆盖。
+        reserved = {s.id for s in (existing or done)} | {failed.id}
         out: list[Step] = []
-        mapping: dict[str, str] = {}
+        self.last_dropped = []
         for i, raw in enumerate(raw_steps or [], 1):
             try:
                 st = Step.model_validate(raw)
             except Exception:  # noqa: BLE001 —— 一条坏步骤不该让整次重规划作废
+                self.last_dropped.append(f"第 {i} 条新步骤无法解析，已跳过")
                 continue
             if st.tool not in valid:
+                self.last_dropped.append(
+                    f"第 {i} 条新步骤使用了不可用工具 {st.tool!r}，已跳过")
                 continue
             old = st.id.strip()
             if not old or old in reserved or any(x.id == old for x in out):
@@ -1169,16 +1276,27 @@ class Planner:
                 while new in reserved or any(x.id == new for x in out):
                     new = f"r{i}_{n}"
                     n += 1
-                if old:
-                    mapping[old] = new
+                # 不建立 old→new 映射：old 要么指向已完成/失败步骤（引用应保留），
+                # 要么已有同 id 的新步骤（引用应指第一条），都不能改指改名后的副本。
                 st.id = new
             reserved.add(st.id)
             st.status = "pending"
             out.append(st)
-        if mapping:
+        # 失败步骤没有结果可引用：模型重规划时可能偷懒把 source/from_step
+        # 继续写成失败步骤的 id。不清掉的话新步骤会读到一份空结果（或永远等
+        # 一个不会完成的依赖），最后只表现成“跑完了但内容不对”。这里显式
+        # 移除引用 + 禁并行，并在 note 里写清楚，下一次重规划能看到原因。
+        failed_id = str(getattr(failed, "id", "") or "").strip()
+        if failed_id:
             for st in out:
-                st.depends_on = [mapping.get(d, d) for d in st.depends_on]
-                st.args = _remap_refs(st.args, mapping)
+                refs = _arg_refs(st.args)
+                if failed_id not in refs and failed_id not in st.depends_on:
+                    continue
+                st.args = _drop_refs(st.args, {failed_id})
+                st.depends_on = [d for d in st.depends_on if d != failed_id]
+                st.parallel = False
+                why = f"引用了失败步骤 {failed_id}，已移除该引用"
+                st.note = f"{st.note}；{why}" if st.note else why
         # 把已完成步骤一起放进去算依赖：新步骤引用 s1/s2 是合法的，
         # 只拿新步骤单独 fix_deps 会把它们全当成"不存在的依赖"剔掉。
         # 重规划/复核补出来的报告/文档也要走同一套“引用真实结果”的兜底。
@@ -1210,7 +1328,8 @@ class Planner:
 
     def replan(self, task: str, done: list[Step], failed: Step,
                result: ToolResult, on_delta=None,
-               board: str = "") -> tuple[list[Step], str]:
+               board: str = "",
+               existing: list[Step] | None = None) -> tuple[list[Step], str]:
         """修计划。`board`（可选）= 调用方压好的现场投影（见 `app/board.py`）。
 
         为什么要有这个参数：Orchestrator 里两侧不共享对话，交回去的必须是**现场**
@@ -1241,6 +1360,11 @@ class Planner:
             "请输出剩余步骤的 JSON。"
         )
         system = REPLAN_SYSTEM + self.registry.skill_prompt_text(task, compact=True)
+        if _looks_like_ppt(task):
+            system += "\n\n" + PPT_FIELD_HINT
+            depth = _ppt_depth_hint(task)
+            if depth:
+                system += "\n\n" + depth
         # 重规划原来既没有超时也没有取消检查：一次挂住能拖到 SDK 的 900 秒。
         # 现在跟规划同一口径：PLAN_TIMEOUT=0（默认）= 不限时，靠流式回调里的
         # 取消检查兜底；设成正数就仍然按那个上限放弃。
@@ -1253,8 +1377,11 @@ class Planner:
         raw = call_with_timeout(call, budget_s) if budget_s > 0 else call()
         if raw is TIMEOUT:
             return [], f"重规划超时：模型想了 {budget_s:.0f} 秒还没给出方案"
-        steps = self._prepare_replan_steps(raw.get("steps", []), done, failed)
+        steps = self._prepare_replan_steps(raw.get("steps", []), done, failed,
+                                           existing=existing)
         reason = str(raw.get("reason", "调整剩余步骤"))
+        if self.last_dropped:
+            reason += "；" + "；".join(self.last_dropped[:3])
         return steps, reason
 
     def synthesize_web(self, task: str, notes: list[str], max_chars: int = 6000) -> str:
@@ -1402,6 +1529,13 @@ class Planner:
             p = raw.replace("\\", "/")
             if p in known or p.rsplit("/", 1)[-1] in known_names:
                 continue
+            # 文件名清单只展示前 60 个；存在性必须按沙箱真实判断，
+            # 否则第 61 个文件会被误报“没找到”。
+            try:
+                self.ctx.sandbox.resolve(p, must_exist=True)
+                continue
+            except Exception:  # noqa: BLE001
+                pass
             if p not in out:
                 out.append(p)
         return out
@@ -1411,7 +1545,10 @@ class Planner:
         cols = set(self._known_columns(task))
         if not cols:
             return []
-        quoted = re.findall(r"[「『\"“]([^」』\"”]{2,4})[」』\"”]", task or "")
+        # 只有任务明确在说“列/字段/维度”时，引号里的短词才可能是列名；
+        # 否则“分析「华东」”里的华东是值，不是列。
+        quoted = (re.findall(r"[「『\"“]([^」』\"”]{2,4})[」』\"”]", task or "")
+                  if re.search(r"列|字段|维度", task or "") else [])
         named: list[str] = []
         for m in re.finditer(
                 r"(?:按|每个|各个|分)\s*([\u4e00-\u9fffA-Za-z0-9_]{2,12}?)\s*"
@@ -1485,7 +1622,13 @@ class Planner:
             args = dict(s.args or {})
             tool = str(s.tool or "")
             if tool in ("aggregate", "contrast"):
-                prior.append(s.id)
+                # 只排除失败/跳过的聚合结果；初始计划里聚合步骤还是 pending，
+                # 但它是之前要执行的步骤，接线是合法的。
+                if str(getattr(s, "status", "") or "") not in ("failed", "skipped"):
+                    prior.append(s.id)
+                continue
+            if str(getattr(s, "status", "") or "") not in ("", "pending"):
+                # 已执行过的步骤参数不能再改：断点/界面显示会与实际执行不一致。
                 continue
             if not prior:
                 continue
@@ -1508,6 +1651,14 @@ class Planner:
                         args["from_step"] = ",".join(prior[-3:])
                         s.note = (s.note + "；" if s.note else "") + \
                             "自动引用步骤真实结果生成正文"
+            elif tool == "create_pptx":
+                # 数据类 PPT 模型经常只写标题/观点，忘了把 aggregate 接进来；
+                # 结果产出一份“没有数字”的空壳。前面已有聚合结果时自动补 tables。
+                if (not args.get("tables") and not args.get("from_step")
+                        and not args.get("slides") and not args.get("spec")):
+                    args["tables"] = prior[-3:]
+                    s.note = (s.note + "；" if s.note else "") + \
+                        "自动引用聚合结果生成 KPI/图表页"
             s.args = args
 
     def _sanitize(self, plan: Plan) -> Plan:
@@ -1515,6 +1666,7 @@ class Planner:
         valid_tools = self.visible_tool_names()
         seen: set[str] = set()
         cleaned: list[Step] = []
+        dropped: list[str] = []
         for i, s in enumerate(plan.steps, 1):
             sid = s.id.strip() or f"s{i}"
             while sid in seen:
@@ -1522,10 +1674,15 @@ class Planner:
             seen.add(sid)
             s.id = sid
             if s.tool not in valid_tools:
+                dropped.append(f"{sid}:{s.tool}")
                 continue
             s.status = "pending"
             cleaned.append(s)
         plan.steps = cleaned
+        if dropped:
+            # 不再静默少一步：把被丢弃的工具名写进 assumptions，收尾时告诉用户。
+            plan.assumptions.append(
+                "已跳过无法识别的工具：" + "、".join(dict.fromkeys(dropped))[:120])
         if not plan.steps:
             raise ValueError("模型给出的工具全部不存在")
         self._auto_wire_deliverables(plan.steps)

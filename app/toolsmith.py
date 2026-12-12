@@ -144,8 +144,14 @@ def _install_tool_audit() -> None:
         if not guard:
             return
         if event in ("subprocess.Popen", "os.system", "os.exec", "os.spawn",
-                     "ctypes.dlopen", "socket.connect"):
-            raise PermissionError("生成的工具不允许启动子进程、联网或加载原生库")
+                     "ctypes.dlopen", "socket.connect", "socket.sendto",
+                     "socket.send"):
+            raise PermissionError("生成的工具不允许启动子进程或联网")
+        if event.startswith("socket."):
+            raise PermissionError("生成的工具不允许联网")
+        if event in ("os.truncate", "os.startfile", "os.chmod", "os.chown",
+                     "os.utime", "os.link", "os.symlink", "os.setxattr"):
+            raise PermissionError("生成的工具不能修改文件元数据/截断文件")
         if event in ("os.remove", "os.rename", "os.replace", "os.mkdir",
                      "os.rmdir", "shutil.rmtree"):
             targets = [args[0]] if args else []
@@ -162,11 +168,18 @@ def _install_tool_audit() -> None:
         path = args[0] if args else ""
         if isinstance(path, int) or not isinstance(path, (str, os.PathLike)):
             return
-        mode = args[1] if len(args) > 1 else "r"
-        if isinstance(mode, int):
-            writing = bool(mode & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC))
+        if event == "os.open":
+            # 审计参数是 (path, mode=None, flags)：写标志在 args[2]，不是 mode。
+            flags = args[2] if len(args) > 2 else 0
+            writing = bool(isinstance(flags, int) and flags & (
+                os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND))
         else:
-            writing = any(ch in str(mode) for ch in "wax+")
+            mode = args[1] if len(args) > 1 else "r"
+            if isinstance(mode, int):
+                writing = bool(mode & (os.O_WRONLY | os.O_RDWR | os.O_CREAT
+                                       | os.O_TRUNC | os.O_APPEND))
+            else:
+                writing = any(ch in str(mode) for ch in "wax+")
         roots = guard["write"] if writing else guard["read"]
         if writing:
             p = Path(path)
@@ -222,9 +235,9 @@ _BANNED_OS_SYMBOLS = {
     "mkdir", "makedirs", "link", "symlink", "utime",
 }
 # 生成工具只拿到 args 和受限 ctx；这些宿主属性会泄漏 Key/沙箱/确认回调。
-_BANNED_CTX_ATTRS = {"cfg", "confirm", "ask_choice", "emit", "cancelled",
-                     "run_id", "step_results", "web_notes", "spawn",
-                     "artifacts_dir"}
+_BANNED_CTX_ATTRS = {"cfg", "llm", "confirm", "ask_choice", "emit", "cancelled",
+                     "run_id", "step_results", "step_artifacts", "written",
+                     "web_notes", "spawn", "artifacts_dir"}
 
 # 允许 import 但个别函数绝不能碰的（模块名, 属性名）
 _BANNED_ATTR = {
@@ -248,6 +261,13 @@ _BANNED_METHODS = {"to_pickle", "read_pickle", "read_hdf", "to_hdf"}
 # 连名字都不许出现的调用（内置函数层面）。getattr/vars 可以绕过 ctx 的静态检查。
 _BANNED_CALLS = {"eval", "exec", "compile", "__import__", "breakpoint", "exit", "quit",
                  "getattr", "setattr", "delattr", "vars", "globals", "locals"}
+# 运行时 import 兜底：动态拼出来的名字绕不过这张黑名单，子线程/联网/注册表
+# 这类“静态看是字符串”的入口也一并挡掉。
+_DENY_IMPORTS = {
+    "socket", "subprocess", "ctypes", "winreg", "_winapi", "multiprocessing",
+    "threading", "concurrent", "importlib", "pickle", "marshal", "pty",
+    "msvcrt", "ftplib", "smtplib", "telnetlib", "urllib", "http",
+}
 # 名字里出现这些词就已经很可疑：宁可误拒，也不让"写文件顺手把人家目录搬走"过去
 _SUSPICIOUS = re.compile(r"(?i)(rmtree|shutil|subprocess|ctypes|winreg|socket|requests|urllib|ftplib|telnet|smtplib|pickle|marshal|自启|注册表)")
 
@@ -314,6 +334,11 @@ def check_code(code: str) -> list[str]:
             if root not in _ALLOWED_IMPORTS:
                 problems.append(f"不能 from {node.module} import …（只允许纯计算/办公格式的库）")
             for a in node.names:
+                if a.name == "*":
+                    problems.append("不能使用 import *（会绕过模块白名单）")
+                if root == "operator" and a.name in (
+                        "attrgetter", "methodcaller", "call", "getitem"):
+                    problems.append("不能用 operator 的间接取属性/调用入口")
                 if root == "io" and a.name == "open":
                     problems.append("不能 from io import open（会绕过文件写入闸门）")
                 if root == "os" and a.name.split(".")[0] in _BANNED_OS_SYMBOLS:
@@ -322,7 +347,48 @@ def check_code(code: str) -> list[str]:
         elif isinstance(node, ast.Call):
             if isinstance(node.func, ast.Name) and node.func.id in _BANNED_CALLS:
                 problems.append(f"不能调用 {node.func.id}()")
+            func = node.func
+            # from numpy import load as ld / from pandas import eval as e：
+            # 别名调用也要按原函数判，不能只盯 ast.Attribute。
+            if isinstance(func, ast.Name):
+                full = aliases.get(func.id, func.id)
+                if full in ("numpy.load", "numpy.fromfile"):
+                    for i, arg in enumerate(node.args):
+                        if i == 2 and not (isinstance(arg, ast.Constant)
+                                          and arg.value in (False, 0, None)):
+                            problems.append(
+                                "numpy.load 不能开 allow_pickle=True（会执行任意 pickle）")
+                if full == "pandas.eval":
+                    problems.append("不能用 pandas.eval（表达式可被拼成任意代码）")
+            if isinstance(func, ast.Attribute):
+                base = ""
+                if isinstance(func.value, ast.Name):
+                    base = aliases.get(func.value.id, func.value.id)
+                root = base.split(".")[0]
+                if func.attr in ("load", "fromfile") and root in ("numpy", "np"):
+                    for kw in node.keywords:
+                        if kw.arg != "allow_pickle":
+                            continue
+                        safe = (isinstance(kw.value, ast.Constant)
+                                and kw.value.value is False)
+                        if not safe:
+                            problems.append(
+                                "numpy.load 不能开 allow_pickle=True（会执行任意 pickle）")
+                    # 位置参数第三位就是 allow_pickle：np.load(path, None, True)
+                    for i, arg in enumerate(node.args):
+                        if i == 2 and not (isinstance(arg, ast.Constant)
+                                          and arg.value in (False, 0, None)):
+                            problems.append(
+                                "numpy.load 不能开 allow_pickle=True（会执行任意 pickle）")
+                if func.attr == "eval" and root in ("pandas", "pd"):
+                    problems.append("不能用 pandas.eval（表达式可被拼成任意代码）")
+                if func.attr in ("attrgetter", "methodcaller") and root == "operator":
+                    problems.append("不能用 operator.attrgetter/methodcaller 间接取属性")
         elif isinstance(node, ast.Name):
+            # 危险内置名**出现在任何位置**都拒：`e = exec`、`list(map(exec, …))`、
+            # `functools.partial(exec, …)` 都能绕过“只看调用点”的旧检查。
+            if node.id in _BANNED_CALLS and isinstance(node.ctx, ast.Load):
+                problems.append(f"不能引用 {node.id}（会被用来绕过沙箱/读环境变量）")
             if node.id in ("__builtins__", "__loader__", "__spec__"):
                 problems.append(f"不能使用 {node.id}")
         elif isinstance(node, ast.Attribute):

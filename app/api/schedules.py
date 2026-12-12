@@ -47,8 +47,16 @@ def schedule_history(limit: int = 10):
 @router.post("/api/schedules")
 def upsert_schedule(payload: dict):
     """新增或按 id 覆盖。`time` 是 "HH:MM"，`days` 空数组 = 每天。"""
+    body = payload or {}
+    sid = str(body.get("id") or "").strip()
+    if sid and not any(x.get("id") == sid for x in scheduler.load()):
+        # 页面回传整条 item（例如关开关）时，id 可能已经被另一个窗口删掉；
+        # 不能拿这个 id 新建一条把已删任务“复活”。
+        raise HTTPException(404, "没有这条定时任务")
     try:
-        item = scheduler.upsert(payload)
+        item = scheduler.upsert(body)
+    except KeyError as e:
+        raise HTTPException(404, str(e)) from e
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
     return {"item": item, "items": scheduler.load()}

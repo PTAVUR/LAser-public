@@ -28,7 +28,7 @@ from app.config import CONFIG, FREE_FIX_BASE, FREE_FIX_MODEL  # noqa: E402
 from app.conversation import (Conversation, ConversationStore, MAX_TURNS,  # noqa: E402
                               Turn)
 from app import music  # noqa: E402
-from app.loop_common import WaitHint  # noqa: E402
+from app.executor import WaitHint  # noqa: E402
 from app.executor_loop import run_agent  # noqa: E402
 from app.llm import parse_json  # noqa: E402
 from app.registry import ToolContext  # noqa: E402
@@ -222,7 +222,16 @@ def _guard_real_env() -> None:
 
 
 def main() -> int:
+    global SANDBOX
+
     tmp = Path(tempfile.mkdtemp(prefix="mwb_test_"))
+    # 自测只读真实 data/，但 runs、output、preview_cache 必须写临时目录：
+    # 全量自测会创建几百个 run，不能把它们留在用户的 workspace 里。
+    object.__setattr__(CONFIG, "runs_dir_override", tmp / "runs")
+    object.__setattr__(CONFIG, "preview_cache_override", tmp / "preview_cache")
+    object.__setattr__(CONFIG, "write_dirs", (tmp / "output",))
+    CONFIG.ensure_dirs()
+    SANDBOX = Sandbox(CONFIG.read_dirs, CONFIG.write_dirs, CONFIG.runs_dir)
     preexisting_dirs = {
         d.name
         for root in (CONFIG.runs_dir, CONFIG.write_dir) if root.exists()
@@ -238,6 +247,7 @@ def main() -> int:
     # `workspace/conversations/_trash/` 里，变成几条"（没有标题）"。
     from app import state as _st
 
+    _st.SANDBOX = SANDBOX
     _st.CONVS.root = tmp / "conversations"
     _st.CONVS._items.clear()
     fixture_created = _ensure_fixture()
@@ -318,7 +328,7 @@ def main() -> int:
 
     print("\n[2c] 联网的两道门")
     case("未授权时联网工具被拒")(lambda: _net_guard(c))
-    case("地址分档：混合解析不能一票否决")(lambda: _ok(_net_classify()))
+    case("地址分档：有内网/本机地址就严格拒绝（当前策略）")(lambda: _ok(_net_classify()))
 
     print("\n[2d] 外部程序接入（路线程序）")
     case("出发地为空在参数层被拒")(
@@ -422,6 +432,76 @@ def main() -> int:
     case("配色只认语义令牌（一个红色别再散成五种）")(lambda: _ok(_palette_tokens()))
     case("依赖修正 + 并行批次（依赖前一步仍可并行，编 id 的不许）")(lambda: _ok(_deps_and_batch()))
     case("从 AI：失败后改做法，一次成功不花额外请求")(lambda: _ok(_subagent_fix()))
+
+    print("\n[2j] 本轮整改回归：统计/图表/PPT/重规划/会话/定时/技能/别名/子智能体")
+    case("统计：top N 截断后合计仍按全量算")(lambda: _ok(_stats_full_totals()))
+    case("图表：负数可画、折线按 X 排序、饼图负数明确报错")(
+        lambda: _ok(_charts_negative_and_sorted()))
+    case("PPT：模板无标题占位符仍有标题，长 bullet 有溢出提示")(
+        lambda: _ok(_ppt_template_and_overflow()))
+    case("PPT 提示词：字段表只在 PPT 任务里出现")(lambda: _ok(_prompt_ppt_hint()))
+    case("PPT 自动接线：数据聚合自动进 create_pptx 的 tables")(
+        lambda: _ok(_planner_ppt_autowire()))
+    case("重规划：引用失败步骤的 source/from_step 被移除并禁并行")(
+        lambda: _ok(_replan_drop_failed_refs()))
+    case("读文件：offset 超过总行数返回空，不夹到最后一行")(
+        lambda: _ok(_read_offset_overflow()))
+    case("会话淘汰：skip 的那段不会被本轮踢掉")(lambda: _ok(_evict_skip_current()))
+    case("定时任务：只改时间不重置 days/enabled/accept，坏 days 不崩")(
+        lambda: _ok(_sched_partial_update()))
+    case("隐藏核心技能不能被卸载")(lambda: _ok(_hidden_skill_remove_guard()))
+    case("参数别名：file/filename→path、from_step↔source、output 不误伤")(
+        lambda: _ok(_arg_alias_layer()))
+    case("子智能体：要成品时工具清单含 create_pptx/render_report，只回文字判失败")(
+        lambda: _ok(_subagent_deliverable_contract()))
+    case("原子写与 retention：失败清 tmp / 只压带 meta 的旧 run / 空目录 24h 门槛")(
+        lambda: _ok(_atomic_retention_deadcode()))
+    case("复核修复：占位句/cover+conclusion/dump+聚合/别名版式/报告缺表/版本保留")(
+        lambda: _ok(_audit_fix_guards()))
+    case("复核修复：/api/health 可用，远程 /api/status 不带本机路径")(
+        lambda: _ok(_health_status_privacy()))
+    case("复核修复：远程设置脱敏 + 媒体转码端点同一道门")(
+        lambda: _ok(_remote_hardening_privacy()))
+    case("联网：代理 fake-IP（198.18/15）可放行，本机/内网仍拦")(
+        lambda: _ok(_net_fake_ip_proxy()))
+    case("联网：中文 URL 路径先编码，不再 UnicodeEncodeError")(
+        lambda: _ok(_net_unicode_url()))
+    case("联网：RSS/正文抽取/站点适配/批量参数/重试与缓存")(
+        lambda: _ok(_net_browsing_pipeline()))
+    case("联网：403/429 软失败，能回退搜索摘要")(
+        lambda: _ok(_net_soft_failure()))
+    case("联网：占位符 URL 判 BAD_ARGS，百度百科 403 给站点提示")(
+        lambda: _ok(_net_placeholder_guard()))
+    case("复核修复：ASR 同来源 1 秒内第二次直接 429")(
+        lambda: _ok(_asr_rate_limit()))
+    case("模型提供商：独立启停保留配置，停用当前提供商自动切换")(
+        lambda: _ok(_model_provider_toggle()))
+    case("PPT：天坛自动文化主题 + content 补充页不被丢弃")(
+        lambda: _ok(_ppt_auto_design_and_merge()))
+    case("PPT：默认走 OpenDesign，未连接回退内置；内置配色有变体")(
+        lambda: _ok(_ppt_design_default_and_variety()))
+    case("PPT：详细内容不丢条数，历史/格局/参观按关系选版式")(
+        lambda: _ok(_ppt_detail_layouts()))
+    case("PPT：代码不进普通正文，技术任务独立代码页；矩阵/金句版式")(
+        lambda: _ok(_ppt_code_relations()))
+    case("PPT：几何体检抓溢出，修复能把 6 条要点拆两页")(
+        lambda: _ok(_ppt_layout_audit()))
+    case("PPT：内容二次扩写先大纲再正文（两次模型调用）")(
+        lambda: _ok(_ppt_expand_agent()))
+    case("PPT：显式 slides 偏薄时二次扩写补页")(
+        lambda: _ok(_ppt_thin_spec_expand()))
+    case("PPT：空时间线/缺 columns/非数字 KPI 自动降级")(
+        lambda: _ok(_ppt_layout_repair()))
+    case("PPT：code 页含 URL/value/s2 不被误判执行元数据")(
+        lambda: _ok(_ppt_code_page_qa()))
+    case("PPT：图片版 chart/case 不空白")(
+        lambda: _ok(_ppt_image_chart()))
+    case("PPT：dict-repr 不拆进标题，cards 不被误判")(  
+        lambda: _ok(_ppt_dict_repr_guard()))
+    case("PPT：默认可编辑，封面构图相邻两次轮换")(
+        lambda: _ok(_ppt_editable_cover_rotation()))
+    case("PPT：自动 OpenDesign 来源标记正确")(  
+        lambda: _ok(_ppt_opendesign_source_marker()))
     case("从 AI 凭据：留空逐项继承主 AI")(lambda: _ok(_sub_credentials()))
     case("并行提示词与调度器语义一致（依赖前一步仍可并行）")(lambda: _ok(_parallel_prompt()))
     case("并行 × 技能：联网/等确认的不进批，纯本地的可以")(lambda: _ok(_parallel_skill_compat()))
@@ -505,6 +585,7 @@ def main() -> int:
 
     print("\n[2o] 分发给别人：只给一个 exe 也能用")
     case("首启释放内置技能，且不覆盖已有目录")(lambda: _ok(_seed_skills(tmp)))
+    case("内置隐藏技能：已有 skills/ 时只补缺失的核心技能")(lambda: _ok(_seed_hidden_skill(tmp)))
     case("发布包：数据不外带、Key 落在备用槽位")(lambda: _ok(_release_verify(tmp)))
     case("Key 优先级：自己的 > 随包备用 > 没有")(lambda: _ok(_key_fallback()))
 
@@ -575,6 +656,23 @@ def main() -> int:
     case("生成工具参数别名：path 写成 input/file 也能调")(lambda: _ok(_tool_arg_alias()))
     case("生成工具写 PPT：打包版里 import pptx 不被审计拦截")(lambda: _ok(_generated_pptx_tool()))
     case("常规 Agent 工具：PPT/编辑/glob/grep/命令")(lambda: _ok(_core_agent_tools()))
+    case("运行历史：只列真正的 run_id，测试目录不出现")(lambda: _ok(_run_history_filter()))
+    case("PPT 正文契约：提取去装饰、搜索结果入正文、只有标题不重排")(
+        lambda: _ok(_pptx_content_contract()))
+    case("PPT 报告：读取摘要/原始明细/步骤号不上页")(lambda: _ok(_pptx_report_story()))
+    case("PPT 润色：read_text 的逐页文本不能直接重排")(lambda: _ok(_pptx_ppt_dump_guard()))
+    case("PPT 参考稿：页面角色/密度/版式偏好")(lambda: _ok(_pptx_reference_profile()))
+    case("PPT 版式：OpenDesign 密度/章节/封面规则")(lambda: _ok(_pptx_opendesign_layout()))
+    case("PPT 视觉：空白页检测")(lambda: _ok(_pptx_visual_blank()))
+    case("PPT 封面：swiss/minimal/editorial 变体")(lambda: _ok(_pptx_cover_variants()))
+    case("PPT 编辑：逐页改字保留格式并留版本备份")(lambda: _ok(_pptx_edit_versions()))
+    case("PPT 隐藏 skill：工具照常注册，技能 UI 不出现")(lambda: _ok(_ppt_hidden_skill()))
+    case("PPT 契约：写权限/绝对占名/模型别名/空 deck/非法 edit")(
+        lambda: _ok(_ppt_contract_guards()))
+    case("搜索相关性：浙江省不能当成浙江师范大学")(
+        lambda: _ok(_search_relevance_guard()))
+    case("设计系统：6 套风格可切换，未知 id 要报错")(lambda: _ok(_design_systems_smoke()))
+    case("OpenDesign：只扫两层目录 + MCP 握手/调用")(lambda: _ok(_opendesign_bridge()))
     case("用量明细：输入/输出/缓存/推理字段都认得")(lambda: _ok(_usage_breakdown()))
     case("会话并发写：多线程同时 add 不撞号、树不散")(lambda: _ok(_conv_concurrent_add()))
     case("联网守卫：内网地址与 302 重定向都拦得住")(lambda: _ok(_web_guard()))
@@ -645,6 +743,8 @@ def main() -> int:
         SANDBOX.real(html[0]["path"]).read_text(encoding="utf-8"), "<svg"))
     case("trace 落盘且事件齐全")(
         lambda: _ok(_has_all_events(CONFIG.runs_dir / session.run_id / "trace.jsonl")))
+    case("假规划器 → create_pptx 端到端：产物是 .pptx 且有正文")(
+        lambda: _ok(_e2e_fake_pptx()))
 
     # 点"停止"：第一步刚跑完就取消，运行必须以 cancelled 收尾，且后面的步骤不再执行
     stopped = StopAfterFirstStep("selftest-stop-" + time.strftime("%H%M%S"), _NullLoop(),
@@ -807,6 +907,12 @@ def main() -> int:
 
     case("会话能改名置顶：改了能清回，置顶的整体在前")(lambda: _ok(_conv_meta_pin(tmp)))
     case("产物打包下载：重名补序号，丢了的跳过")(lambda: _ok(_run_zip(tmp)))
+    case("测试隔离：runs/output/preview 不写真实 workspace")(
+        lambda: _ok(_workspace_isolation()))
+    case("retention：测试 run 删除，超期用户 run 只压缩")(
+        lambda: _ok(_retention_compact()))
+    case("output：测试成品移出，用户成品保留")(
+        lambda: _ok(_output_test_cleanup()))
     case("定时任务：补跑窗口、当天不重复、按星期几跑")(lambda: _ok(_sched_plan(tmp)))
     case("体验批：用量/草稿/快捷键/对比/主题/定时都在")(lambda: _ok(_ux_shell(tmp)))
     shutil.rmtree(tmp, ignore_errors=True)
@@ -1665,6 +1771,12 @@ def _robustness(tmp: Path) -> bool:
 
     orig = runs_api.run_agent
     runs_api.run_agent = lambda *a, **k: None     # 模拟"没有任何异常，直接返回"
+    # 用户可能在 .env 里切成 orchestrator：_run_thread 那时走的是懒加载的
+    # orchestrator_loop.run_agent，只打补丁到 runs_api 拦不住，真实模型会被调起来。
+    from app import orchestrator_loop
+
+    orig_orch = orchestrator_loop.run_agent
+    orchestrator_loop.run_agent = lambda *a, **k: None
     try:
         sess2 = RunSession("20261030-120000-ab34", _Loop(), "t", True, "m", conv_id="c-x")
         feed2, _ = sess2.attach()
@@ -1674,6 +1786,7 @@ def _robustness(tmp: Path) -> bool:
                      and "c-x" not in st.CONVS.protected)
     finally:
         runs_api.run_agent = orig
+        orchestrator_loop.run_agent = orig_orch
 
     # ⑤ trace 接口校验 run_id（`..\\` 与绝对路径能跳出 runs 目录）
     from fastapi import HTTPException
@@ -1732,6 +1845,12 @@ def _multi_client(tmp: Path) -> bool:
     st.CONVS = ConversationStore(sandbox / "conversations")
     runs_api.CONFIG = cfg
     runs_api.run_agent = lambda *a, **k: None     # 别真去规划/执行
+    # `_run_thread` 只看全局 CONFIG 的 agent_arch：用户切到 orchestrator 时
+    # 走的是懒加载的 orchestrator_loop.run_agent，这里也得一起打桩。
+    from app import orchestrator_loop
+
+    orig_orch = orchestrator_loop.run_agent
+    orchestrator_loop.run_agent = lambda *a, **k: None
     conv = st.CONVS.create()
     conv.add(Turn(task="先问一句", reply="答"))
     class _InlineLoop:
@@ -1778,6 +1897,7 @@ def _multi_client(tmp: Path) -> bool:
         released = conv.id not in st.CONVS.protected
     finally:
         st.CONVS, runs_api.CONFIG, runs_api.run_agent = orig_convs, orig_cfg, orig_agent
+        orchestrator_loop.run_agent = orig_orch
         st.RUNS.pop(busy.run_id, None)
         if new_rid:
             st.RUNS.pop(new_rid, None)
@@ -1879,7 +1999,7 @@ def _deps_and_batch() -> bool:
       2. **依赖前一步不等于不能并行** —— s2/s3 都依赖 s1 但彼此独立，可以同批；
       3. 引用不存在的步骤（模型编 id）那一步禁止并行。
     """
-    from app.loop_common import pick_parallel_batch
+    from app.executor import pick_parallel_batch
     from app.planner import fix_deps
 
     plan = Plan(steps=[
@@ -1949,7 +2069,7 @@ def _parallel_skill_compat() -> bool:
 
     这条用例既守"标记对不对"，也守"调度器真的会排除"。
     """
-    from app.loop_common import pick_parallel_batch
+    from app.executor import pick_parallel_batch
 
     reg = build_registry(CONFIG)              # 真实注册表（含已启用的技能）
     names = set(reg.names())
@@ -3167,8 +3287,8 @@ def _teach_create_lesson(tmp: Path) -> bool:
                 and "所有权与借用" in page                 # 模型写的内容进了 prompt
                 and "计划式" in page and "交互式" in page  # both 模式两套条款都在
                 and "rust-t" in subs                      # 扫成子项 = 界面能勾选
-                and any("偏短" in w for w in thin.warnings)
-                and any("缺小节" in w for w in thin.warnings))
+                and any("偏短" in w for w in thin.notes)
+                and any("缺小节" in w for w in thin.notes))
     finally:
         object.__setattr__(CONFIG, "skills_root", saved)
         _sh.rmtree(root, ignore_errors=True)
@@ -5696,6 +5816,738 @@ def _generated_pptx_tool() -> bool:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def _design_systems_smoke() -> bool:
+    """A：同一份内容能用不同设计系统生成，且不会把未知 id 静默忽略。"""
+    from app.design_systems import list_design_systems
+    from app.tools.pptx import _create_pptx
+
+    tmp = Path(tempfile.mkdtemp(prefix="laser_design_systems_"))
+    c = ctx(tmp)
+    spec = {"pages": [
+        {"layout": "cover", "title": "设计系统测试"},
+        {"layout": "section", "title": "01 测试", "subtitle": "风格切换"},
+        {"layout": "kpi", "title": "三个指标",
+         "kpis": [{"label": "A", "value": "12"}, {"label": "B", "value": "34"}]},
+        {"layout": "conclusion", "text": "最后一页"},
+    ]}
+    seen = set()
+    try:
+        for style in ("academic-paper", "swiss-grid", "dark-tech"):
+            r = _create_pptx(c, spec=spec, design_system=style,
+                             filename=f"{style}.pptx")
+            if not r.ok or (r.data or {}).get("slides") != 4:
+                return False
+            meta = (r.data or {}).get("design_system") or {}
+            seen.add(meta.get("id"))
+        bad = _create_pptx(c, spec=spec, design_system="not-a-style",
+                           filename="bad.pptx")
+        return bool(
+            len(list_design_systems()) >= 6
+            and seen == {"academic-paper", "swiss-grid", "dark-tech"}
+            and not bad.ok and bad.error_code == "BAD_ARGS"
+        )
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _opendesign_bridge() -> bool:
+    """B：安装目录只扫两层，且 MCP stdio 握手/调用能跑通（用假服务器）。"""
+    from app import opendesign
+
+    root = Path(tempfile.mkdtemp(prefix="laser_od_bridge_"))
+    client = None
+    try:
+        install = root / "Programs" / "Open Design"
+        (install / "resources" / "app" / "prebundled" / "daemon").mkdir(parents=True)
+        (install / "Open Design.exe").write_bytes(b"fake")
+        (install / "resources" / "app" / "package.json").write_text(
+            json.dumps({"name": "@open-design/packaged", "version": "0.0-test"}),
+            encoding="utf-8")
+        (install / "resources" / "app" / "prebundled" / "daemon"
+         / "daemon-cli.mjs").write_text("// fake", encoding="utf-8")
+        found = opendesign.detect_install(root / "Programs")
+        if found.kind != "exe" or not found.daemon_cli:
+            return False
+
+        deep = root / "deep" / "a" / "b" / "c"
+        deep.mkdir(parents=True)
+        (deep / "Open Design.exe").write_bytes(b"fake")
+        try:
+            opendesign.detect_install(root / "deep")
+            return False
+        except opendesign.OpenDesignError:
+            pass
+
+        fake = root / "fake_mcp.py"
+        fake.write_text(
+            "import json, sys\n"
+            "for line in sys.stdin:\n"
+            "    try: msg = json.loads(line)\n"
+            "    except Exception: continue\n"
+            "    if 'id' not in msg: continue\n"
+            "    method = msg.get('method')\n"
+            "    if method == 'initialize':\n"
+            "        result = {'protocolVersion': '2025-06-18', "
+            "'capabilities': {'tools': {}, 'resources': {}}, "
+            "'serverInfo': {'name': 'fake', 'version': '1'}}\n"
+            "    elif method == 'tools/list':\n"
+            "        result = {'tools': [{'name': 'echo', 'description': '', "
+            "'inputSchema': {'type': 'object'}}]}\n"
+            "    elif method == 'tools/call':\n"
+            "        result = {'content': [{'type': 'text', 'text': "
+            "json.dumps(msg.get('params', {}).get('arguments', {}))}], "
+            "'isError': False}\n"
+            "    elif method == 'resources/list':\n"
+            "        result = {'resources': [{'uri': "
+            "'od://design-systems/fake/DESIGN.md', 'name': 'Fake DS', "
+            "'mimeType': 'text/markdown'}]}\n"
+            "    elif method == 'resources/read':\n"
+            "        result = {'contents': [{'uri': "
+            "'od://design-systems/fake/DESIGN.md', 'mimeType': 'text/markdown', "
+            "'text': '# Fake Design System\\nAccent: #1B365D'}]}\n"
+            "    else:\n"
+            "        result = {}\n"
+            "    print(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], "
+            "'result': result}), flush=True)\n",
+            encoding="utf-8")
+        client = opendesign.MCPClient({
+            "command": sys.executable, "args": [str(fake)],
+            "env": {}, "cwd": str(root),
+        })
+        client.start()
+        result = client.call_tool("echo", {"hello": "world"})
+        resources = client.list_resources()
+        resource = client.read_resource("od://design-systems/fake/DESIGN.md")
+        return bool(client.tools and client.tools[0].get("name") == "echo"
+                    and "world" in result["content"][0]["text"]
+                    and resources and resources[0].get("uri", "").startswith("od://")
+                    and "Fake Design System" in (resource[0].get("text") or ""))
+    except Exception:  # noqa: BLE001
+        return False
+    finally:
+        if client:
+            client.close()
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def _pptx_content_contract() -> bool:
+    """PPT 重排的三条底线：元信息不进正文、搜索摘要能用、空壳源不硬排。"""
+    from app.config import BASE_DIR, RESOURCE_DIR
+    from app.tools.fs import _body_from_step
+    from app.tools.pptx import _create_pptx, _normalize_pptx_markdown
+
+    class Result:
+        def __init__(self, summary="", data=None):
+            self.summary = summary
+            self.data = data or {}
+            self.frame = None
+            self.notes = []
+
+    read_res = Result(
+        "读了 output/docs/pptx/旧.pptx 的第 1-39 行（共 39 行，编码 pptx）",
+        {"text": "## 第 1 页\n## 学校概况\n- 创办时间：1956年"},
+    )
+    search_res = Result(
+        "bing 搜到 2 条：浙江师范大学；非洲研究院",
+        {"engine": "bing", "results": [
+            {"title": "浙江师范大学", "url": "https://www.zjnu.edu.cn/",
+             "snippet": "以教师教育为特色的综合性省属重点大学"},
+            {"title": "非洲研究院", "url": "https://ias.zjnu.edu.cn/",
+             "snippet": "中国高校首个综合性、实体性非洲研究院"},
+        ]},
+    )
+
+    class Ctx:
+        step_results = {"s1": read_res, "s2": search_res}
+
+    body1, err1 = _body_from_step(Ctx(), "s1")
+    body2, err2 = _body_from_step(Ctx(), "s2")
+    if err1 or err2 or "读了" in body1:
+        return False
+    if "教师教育" not in body2 or "搜索结果" not in body2:
+        return False
+
+    norm = _normalize_pptx_markdown(
+        "## 第 1 页\nLASER · PRESENTATION\n## 学校概况\n"
+        "- 创办时间\n- 1956年\n## 第 2 页\n## 历史沿革\n- 1956年创建"
+    )
+    if ("第 1 页" in norm or "LASER" in norm
+            or "## 学校概况" not in norm or "1956年创建" not in norm):
+        return False
+    # PPT 的页标题本来就可能叫“结果”，不能被 from_step 的 Markdown 节标题规则误删。
+    result_title = _normalize_pptx_markdown("## 第 1 页\n## 结果\n- A")
+    if "## 结果" not in result_title:
+        return False
+
+    tmp = Path(tempfile.mkdtemp(prefix="laser_pptx_contract_"))
+    try:
+        data, out = tmp / "data", tmp / "output"
+        data.mkdir()
+        out.mkdir()
+        sb = Sandbox([data], [out], tmp / "runs",
+                     own_roots=(BASE_DIR, RESOURCE_DIR))
+        ctx = ToolContext(sandbox=sb, artifacts_dir=out, cfg=CONFIG,
+                          confirm=lambda req: True)
+
+        ctx.step_results = {"s1": read_res}
+        good = _create_pptx(ctx, title="有正文", from_step="s1",
+                            design_system="academic-paper",
+                            filename="with_body.pptx")
+
+        ctx.step_results = {"s1": Result(
+            "", {"text": "## 第 1 页\n## 学校概况\n## 第 2 页\n## 历史沿革"})}
+        empty = _create_pptx(ctx, title="只有标题", from_step="s1",
+                             design_system="academic-paper",
+                             filename="only_titles.pptx")
+
+        # 搜索结果不能直接当正文：只有 from_step=web_search 时必须重规划。
+        ctx.step_results = {"s1": search_res}
+        search_only = _create_pptx(ctx, title="搜索词条", from_step="s1",
+                                   design_system="academic-paper",
+                                   filename="search_only.pptx")
+        if search_only.error_code != "NEED_SYNTHESIS":
+            return False
+
+        # 有模型自己写的 content 时，搜索结果只作核对，不能变成“搜索结果”页。
+        with_content = _create_pptx(
+            ctx, title="有内容", from_step="s1",
+            content="## 学校概况\n- 创办于 1898 年\n- 中国第一所国立综合性大学",
+            design_system="academic-paper",
+            filename="search_plus_content.pptx")
+        if not with_content.ok:
+            return False
+        from pptx import Presentation
+
+        p = out / "docs" / "pptx" / "search_plus_content.pptx"
+        if not p.is_file():
+            p = out / "search_plus_content.pptx"
+        if not p.is_file():
+            return False
+        text = "\n".join(
+            str(sh.text) for s in Presentation(str(p)).slides
+            for sh in s.shapes if getattr(sh, "has_text_frame", False))
+        if "搜索结果" in text or "阅读更多" in text:
+            return False
+
+        # 显式 slides 里把搜索词条当页面，也要拦。
+        ctx.step_results = {"s1": search_res}
+        dump = _create_pptx(
+            ctx, title="搜索页", design_system="academic-paper",
+            filename="search_dump.pptx",
+            spec={"slides": [
+                {"layout": "cover", "title": "搜索页"},
+                {"layout": "content", "title": "搜索结果",
+                 "bullets": ["http://a", "阅读更多"]},
+            ]})
+        if dump.error_code != "SEARCH_DUMP":
+            return False
+        return bool(good.ok and empty.error_code == "EMPTY_SOURCE")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _pptx_report_story() -> bool:
+    """销量报告不能把 read_table 摘要、原始明细和 s2/value 带进成品。"""
+    import tempfile
+
+    import pandas as pd
+    from pptx import Presentation
+
+    from app.config import BASE_DIR, CONFIG, RESOURCE_DIR
+    from app.registry import ToolContext
+    from app.sandbox import Sandbox
+    from app.tools.pptx import _create_pptx
+
+    rows = []
+    for region in ["华东", "华南", "华北", "华中", "西南"]:
+        for cat in ["手机", "笔记本", "平板", "耳机", "配件"]:
+            for i in range(6):
+                rows.append({
+                    "日期": f"2026-09-{i + 1:02d}", "区域": region, "品类": cat,
+                    "销量": 10 + i + len(region) + len(cat),
+                    "销售额": (10 + i) * 100,
+                })
+    raw = pd.DataFrame(rows)
+    cat = (raw.groupby("品类", as_index=False)["销量"].sum()
+           .rename(columns={"销量": "value"}).sort_values("value", ascending=False))
+    cat.attrs["label_map"] = {"value": "销量（合计）"}
+    region = (raw.groupby("区域", as_index=False)["销量"].sum()
+              .rename(columns={"销量": "value"}).sort_values("value", ascending=False))
+    region.attrs["label_map"] = {"value": "销量（合计）"}
+
+    def result(summary: str, data: dict, frame=None):
+        return ToolResult(ok=True, summary=summary, data=data, frame=frame)
+
+    tmp = Path(tempfile.mkdtemp(prefix="laser_ppt_report_"))
+    try:
+        data_dir, out = tmp / "data", tmp / "output"
+        data_dir.mkdir()
+        out.mkdir()
+        sb = Sandbox([data_dir], [out], tmp / "runs",
+                     own_roots=(BASE_DIR, RESOURCE_DIR))
+        ctx = ToolContext(sandbox=sb, artifacts_dir=out, cfg=CONFIG,
+                          confirm=lambda req: True)
+        ctx.step_results = {
+            "s1": result("读取 data/sales.csv：597 行 × 7 列", {
+                "path": "data/sales.csv", "shape": [len(raw), len(raw.columns)],
+                "columns": list(raw.columns),
+                "head": raw.head(5).astype(str).to_dict("records"),
+            }, raw),
+            "s2": result("按 品类 对 销量 求 sum，得到 5 组", {
+                "group_by": ["品类"], "metric": "销量", "agg": "sum",
+                "rows": len(cat), "table": cat.to_dict("records"),
+                "columns": ["品类", "value"],
+            }, cat),
+            "s3": result("按 区域 对 销量 求 sum，得到 5 组", {
+                "group_by": ["区域"], "metric": "销量", "agg": "sum",
+                "rows": len(region), "table": region.to_dict("records"),
+                "columns": ["区域", "value"],
+            }, region),
+        }
+        r = _create_pptx(ctx, title="销量分析报告", from_step="s1",
+                         tables=["s2", "s3"], design_system="business-clean",
+                         filename="report.pptx")
+        if not r.ok:
+            return False
+        p = out / "docs" / "pptx" / "report.pptx"
+        if not p.is_file():
+            return False
+        prs = Presentation(str(p))
+        text = "\n".join(
+            str(sh.text) for slide in prs.slides for sh in slide.shapes
+            if getattr(sh, "has_text_frame", False) and str(sh.text).strip())
+        if any(bad in text for bad in ("读取", "data/sales.csv", "value",
+                                       "s2", "s3", "以上为步骤")):
+            return False
+        if "销量" not in text or "华东" not in text:
+            return False
+        for slide in prs.slides:
+            for shape in slide.shapes:
+                if (getattr(shape, "has_table", False)
+                        and len(shape.table.rows) > 9):
+                    return False
+        return len(prs.slides) >= 6
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _pptx_ppt_dump_guard() -> bool:
+    """read_text 读出的 PPT 逐页文本不能直接重排成新稿。"""
+    import tempfile
+
+    from app.config import BASE_DIR, CONFIG, RESOURCE_DIR
+    from app.ppt.schema import is_debug_text
+    from app.registry import ToolContext
+    from app.sandbox import Sandbox
+    from app.tools.pptx import _create_pptx
+
+    tmp = Path(tempfile.mkdtemp(prefix="laser_ppt_dump_"))
+    try:
+        data, out = tmp / "data", tmp / "output"
+        data.mkdir()
+        out.mkdir()
+        sb = Sandbox([data], [out], tmp / "runs",
+                     own_roots=(BASE_DIR, RESOURCE_DIR))
+        ctx = ToolContext(sandbox=sb, artifacts_dir=out, cfg=CONFIG,
+                          confirm=lambda req: True)
+        ctx.step_results = {
+            "s1": ToolResult(ok=True, summary="读取 PPT", data={
+                "path": "output/docs/pptx/old.pptx",
+                "text": ("## 第 2 页\n## 要点\n- 597 行 × 7 列\n"
+                         "## 第 3 页\n## 数据表\n- 日期 | 区域 | 销量\n"
+                         "- 华东 | 手机 | 3623.89"),
+            }),
+        }
+        r = _create_pptx(ctx, title="润色版", from_step="s1",
+                         filename="dump.pptx")
+        target = out / "docs" / "pptx" / "dump.pptx"
+        return bool(
+            not r.ok
+            and r.error_code == "NEED_SYNTHESIS"
+            and "edit_pptx" in (r.error or "")
+            and is_debug_text("597 行 × 7 列")
+            and not target.exists()
+        )
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _pptx_reference_profile() -> bool:
+    """参考稿分析要能识别封面/目录/章节/KPI/图表/结论和文本密度。"""
+    import tempfile
+
+    from app.config import BASE_DIR, CONFIG, RESOURCE_DIR
+    from app.ppt.reference import analyze_reference
+    from app.registry import ToolContext
+    from app.sandbox import Sandbox
+    from app.tools.pptx import _create_pptx
+
+    tmp = Path(tempfile.mkdtemp(prefix="laser_ppt_ref_"))
+    try:
+        data, out = tmp / "data", tmp / "output"
+        data.mkdir()
+        out.mkdir()
+        sb = Sandbox([data], [out], tmp / "runs",
+                     own_roots=(BASE_DIR, RESOURCE_DIR))
+        ctx = ToolContext(sandbox=sb, artifacts_dir=out, cfg=CONFIG,
+                          confirm=lambda req: True)
+        spec = {"slides": [
+            {"layout": "cover", "title": "参考稿"},
+            {"layout": "agenda", "title": "目录", "items": [
+                {"title": "一", "desc": "背景"},
+                {"title": "二", "desc": "分析"},
+                {"title": "三", "desc": "结论"},
+            ]},
+            {"layout": "section", "title": "第一部分", "subtitle": "背景"},
+            {"layout": "kpi", "title": "三个数字", "kpis": [
+                {"label": "A", "value": "1"},
+                {"label": "B", "value": "2"},
+                {"label": "C", "value": "3"},
+            ]},
+            {"layout": "chart", "title": "趋势", "chart": {
+                "type": "column", "categories": ["A", "B"],
+                "series": [{"name": "值", "values": [1, 2]}]}},
+            {"layout": "cards", "title": "三个动作", "items": [
+                {"title": "A", "desc": "a"},
+                {"title": "B", "desc": "b"},
+                {"title": "C", "desc": "c"},
+            ]},
+            {"layout": "conclusion", "title": "结论与建议",
+             "statement": "先做 A", "actions": [{"title": "A"}, {"title": "B"}]},
+        ]}
+        r = _create_pptx(ctx, spec=spec, design_system="business-clean",
+                         filename="ref.pptx")
+        if not r.ok:
+            return False
+        p = out / "docs" / "pptx" / "ref.pptx"
+        d = analyze_reference(p)
+        return bool(
+            d["layout"]["section_pages"] is True
+            and 3 <= d["layout"]["max_bullets"] <= 6
+            and d["role_counts"].get("cover", 0) >= 1
+            and d["role_counts"].get("section", 0) >= 1
+            and d["role_counts"].get("chart", 0) >= 1
+            and len(d["pages"]) >= 7
+        )
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _pptx_opendesign_layout() -> bool:
+    from app.ppt.style import _opendesign_layout
+
+    airy = _opendesign_layout(
+        "Layout: airy, max 4 bullets. Cover: editorial. Use section pages.")
+    dense = _opendesign_layout("dense compact layout")
+    return bool(
+        airy["density"] == "airy" and airy["max_bullets"] == 4
+        and airy["section_pages"] is True
+        and airy["cover_style"] == "editorial"
+        and dense["density"] == "dense" and dense["max_bullets"] == 6
+    )
+
+
+def _pptx_visual_blank() -> bool:
+    import tempfile
+
+    from PIL import Image
+
+    from app.ppt.qa import _image_is_blank
+
+    tmp = Path(tempfile.mkdtemp(prefix="laser_ppt_blank_"))
+    try:
+        white = tmp / "white.png"
+        colored = tmp / "colored.png"
+        Image.new("RGB", (200, 100), "white").save(white)
+        Image.new("RGB", (200, 100), (20, 60, 120)).save(colored)
+        return _image_is_blank(white) and not _image_is_blank(colored)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _pptx_cover_variants() -> bool:
+    """封面变体：swiss 有网格，minimal 更克制，hero 不当成正文页。"""
+    import tempfile
+
+    from pptx import Presentation
+
+    from app.config import BASE_DIR, CONFIG, RESOURCE_DIR
+    from app.registry import ToolContext
+    from app.sandbox import Sandbox
+    from app.tools.pptx import _create_pptx
+
+    tmp = Path(tempfile.mkdtemp(prefix="laser_ppt_covers_"))
+    try:
+        data, out = tmp / "data", tmp / "output"
+        data.mkdir()
+        out.mkdir()
+        sb = Sandbox([data], [out], tmp / "runs",
+                     own_roots=(BASE_DIR, RESOURCE_DIR))
+        ctx = ToolContext(sandbox=sb, artifacts_dir=out, cfg=CONFIG,
+                          confirm=lambda req: True)
+        spec = {"slides": [
+            {"layout": "cover", "variant": "swiss",
+             "title": "Swiss Cover", "subtitle": "grid"},
+            {"layout": "content", "title": "内容页", "bullets": ["A", "B"]},
+            {"layout": "cover", "variant": "minimal",
+             "title": "Minimal Cover", "subtitle": "quiet"},
+            {"layout": "hero", "variant": "editorial",
+             "title": "Hero Cover", "subtitle": "editorial"},
+        ]}
+        r = _create_pptx(ctx, spec=spec, design_system="business-clean",
+                         filename="covers.pptx")
+        if not r.ok or int((r.data or {}).get("slides") or 0) < 4:
+            return False
+        p = out / "docs" / "pptx" / "covers.pptx"
+        prs = Presentation(str(p))
+        found = {}
+        for slide in prs.slides:
+            text = "\n".join(
+                str(sh.text) for sh in slide.shapes
+                if getattr(sh, "has_text_frame", False))
+            for key in ("Swiss Cover", "Minimal Cover", "Hero Cover"):
+                if key in text:
+                    found[key] = slide
+        if len(found) != 3:
+            return False
+        swiss = found["Swiss Cover"]
+        minimal = found["Minimal Cover"]
+        return bool(
+            len(swiss.shapes) > len(minimal.shapes)
+            and (r.data or {}).get("quality", {}).get("score", 0) >= 90
+        )
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _pptx_edit_versions() -> bool:
+    """逐页编辑：保留 run 格式、源文件不动、改完留版本备份。"""
+    import tempfile
+
+    from pptx import Presentation
+
+    from app.config import BASE_DIR, CONFIG, RESOURCE_DIR
+    from app.registry import ToolContext
+    from app.sandbox import Sandbox
+    from app.tools.pptx import _create_pptx, _edit_pptx
+
+    tmp = Path(tempfile.mkdtemp(prefix="laser_ppt_edit_"))
+    import types
+
+    import app.config as config_mod
+
+    old_cfg = config_mod.CONFIG
+    try:
+        config_mod.CONFIG = types.SimpleNamespace(workspace=tmp / "workspace")
+        data, out = tmp / "data", tmp / "output"
+        data.mkdir()
+        out.mkdir()
+        sb = Sandbox([data], [out], tmp / "runs",
+                     own_roots=(BASE_DIR, RESOURCE_DIR))
+        ctx = ToolContext(sandbox=sb, artifacts_dir=out, cfg=CONFIG,
+                          confirm=lambda req: True)
+        r = _create_pptx(ctx, title="Edit Test",
+                         content="## 第一章\n- A\n- B\n\n## 第二章\n- C",
+                         filename="src.pptx")
+        if not r.ok:
+            return False
+        src = out / "docs" / "pptx" / "src.pptx"
+        before = src.read_bytes()
+        e = _edit_pptx(ctx, path="output/docs/pptx/src.pptx", edits=[
+            {"slide": 1, "title": "新封面"},
+            {"slide": 2, "title": "新标题", "bullets": ["新 A", "新 B"]},
+        ])
+        if not e.ok:
+            return False
+        dst = out / "docs" / "pptx" / "src_edited.pptx"
+        if not dst.is_file() or src.read_bytes() != before:
+            return False
+        version = Path(str((e.data or {}).get("version") or ""))
+        if not version.is_file() or version.read_bytes() != before:
+            return False
+        # page 别名 + output 与 path 相同：原地编辑，不生成空的 _2。
+        inplace = _edit_pptx(
+            ctx, path="output/docs/pptx/src_edited.pptx",
+            edits=[{"page": 3, "notes": "来源：sales.csv"}],
+            output="output/docs/pptx/src_edited.pptx")
+        if not inplace.ok:
+            return False
+        if (inplace.data or {}).get("artifact") != "src_edited.pptx":
+            return False
+        # 失败时 claim 出来的空文件要清掉，不能留 0 字节残骸。
+        bad = _edit_pptx(ctx, path="output/docs/pptx/src_edited.pptx",
+                         edits=[{"page": 99}],
+                         output="output/docs/pptx/bad_edit.pptx")
+        if bad.ok or (out / "docs" / "pptx" / "bad_edit.pptx").exists():
+            return False
+        # 原地编辑失败也不能动源文件。
+        edited_before_bad = dst.read_bytes()
+        bad_inplace = _edit_pptx(
+            ctx, path="output/docs/pptx/src_edited.pptx",
+            edits=[{"page": 99}],
+            output="output/docs/pptx/src_edited.pptx")
+        if bad_inplace.ok or dst.read_bytes() != edited_before_bad:
+            return False
+        if any(p.stat().st_size == 0
+               for p in (out / "docs" / "pptx").glob("*.pptx")):
+            return False
+        prs = Presentation(str(dst))
+        if "sales.csv" not in prs.slides[2].notes_slide.notes_text_frame.text:
+            return False
+        cover_text = "\n".join(
+            str(sh.text) for sh in prs.slides[0].shapes
+            if getattr(sh, "has_text_frame", False))
+        if "新封面" not in cover_text or "LASER" not in cover_text:
+            return False
+        slide = prs.slides[1]
+        joined = "\n".join(
+            str(sh.text) for sh in slide.shapes
+            if getattr(sh, "has_text_frame", False))
+        if "新标题" not in joined or "新 A" not in joined or "第一章" in joined:
+            return False
+        body = next(
+            sh for sh in slide.shapes
+            if getattr(sh, "has_text_frame", False) and "新 A" in str(sh.text))
+        run = body.text_frame.paragraphs[0].runs[0]
+        return bool(
+            run.font.size is not None
+            and abs(run.font.size.pt - 20.0) < 0.1
+            and run.font.name
+        )
+    finally:
+        config_mod.CONFIG = old_cfg
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _ppt_contract_guards() -> bool:
+    """PPT 写权限、绝对路径占名、模型别名、空 deck、未知 edit 字段。"""
+    import tempfile
+
+    from app.config import BASE_DIR, CONFIG, RESOURCE_DIR
+    from app.output_layout import output_path
+    from app.registry import ToolContext
+    from app.sandbox import Sandbox
+    from app.skills import build_registry
+    from app.tools.pptx import _create_pptx, _edit_pptx
+
+    tmp = Path(tempfile.mkdtemp(prefix="laser_ppt_guards_"))
+    try:
+        data, out = tmp / "data", tmp / "output"
+        data.mkdir()
+        out.mkdir()
+        sb = Sandbox([data], [out], tmp / "runs",
+                     own_roots=(BASE_DIR, RESOURCE_DIR))
+        ctx = ToolContext(sandbox=sb, artifacts_dir=out, cfg=CONFIG,
+                          confirm=lambda req: True)
+        blocked = ToolContext(sandbox=sb, artifacts_dir=out, cfg=CONFIG,
+                              confirm=lambda req: True, allow_write=False)
+        reg = build_registry(CONFIG)
+        if not (reg.get("create_pptx") and reg.get("create_pptx").write
+                and reg.get("edit_pptx") and reg.get("edit_pptx").write):
+            return False
+        denied = _create_pptx(blocked, title="x", content="## A\n- B",
+                              filename="blocked.pptx")
+        if denied.ok or denied.error_code != "REMOTE_WRITE_DENIED":
+            return False
+
+        existing = out / "docs" / "pptx" / "existing.pptx"
+        existing.parent.mkdir(parents=True)
+        existing.write_bytes(b"OLD")
+        got = output_path(ctx, str(existing), suffix=".pptx", claim=True)
+        if existing.read_bytes() != b"OLD" or got == existing:
+            return False
+
+        spec = {"slides": [
+            {"layout": "cover", "title": "别名测试"},
+            {"layout": "kpi", "title": "指标",
+             "items": [{"label": "营收", "value": "12.8 亿"}]},
+            {"layout": "timeline", "title": "时间线",
+             "items": [{"time": "1956年", "text": "建校"}]},
+            {"layout": "agenda", "title": "目录",
+             "items": [{"title": "一", "desc": "背景"}]},
+        ]}
+        made = _create_pptx(ctx, spec=spec, filename="alias.pptx")
+        if not made.ok or made.warnings:
+            return False
+        no_body = _create_pptx(ctx, spec={"slides": [
+            {"layout": "cover", "title": "只有封面"}]},
+            filename="only_cover.pptx")
+        if no_body.ok:
+            return False
+        bad_edit = _edit_pptx(ctx, path="output/docs/pptx/alias.pptx",
+                              edits=[{"slide": 2, "content": "新正文"}])
+        return not bad_edit.ok
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _ppt_hidden_skill() -> bool:
+    """PPT 走隐藏 skill：工具注册、UI 清单不出现、保存空列表也不会关掉。"""
+    from app.skills import build_registry, normalize, skill_list
+
+    reg = build_registry(CONFIG)
+    visible = {s["id"] for s in skill_list(CONFIG)}
+    final, _added = normalize(CONFIG, [])
+    return bool(
+        "ppt" not in visible
+        and "create_pptx" in reg.names()
+        and "edit_pptx" in reg.names()
+        and "ppt" in final
+    )
+
+
+def _search_relevance_guard() -> bool:
+    """搜“浙江师范大学 办学特色”时，不能把“浙江省人民政府”当成相关结果。"""
+    from app.tools.web import _core_query_term, _results_match
+
+    irrelevant = [{"title": "浙江省人民政府", "snippet": "浙江要闻",
+                   "url": "https://www.zj.gov.cn/"}]
+    relevant = [{"title": "浙江师范大学", "snippet": "教师教育特色",
+                 "url": "https://www.zjnu.edu.cn/"}]
+    # “北京旅游攻略”里也有“独具特色”，不能因此认为它匹配“北京大学”。
+    tourism = [{"title": "北京旅游攻略", "snippet": "独具特色的地方",
+                "url": "https://www.visitbeijing.com.cn/"}]
+    return (not _results_match(irrelevant, ["浙江师范大学"])
+            and _results_match(relevant, ["浙江师范大学"])
+            and not _results_match(tourism, ["北京大学"])
+            and _core_query_term(["北京大学", "简介", "校史", "特色"])
+            == "北京大学"
+            and _core_query_term(["2026", "人工智能", "教育"]) == "人工智能")
+
+
+def _run_history_filter() -> bool:
+    """历史列表不能把 cli-*/bench-*/selftest-* 当成运行记录。
+
+    这些目录混在 workspace/runs 里，以前会渲染出删除按钮；点下去后端按
+    run_id 校验直接报“运行编号格式不对”。列表层过滤掉，删除按钮就不会出现。
+    """
+    import types
+
+    import app.api.runs as runs_api
+
+    tmp = Path(tempfile.mkdtemp(prefix="laser_runs_filter_"))
+    try:
+        valid = "20261208-120000-abcdef123456"
+        for name in (valid, "cli-220147", "dbg-1",
+                     "bench-noloop-1796458253614", "selftest-e2e-181815"):
+            d = tmp / name
+            d.mkdir()
+            (d / "meta.json").write_text(
+                json.dumps({"task": name, "status": "done"}),
+                encoding="utf-8",
+            )
+        old = runs_api.CONFIG
+        runs_api.CONFIG = types.SimpleNamespace(runs_dir=tmp)
+        try:
+            data = runs_api.list_runs(limit=50)
+        finally:
+            runs_api.CONFIG = old
+        ids = [r.get("run_id") for r in data.get("runs", [])]
+        return ids == [valid]
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def _core_agent_tools() -> bool:
     """常规 Agent 工具：PPT、精确编辑、glob、grep、本地命令。"""
     import tempfile
@@ -5704,6 +6556,7 @@ def _core_agent_tools() -> bool:
     from app.registry import ToolContext
     from app.sandbox import Sandbox
     from app.tools.code import _edit_file, _glob_files, _grep_text
+    from app.tools.fs import _read_text
     from app.tools.pptx import _create_pptx
     from app.tools.shell import _run_command
 
@@ -5724,12 +6577,89 @@ def _core_agent_tools() -> bool:
             ctx, "Smoke", subtitle="sub",
             content="## 第一章\n- A\n- B\n\n## 第二章\n- C",
             filename="smoke.pptx")
+        design = _create_pptx(
+            ctx, spec={"scenario": "sales", "pages": [
+                {"type": "cover", "title": "Q3 销售分析", "subtitle": "区域表现"},
+                {"type": "agenda", "title": "两条主线看经营",
+                 "items": [{"title": "本期表现", "desc": "核心指标与区域差异"},
+                           {"title": "归因与行动", "desc": "问题诊断与四季度计划"}]},
+                {"type": "section", "title": "01 本期表现",
+                 "subtitle": "先看结果，再看原因",
+                 "items": [{"title": "核心指标", "desc": "营收增长 18%"},
+                           {"title": "趋势判断", "desc": "增速连续两月回落"}]},
+                {"type": "kpi", "title": "Q3 营收增 18%，毛利率降 3.2pct",
+                 "metrics": [{"label": "营收", "value": "12.8 亿", "delta": "+18%"},
+                             {"label": "毛利率", "value": "34.2%", "delta": "-3.2pct"},
+                             {"label": "回款", "value": "68 天", "delta": "+9 天"}],
+                 "bars": [{"label": "收入达成率", "value": "108%"},
+                          {"label": "毛利率", "value": "92%"},
+                          {"label": "回款", "value": "86%"}],
+                 "insight": "增长主要来自华东，华南需要先止损。"},
+                {"type": "chart", "title": "7 月冲高后增速连续两月回落",
+                 "kpis": [{"label": "7 月", "value": "21%"},
+                          {"label": "8 月", "value": "16%"},
+                          {"label": "9 月", "value": "11%"}],
+                 "chart": {"type": "line", "categories": ["7 月", "8 月", "9 月"],
+                           "series": [{"name": "营收增速", "values": [21, 16, 11]}]},
+                 "insight": "增速回落不是需求消失，而是交付节奏后移。",
+                 "source": "口径：经营分析组；示意数据"},
+                {"type": "comparison", "title": "华东贡献 42%，西南增速最快",
+                 "left": "华东", "right": "西南",
+                 "metrics": [{"name": "营收占比", "left": "42%", "right": "18%"},
+                             {"name": "同比增速", "left": "15%", "right": "40%"}],
+                 "insight": "华东是压舱石，西南是增量。"},
+                {"type": "timeline", "title": "四季度按三步推进",
+                 "items": [{"time": "10 月", "title": "锁价", "desc": "锁定原料价格"},
+                           {"time": "11 月", "title": "回款", "desc": "清理应收"},
+                           {"time": "12 月", "title": "复制", "desc": "复制华东打法"}]},
+                {"type": "section", "title": "02 归因与行动",
+                 "subtitle": "把 3.2 个百分点拆开",
+                 "items": [{"title": "原料涨价", "desc": "解释 2.1pct"},
+                           {"title": "价格让利", "desc": "解释 1.1pct"}]},
+                {"type": "matrix", "title": "四个动作对应四个真实瓶颈",
+                 "items": [{"title": "锁价", "desc": "原料三月锁价覆盖 60%"},
+                           {"title": "回款", "desc": "逾期应收专项清收"},
+                           {"title": "区域", "desc": "华东保利润，西南做增量"},
+                           {"title": "产品", "desc": "高毛利产品优先排产", "highlight": True}]},
+                {"type": "process", "title": "从诊断到落地，链路压缩到四步",
+                 "items": [{"title": "拆指标", "desc": "把毛利拆到区域和品类"},
+                           {"title": "定动作", "desc": "每个缺口对应一个责任人"},
+                           {"title": "设节奏", "desc": "按周跟踪，按月复盘"},
+                           {"title": "看结果", "desc": "毛利率与回款双指标验收"}],
+                 "insight": "先做能在一个季度内改变结果的两件事。"},
+                {"type": "architecture", "title": "四层结构把经营动作接在一起",
+                 "layers": [{"title": "目标层", "desc": "营收、毛利率、回款三指标"},
+                            {"title": "归因层", "desc": "区域 × 品类 × 客户"},
+                            {"title": "动作层", "desc": "锁价、回款、区域重配"},
+                            {"title": "复盘层", "desc": "周跟踪、月复盘、季度校准"}],
+                 "insight": "每一层只回答一个问题，避免指标和动作脱节。"},
+                {"type": "case", "title": "8 周把回款周期从 68 天压到 45 天",
+                 "context": "华南区域试点，先清逾期，再改账期。",
+                 "metrics": [{"label": "回款周期", "before": "68 天", "after": "45 天"},
+                             {"label": "逾期金额", "before": "1.2 亿", "after": "0.6 亿"}],
+                 "insight": "回款改善来自账期分级，而不是一刀切催收。"},
+                {"type": "statement", "title": "结论",
+                 "statement": "先止损华南，再复制华东。",
+                 "actions": [{"title": "锁价", "desc": "覆盖 60% 原料用量"},
+                             {"title": "回款", "desc": "逾期专项清收"},
+                             {"title": "复制", "desc": "华东打法平移西南"}]},
+            ]}, filename="design.pptx")
+        auto = _create_pptx(
+            ctx, title="Auto", design_system="academic-paper",
+            spec={"layout": "rich", "content_depth": "enhanced"},
+            content="## 学校概况\n- A\n- B\n\n## 历史沿革\n- C",
+            filename="auto.pptx")
+        pptx_text = _read_text(ctx, "output/docs/pptx/smoke.pptx", max_chars=2000)
         shell = _run_command(ctx, "echo agent-ok", workdir="output")
         try:
             from pptx import Presentation
             slides = len(Presentation(str(out / "docs" / "pptx" / "smoke.pptx")).slides)
+            design_slides = len(Presentation(str(out / "docs" / "pptx" / "design.pptx")).slides)
         except Exception:  # noqa: BLE001
             slides = 0
+            design_slides = 0
+        design_ok = bool(design.ok and design_slides >= 13
+                         and int((design.data.get("quality") or {}).get("score") or 0) >= 80)
         from app.preview import preview_html
         preview = preview_html(out / "docs" / "pptx" / "smoke.pptx") or ""
         # 装了 LibreOffice 时是逐页图片；没装时回退结构预览，两种都算可用。
@@ -5742,6 +6672,12 @@ def _core_agent_tools() -> bool:
             and edit.ok and "hello LAser" in (out / "draft.txt").read_text(
                 encoding="utf-8")
             and ppt.ok and slides >= 3 and preview_ok
+            and design_ok
+            and auto.ok and int((auto.data or {}).get("slides") or 0) >= 2
+            and pptx_text.ok
+            and "第一章" in ((pptx_text.data or {}).get("text") or "")
+            and "LASER" not in ((pptx_text.data or {}).get("text") or "")
+            and "CONTENTS" not in ((pptx_text.data or {}).get("text") or "")
             and shell.ok and "agent-ok" in (shell.data or {}).get("stdout", "")
         )
     finally:
@@ -7328,6 +8264,7 @@ def _asr_contract() -> bool:
             return False
         if s.json().get("enabled") is not False:
             return False
+        v._ASR_HITS.clear()          # 1 秒限速是生产行为；测试里手动清窗口
         r = c.post("/api/asr/transcribe", content=b"RIFFtest",
                    headers={"Content-Type": "audio/wav"})
         if r.status_code != 200 or r.json().get("text") != "你好":
@@ -7336,6 +8273,7 @@ def _asr_contract() -> bool:
         s = c.get("/api/asr/status")
         if s.status_code != 200 or s.json().get("available"):
             return False
+        v._ASR_HITS.clear()
         r = c.post("/api/asr/transcribe", content=b"RIFFtest",
                    headers={"Content-Type": "audio/wav"})
         if r.status_code != 503:
@@ -7347,6 +8285,7 @@ def _asr_contract() -> bool:
             return False
         if not s.json().get("cloud_ok"):
             return False
+        v._ASR_HITS.clear()
         r = c.post("/api/asr/transcribe", content=b"RIFFtest",
                    headers={"Content-Type": "audio/wav"})
         if r.status_code != 503:
@@ -7359,6 +8298,7 @@ def _asr_contract() -> bool:
         s = c.get("/api/asr/status")
         if s.status_code != 200 or s.json().get("installed") or s.json().get("available"):
             return False
+        v._ASR_HITS.clear()
         r = c.post("/api/asr/transcribe", content=b"RIFFtest",
                    headers={"Content-Type": "audio/wav"})
         return r.status_code == 503
@@ -7561,7 +8501,8 @@ def _output_total_count() -> bool:
             and total >= len(files)
             and total >= 1
             and "outTotal = Number(d.total)" in html
-            and 'fetch("/api/output/files?limit=200")' in html
+            and ('fetch("/api/output/files?limit=200")' in html
+                 or 'getJSON("/api/output/files?limit=200")' in html)
             and "`成品 · ${outTotal}`" in html
         )
     finally:
@@ -7581,7 +8522,9 @@ def _ux_wiring() -> bool:
         "复制按钮": ('data-copy="${id}"', "copyActBtn("),
         "粘贴入口": ('addEventListener("paste"', "PASTE_TEXT_LIMIT"),
         "查找条": ('id="findBar"', "findScan(", "CSS.highlights"),
-        "排队": ('id="queueChip"', "queueSentence(", "pickUpQueue("),
+        "排队": ('id="queueChip"', 'id="queueList"', "queueSentence(", "pickUpQueue(",
+                 "sendQueueNow(", "reorderQueueIdsAtDropIndex(", "migrateQueue(",
+                 "laser.queue.v1"),
         "折叠": ("FOLD_KEEP", "data-unfold"),
         "导出入口": ("exportConversation(", "/export"),
         "成品区": ('id="outFiles"', "loadOutputs(", "/api/output/files"),
@@ -7605,7 +8548,9 @@ def _ux_wiring() -> bool:
         "文件列表限高": ("#dataFiles{", "max-height:150px", "overflow-y:auto"),
         "会话记录可滚动": ('class="side-rest"', "</div><!-- /side-rest -->",
                         "max-height:min(216px,32vh)", ".convs{"),
-        "底部仅设置": ('id="settingsBtn"',),
+        "左下角设置/主题": ('id="wsSettings"', 'id="wsTheme"',
+                          '<span class="ws-rail-label">设置</span>',
+                          '<span class="ws-rail-label">主题</span>'),
         "示例胶囊会收起": ("function setHintsOff(", "setHintsOff(true)"),
         "文件区整体下移": (".side-rest>:first-child{margin-top:auto}",),
         "模型提供商自动探测": ("autoRefreshProviders(", "refreshProviders(",
@@ -7614,12 +8559,16 @@ def _ux_wiring() -> bool:
         "顶部提醒": ('id="topNotices"', "function showTopNotice("),
         "文件名限宽滚动": ('class="nm scroll"', 'class="nm-t"', "--nm-shift"),
         "椭圆按钮": ('class="act pill"',),
+        "产物计数同步": ("laser:artifact-count", "laser:artifacts",
+                      "setInspectorCount"),
     }
     for label, needles in checks.items():
         missing = [n for n in needles if n not in html]
         if missing:
             bad.append(f"{label} 少了 {missing}")
-    # 底部只留「设置」；状态/工具胶囊已经删除，不能再长回来
+    # 设置入口只留左下角齿轮；旧侧栏底部按钮不能再长回来
+    if 'id="settingsBtn"' in html:
+        bad.append("对话界面还留着旧的设置按钮")
     if 'id="modelBadge"' in html or 'id="toolBadge"' in html:
         bad.append("底部还留着模型/工具胶囊")
     # 预览改成弹窗后不能跑完自动盖一层 —— 那样会打断用户，应该等点产物卡
@@ -8403,6 +9352,125 @@ def _seed_skills(tmp: Path) -> bool:
         object.__setattr__(_C, "RESOURCE_DIR", saved)
 
 
+def _seed_hidden_skill(tmp: Path) -> bool:
+    """已有 skills/ 时，只补缺失的隐藏核心技能；普通技能不能被重新覆盖。"""
+    from dataclasses import replace
+
+    import app.config as _C
+    from app.skills import seed_default_skills
+
+    packed = tmp / "packed_hidden"
+    for name in ("demo", "core"):
+        (packed / "skills" / name).mkdir(parents=True)
+    (packed / "skills" / "demo" / "skill.json").write_text(
+        json.dumps({"id": "demo", "name": "Demo"}), encoding="utf-8")
+    (packed / "skills" / "core" / "skill.json").write_text(
+        json.dumps({"id": "core", "name": "Core", "hidden": True}),
+        encoding="utf-8")
+    (packed / "skills" / "core" / "prompt.md").write_text("core", encoding="utf-8")
+
+    root = tmp / "existing_skills"
+    (root / "demo").mkdir(parents=True)
+    (root / "demo" / "user.txt").write_text("keep", encoding="utf-8")
+
+    saved = _C.RESOURCE_DIR
+    object.__setattr__(_C, "RESOURCE_DIR", packed)
+    try:
+        cfg = replace(CONFIG, skills_root=root)
+        got = seed_default_skills(cfg)
+        again = seed_default_skills(cfg)
+        return bool(
+            got == ["core"]
+            and (root / "core" / "prompt.md").is_file()
+            and (root / "demo" / "user.txt").read_text(encoding="utf-8") == "keep"
+            and again == []
+        )
+    finally:
+        object.__setattr__(_C, "RESOURCE_DIR", saved)
+
+
+def _workspace_isolation() -> bool:
+    """全量自测必须把 runs/output/preview 写到临时目录。"""
+    import tempfile
+
+    from app.config import CONFIG
+
+    temp_root = Path(tempfile.gettempdir()).resolve()
+    for p in (CONFIG.runs_dir, CONFIG.write_dir, CONFIG.preview_cache_dir):
+        try:
+            p.resolve().relative_to(temp_root)
+        except ValueError:
+            return False
+    return True
+
+
+def _retention_compact() -> bool:
+    """测试 run 删掉；超期用户 run 只压缩，保留 meta/manifest。"""
+    import tempfile
+    from dataclasses import replace
+
+    from app.retention import prune_runs
+
+    tmp = Path(tempfile.mkdtemp(prefix="laser_retention_"))
+    try:
+        runs = tmp / "runs"
+        internal = runs / "bench-old"
+        old = runs / "20200101-000000-abcd"
+        fresh = runs / "29991231-000000-abcd"
+        for d in (internal, old, fresh):
+            d.mkdir(parents=True)
+            for name in ("meta.json", "manifest.json", "trace.jsonl",
+                         "task.txt", "plan.json"):
+                (d / name).write_text("{}", encoding="utf-8")
+        cfg = replace(CONFIG, runs_dir_override=runs,
+                      run_keep_days=30, run_keep_count=100)
+        dry = prune_runs(cfg, apply=False)
+        if not (dry["internal_deleted"] == 1 and dry["user_compacted"] == 1):
+            return False
+        if not (internal / "meta.json").is_file():
+            return False
+        prune_runs(cfg, apply=True)
+        return bool(
+            not internal.exists()
+            and not (old / "trace.jsonl").exists()
+            and (old / "meta.json").is_file()
+            and (old / "manifest.json").is_file()
+            and (fresh / "trace.jsonl").is_file()
+        )
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _output_test_cleanup() -> bool:
+    """测试成品移出 output；用户同名成品不动。"""
+    import tempfile
+    from dataclasses import replace
+
+    from app.retention import cleanup_test_outputs
+
+    tmp = Path(tempfile.mkdtemp(prefix="laser_output_clean_"))
+    try:
+        out = tmp / "output"
+        (out / "docs" / "pptx").mkdir(parents=True)
+        (out / "images").mkdir(parents=True)
+        (out / "docs" / "pptx" / "dark-tech_1.pptx").write_bytes(b"test")
+        (out / "docs" / "pptx" / "用户报告.pptx").write_text("user", encoding="utf-8")
+        (out / "images" / "chart_1.svg").write_text("svg", encoding="utf-8")
+        cfg = replace(CONFIG, write_dirs=(out,))
+        dry = cleanup_test_outputs(cfg, apply=False)
+        moved = cleanup_test_outputs(cfg, apply=True, backup_dir=tmp / "backup")
+        return bool(
+            dry["matched"] == 2
+            and moved["moved"] == 2
+            and (out / "docs" / "pptx" / "用户报告.pptx").is_file()
+            and not (out / "docs" / "pptx" / "dark-tech_1.pptx").exists()
+            and not (out / "images" / "chart_1.svg").exists()
+            and (tmp / "backup" / "docs" / "pptx" / "dark-tech_1.pptx").is_file()
+        )
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def _release_verify(tmp: Path) -> bool:
     """发布包自检要能同时抓住两类错：夹带我的数据、Key 放错槽位。
 
@@ -8779,7 +9847,9 @@ def _splash_logo_matches_icon() -> bool:
             and "http://127.0.0.1:1234" in h
             and want in h                              # 启动页内联的就是这张图
             and '<img class="mark" src="/logo.png"' in html   # 侧栏 + 欢迎页两处
-            and html.count('/logo.png') == 2
+            # 工作台外壳可能还会在左侧快捷栏复用同一张图；这里守的是
+            # “所有界面标识都走同一个 /logo.png”，不是固定只能出现两次。
+            and html.count('/logo.png') >= 2
             and _has_route("GET", "/logo.png")         # 有路由把它发出去
             and "服务已就绪" in h                      # 就绪后会把提示换掉
             # 动画版也要守一遍：占位符不能漏、目标地址要在页面里
@@ -9135,7 +10205,8 @@ def _run_zip(tmp: Path) -> bool:
 
     old_cfg, old_sb = runs_mod.CONFIG, app_state.SANDBOX
     # runs_dir 是 workspace 派生出来的属性，没有独立的字段 —— 换 workspace 就换了它
-    runs_mod.CONFIG = replace(CONFIG, workspace=box)
+    runs_mod.CONFIG = replace(CONFIG, workspace=box,
+                              runs_dir_override=box / "runs")
     app_state.SANDBOX = Sandbox(read_dirs=(out,), write_dirs=(out,))
     try:
         resp = runs_mod.download_run_zip(run.name)
@@ -9770,7 +10841,7 @@ def _sanity_gate() -> bool:
     cross = sanity.check(base)
     assert any(c["name"] == "交叉核对" and c["status"] == "warn" for c in cross["checks"]), cross
 
-    from app.loop_common import _sanity_block
+    from app.executor import _sanity_block
     assert _sanity_block({"checks": [
         {"status": "ok", "name": "a", "detail": "x"},
         {"status": "warn", "name": "b", "detail": "y"}]}) == "- [warn] b：y"
@@ -11883,7 +12954,13 @@ def _orchestrator_cases() -> None:
                                "分析这批销售数据，找出表现最好和最差的品类，出一份报告",
                                True, "mock")
         made.append(rid)
-        orch_run_agent(session, session.task, CONFIG, REG, SANDBOX)
+        # board.json 现在是 RUN_DEBUG 才写；这条用例专门验调试快照。
+        old_debug = CONFIG.run_debug
+        object.__setattr__(CONFIG, "run_debug", True)
+        try:
+            orch_run_agent(session, session.task, CONFIG, REG, SANDBOX)
+        finally:
+            object.__setattr__(CONFIG, "run_debug", old_debug)
         fin = [e for e in session.history if e.get("type") == "run_finished"]
         case("多机器人：离线端到端正常结束")(lambda: _eq(
             fin[0]["status"] if fin else None, "done"))
@@ -12537,6 +13614,15 @@ def _orchestrator_cases() -> None:
             try:
                 book = tmp / "t.xlsx"
                 book.write_bytes(b"PK\x03\x04" + b"\0" * 4000)   # 够大，但不是数据
+                # 新规则会校验真 xlsx 结构：这里换成真实工作簿，8 行数据必须通过。
+                from openpyxl import Workbook
+
+                wb = Workbook()
+                ws = wb.active
+                ws.append(["品类", "销量"])
+                for i in range(8):
+                    ws.append([f"A{i}", i + 1])
+                wb.save(book)
 
                 class _SB:
                     def real(self, v):
@@ -12769,6 +13855,1541 @@ def _progress_guard_contract() -> bool:
             fh.write("written")
         assert (out / "result.txt").read_text(encoding="utf-8") == "written"
     return True
+
+
+def _stats_full_totals() -> bool:
+    """aggregate(top=3) 的合计/占比仍按全量 12 组算。"""
+    from app.tools.stats import _aggregate
+
+    tmp = Path(tempfile.mkdtemp(prefix="laser_stats_full_"))
+    try:
+        data, out = tmp / "data", tmp / "output"
+        data.mkdir()
+        out.mkdir()
+        rows = ["组,数值"] + [f"g{i},{i}" for i in range(1, 13)]
+        (data / "groups.csv").write_text("\n".join(rows) + "\n", encoding="utf-8")
+        sb = Sandbox([data], [out], tmp / "runs")
+        c = ToolContext(sandbox=sb, artifacts_dir=out, cfg=CONFIG)
+        r = _aggregate(c, "data/groups.csv", ["组"], "数值", agg="sum", top=3)
+        if not r.ok:
+            return False
+        d = r.data or {}
+        total = float(d.get("total_value") or 0)
+        share = float(d.get("top3_share") or 0)
+        return bool(
+            d.get("group_count") == 12
+            and total == 78.0
+            and abs(share - 33.0 / 78.0 * 100) < 0.01
+            and len(d.get("table") or []) == 3
+        )
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _charts_negative_and_sorted() -> bool:
+    """负数柱状/折线能画；折线按 X 排序；饼图负数报 BAD_ARGS。"""
+    from app.tools.chart import _make_chart
+
+    tmp = Path(tempfile.mkdtemp(prefix="laser_chart_neg_"))
+    try:
+        data, out = tmp / "data", tmp / "output"
+        data.mkdir()
+        out.mkdir()
+        # 类目名要短：SVG 里超过几字会被 _clip 截成「2024-01…」，就验不了顺序。
+        (data / "trend.csv").write_text(
+            "月份,数值\n03-01,3\n01-01,-1\n02-01,2\n",
+            encoding="utf-8")
+        sb = Sandbox([data], [out], tmp / "runs")
+        c = ToolContext(sandbox=sb, artifacts_dir=out, cfg=CONFIG)
+        bar = _make_chart(c, "data/trend.csv", chart_type="bar", x="月份", y="数值")
+        line = _make_chart(c, "data/trend.csv", chart_type="line", x="月份", y="数值")
+        pie = _make_chart(c, "data/trend.csv", chart_type="pie", x="月份", y="数值")
+        if not (bar.ok and line.ok):
+            return False
+        if pie.ok or pie.error_code != "BAD_ARGS":
+            return False
+        svg_path = out / "images" / str(line.data.get("artifact") or "")
+        if not svg_path.is_file():
+            return False
+        svg = svg_path.read_text(encoding="utf-8")
+        pos = [svg.find(x) for x in ("01-01", "02-01", "03-01")]
+        return bool(all(p >= 0 for p in pos) and pos == sorted(pos))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _ppt_template_and_overflow() -> bool:
+    """Blank/用户模板没有标题占位符时仍画出标题；长 bullet 进设计检查。"""
+    from pptx import Presentation
+
+    from app.tools.pptx_render import _build, _design_checks, _text_units, _theme
+
+    ok = abs(_text_units("中" * 10) - 10.0) < 0.01
+    ok = ok and abs(_text_units("a" * 10) - 5.6) < 0.01
+    tmp = Path(tempfile.mkdtemp(prefix="laser_ppt_tpl_"))
+    try:
+        tpl = tmp / "tpl.pptx"
+        Presentation().save(str(tpl))
+        prs = Presentation(str(tpl))
+        deck = {"slides": [
+            {"layout": "blank", "title": "模板标题", "bullets": ["正文一"]},
+        ]}
+        _build(prs, deck, _theme(None), True)
+        out_file = tmp / "out.pptx"
+        prs.save(str(out_file))
+        texts = [shape.text for slide in Presentation(str(out_file)).slides
+                 for shape in slide.shapes
+                 if getattr(shape, "has_text_frame", False)]
+        if not any("模板标题" in t for t in texts):
+            return False
+        if not any("正文一" in t for t in texts):
+            return False
+
+        # 长中文 bullet：内容页应触发“超过约 60 字”的设计提示
+        prs2 = Presentation()
+        long_deck = {"slides": [
+            {"layout": "content", "title": "长文", "bullets": ["字" * 80]},
+        ]}
+        _build(prs2, long_deck, _theme(None), False)
+        checks = list((_design_checks(prs2, long_deck, _theme(None)) or {})
+                      .get("checks") or [])
+        return bool(ok and any("60 字" in x or "溢出" in x for x in checks))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _prompt_ppt_hint() -> bool:
+    """PPT 字段表只在 PPT 任务里追加，普通数据任务不背。"""
+    from app.planner import PPT_FIELD_HINT
+    from app.skills import build_registry
+
+    tmp = Path(tempfile.mkdtemp(prefix="laser_prompt_ppt_"))
+    try:
+        data, out = tmp / "data", tmp / "output"
+        data.mkdir()
+        out.mkdir()
+        sb = Sandbox([data], [out], tmp / "runs")
+        c = ToolContext(sandbox=sb, artifacts_dir=out, cfg=CONFIG)
+        from app.planner import Planner
+
+        p = Planner(CONFIG, build_registry(CONFIG), c)
+        generic = p.system_prompt_for("分析数据并生成网页报告")
+        ppt = p.system_prompt_for("把 data/sales.csv 做成 PPT")
+        return bool(
+            PPT_FIELD_HINT in ppt
+            and PPT_FIELD_HINT not in generic
+            and "kpis:" in ppt
+        )
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _planner_ppt_autowire() -> bool:
+    """前面有 aggregate 时，create_pptx 自动接上 tables。"""
+    from app.planner import Planner
+    from app.skills import build_registry
+
+    tmp = Path(tempfile.mkdtemp(prefix="laser_ppt_wire_"))
+    try:
+        data, out = tmp / "data", tmp / "output"
+        data.mkdir()
+        out.mkdir()
+        sb = Sandbox([data], [out], tmp / "runs")
+        c = ToolContext(sandbox=sb, artifacts_dir=out, cfg=CONFIG)
+        p = Planner(CONFIG, build_registry(CONFIG), c)
+        steps = [
+            Step(id="a1", tool="aggregate",
+                 args={"source": "data/x.csv", "group_by": ["品类"],
+                       "metric": "销量"}),
+            Step(id="p1", tool="create_pptx", args={"title": "销量分析"}),
+        ]
+        p._auto_wire_deliverables(steps)
+        return bool(
+            steps[1].args.get("tables") == ["a1"]
+            and "自动引用聚合结果" in steps[1].note
+        )
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _replan_drop_failed_refs() -> bool:
+    """重规划不能继续引用失败步骤：source/from_step 移除、禁并行。"""
+    from app.planner import Planner
+    from app.skills import build_registry
+
+    # 用完整注册表：create_pptx 属于隐藏核心技能，只带 travel 的 REG 里没有，
+    # 步骤会在工具名校验那步被整条丢掉，测不到引用清理。
+    full = build_registry(CONFIG)
+
+    class _Stub:
+        registry = full
+        visible_tool_names = lambda self: set(self.registry.names())
+        _prepare_replan_steps = Planner._prepare_replan_steps
+
+    done = [Step(id="s1", tool="read_table", args={"path": "data/x.csv"})]
+    failed = Step(id="s2", tool="aggregate", args={"source": "s1"})
+    raw = [
+        {"id": "s3", "tool": "render_report",
+         "args": {"conclusion_from": "s2"}},
+        {"id": "s4", "tool": "export_document",
+         "args": {"from_step": ["s1", "s2"]}},
+        {"id": "s5", "tool": "create_pptx",
+         "args": {"from_step": "s1,s2", "title": "x"}},
+    ]
+    out = Planner.prepare_extra_steps(_Stub(), raw, done, failed)
+    if len(out) != 3:
+        return False
+    if "conclusion_from" in out[0].args or out[0].parallel is not False:
+        return False
+    if out[1].args.get("from_step") != ["s1"]:
+        return False
+    if out[2].args.get("from_step") != "s1":
+        return False
+    return all("s2" not in s.depends_on and s.parallel is False and "s2" in s.note
+               for s in out)
+
+
+def _read_offset_overflow() -> bool:
+    """offset 超过文件总行数返回空文本，而不是把最后一行再吐一遍。"""
+    from app.tools.fs import _read_text
+
+    tmp = Path(tempfile.mkdtemp(prefix="laser_read_off_"))
+    try:
+        data, out = tmp / "data", tmp / "output"
+        data.mkdir()
+        out.mkdir()
+        (data / "short.txt").write_text("一\n二\n三\n", encoding="utf-8")
+        sb = Sandbox([data], [out], tmp / "runs")
+        c = ToolContext(sandbox=sb, artifacts_dir=out, cfg=CONFIG)
+        r = _read_text(c, "data/short.txt", offset=99)
+        return bool(r.ok and (r.data or {}).get("returned_lines") == 0
+                    and (r.data or {}).get("text") == "")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _evict_skip_current() -> bool:
+    """_evict(skip=...) 必须保住刚读/刚建的那段，否则内存和磁盘会出现两份。"""
+    tmp = Path(tempfile.mkdtemp(prefix="laser_evict_skip_"))
+    try:
+        st = ConversationStore(tmp / "ev", keep=1)
+        keep = st.create()
+        other = st.create()
+        other.add(Turn(task="别的会话", reply="答"))
+        st._items = {keep.id: keep, other.id: other}
+        st._evict(skip=keep.id)
+        return bool(keep.id in st._items and other.id not in st._items)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _sched_partial_update() -> bool:
+    """只改时间时，days/enabled/accept 不能被 normalize 重置。"""
+    import app.config as cfgmod
+    from app import scheduler
+
+    tmp = Path(tempfile.mkdtemp(prefix="laser_sched_partial_"))
+    old_cfg = cfgmod.CONFIG
+    try:
+        cfgmod.CONFIG = replace(CONFIG, workspace=tmp / "sched_box")
+        first = scheduler.upsert({
+            "id": "s-part", "task": "汇总昨天的数据", "time": "08:30",
+            "days": [1, 3], "enabled": True, "accept": "artifact",
+        })
+        got = scheduler.upsert({"id": first["id"], "time": "09:15"})
+        bad_days = scheduler.normalize({
+            "task": "t", "time": "08:00", "days": object(),
+        })
+        strict_bad = False
+        try:
+            scheduler.upsert({"id": first["id"], "task": "t",
+                              "time": "08:00", "days": ["1,2"]})
+        except ValueError:
+            strict_bad = True
+        if not strict_bad:
+            return False
+        # 报错后原任务必须原样还在
+        kept = next((x for x in scheduler.load() if x["id"] == first["id"]), None)
+        if not kept or kept.get("days") != [1, 3]:
+            return False
+        return bool(
+            got.get("days") == [1, 3]
+            and got.get("enabled") is True
+            and got.get("accept") == "artifact"
+            and got.get("time") == "09:15"
+            and bad_days is not None
+            and bad_days.get("days") == []
+        )
+    finally:
+        cfgmod.CONFIG = old_cfg
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _hidden_skill_remove_guard() -> bool:
+    """hidden + by_default 的内置核心技能拒绝卸载，目录不能被移走。"""
+    from app.skills import remove_skill
+
+    tmp = Path(tempfile.mkdtemp(prefix="laser_hidden_rm_"))
+    try:
+        root = tmp / "skills"
+        d = root / "core"
+        (d / "tools").mkdir(parents=True)
+        (d / "skill.json").write_text(json.dumps({
+            "id": "core", "name": "核心", "hidden": True, "by_default": True,
+        }), encoding="utf-8")
+        (d / "prompt.md").write_text("## 规则\n", encoding="utf-8")
+        (d / "tools" / "tool.py").write_text("TOOLS = []\n", encoding="utf-8")
+        cfg = replace(CONFIG, skills_root=root)
+        blocked = False
+        try:
+            remove_skill(cfg, "core")
+        except SkillError:
+            blocked = True
+        return bool(blocked and d.is_dir())
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _arg_alias_layer() -> bool:
+    """registry 的别名层：只在不误伤真实字段时替换。"""
+    from types import SimpleNamespace
+
+    from app.registry import _apply_arg_aliases
+
+    def fake(fields: set[str]):
+        return SimpleNamespace(args_model=SimpleNamespace(model_fields=dict.fromkeys(fields)))
+
+    path = fake({"path"}).args_model
+    path_tool = SimpleNamespace(args_model=path)
+    got1 = _apply_arg_aliases(path_tool, {"filename": "x.pptx"})
+    got2 = _apply_arg_aliases(path_tool, {"file": "data/a.csv"})
+    out_tool = SimpleNamespace(args_model=fake({"output"}).args_model)
+    got3 = _apply_arg_aliases(out_tool, {"output": "keep.pptx"})
+    src_tool = SimpleNamespace(args_model=fake({"source"}).args_model)
+    got4 = _apply_arg_aliases(src_tool, {"from_step": "s1"})
+    from_tool = SimpleNamespace(args_model=fake({"from_step"}).args_model)
+    got5 = _apply_arg_aliases(from_tool, {"source": "s1"})
+    return bool(
+        got1 == {"path": "x.pptx"}
+        and got2 == {"path": "data/a.csv"}
+        and got3 == {"output": "keep.pptx"}
+        and got4 == {"source": "s1"}
+        and got5 == {"from_step": "s1"}
+    )
+
+
+def _e2e_fake_pptx() -> bool:
+    """假规划器直接给 create_pptx：跑完整 run_agent，产物必须是 .pptx 且有正文。"""
+    from dataclasses import replace
+
+    from app.config import BASE_DIR, CONFIG, RESOURCE_DIR
+    from app.executor_loop import run_agent
+    from app.planner import Planner
+    from app.sandbox import Sandbox
+    from app.schemas import Plan, Step
+    from app.skills import build_registry
+
+    tmp = Path(tempfile.mkdtemp(prefix="laser_e2e_pptx_"))
+    try:
+        data, out = tmp / "data", tmp / "output"
+        data.mkdir()
+        out.mkdir()
+        cfg = replace(CONFIG, mock=True, workspace=tmp / "ws",
+                      read_dirs=[data], write_dirs=[out])
+        sb = Sandbox([data], [out], cfg.runs_dir,
+                     own_roots=(BASE_DIR, RESOURCE_DIR))
+        reg = build_registry(cfg)
+        session = QuietSession("e2e-pptx-" + time.strftime("%H%M%S"),
+                               _NullLoop(), "做一份带要点的 PPT", True, "mock")
+        orig = Planner.make_plan
+
+        def _fake_plan(self, task, *a, **k):
+            return Plan(goal=task, steps=[Step(
+                id="p1", tool="create_pptx",
+                args={"title": "端到端测试",
+                      "content": "# 结论\n- 要点一\n- 要点二"},
+            )])
+
+        Planner.make_plan = _fake_plan
+        try:
+            run_agent(session, session.task, cfg, reg, sb)
+        finally:
+            Planner.make_plan = orig
+        fin = [e for e in session.history if e.get("type") == "run_finished"]
+        if not fin or fin[0].get("status") != "done":
+            return False
+        paths = [a.get("path") for a in (fin[0].get("artifacts") or [])
+                 if str(a.get("path") or "").lower().endswith(".pptx")]
+        if not paths:
+            return False
+        target = sb.real(paths[0])
+        if not target.is_file():
+            return False
+        from pptx import Presentation
+
+        prs = Presentation(str(target))
+        texts = [shape.text for slide in prs.slides for shape in slide.shapes
+                 if getattr(shape, "has_text_frame", False)]
+        return any("要点一" in t for t in texts)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _atomic_retention_deadcode() -> bool:
+    """原子写失败不留 tmp；retention 只压有 meta 的旧 run；空目录有 24h 门槛。"""
+    import os
+    from types import SimpleNamespace
+
+    from app import retention
+    from app.atomic import atomic_write_text
+
+    tmp = Path(tempfile.mkdtemp(prefix="laser_atomic_ret_"))
+    try:
+        # ① 成功写：内容正确且不留临时文件
+        target = tmp / "meta.json"
+        atomic_write_text(target, '{"ok": true}')
+        if target.read_text(encoding="utf-8") != '{"ok": true}':
+            return False
+        if list(tmp.glob(".*.tmp")):
+            return False
+
+        # ② 替换失败（目标是目录）：异常往外抛，tmp 必须被清掉
+        blocked = tmp / "blocked"
+        blocked.mkdir()
+        raised = False
+        try:
+            atomic_write_text(blocked, "x")
+        except OSError:
+            raised = True
+        if not raised or not blocked.is_dir() or list(tmp.glob(".*.tmp")):
+            return False
+
+        # ③ retention：超期 user run 只压重文件；没有 meta 的目录不动
+        runs = tmp / "ws" / "runs"
+        runs.mkdir(parents=True)
+        old = runs / "20200101-000000-aa11"
+        old.mkdir()
+        (old / "meta.json").write_text("{}", encoding="utf-8")
+        for name in retention.HEAVY_RUN_FILES:
+            (old / name).write_text("x", encoding="utf-8")
+        no_meta = runs / "20200102-000000-bb22"
+        no_meta.mkdir()
+        (no_meta / "trace.jsonl").write_text("x", encoding="utf-8")
+        fresh_name = time.strftime("%Y%m%d") + "-120000-cc33"
+        fresh = runs / fresh_name
+        fresh.mkdir()
+        (fresh / "meta.json").write_text("{}", encoding="utf-8")
+        (fresh / "trace.jsonl").write_text("x", encoding="utf-8")
+
+        cfg = SimpleNamespace(runs_dir=runs, run_keep_days=30, run_keep_count=100)
+        stats = retention.prune_runs(cfg, apply=True, delete_internal=False)
+        if stats.get("user_compacted") != 1:
+            return False
+        if not (old / "meta.json").is_file():
+            return False
+        if any((old / n).exists() for n in retention.HEAVY_RUN_FILES):
+            return False
+        if not (no_meta / "trace.jsonl").is_file():
+            return False
+        if not (fresh / "trace.jsonl").is_file():
+            return False
+
+        # ④ 空目录：刚建的不删，超过 24h 的才删
+        out = tmp / "ws" / "output"
+        out.mkdir(parents=True)
+        stale = out / "stale"
+        stale.mkdir()
+        now_epoch = time.time() - 3 * 86400
+        os.utime(stale, (now_epoch, now_epoch))
+        (out / "fresh").mkdir()
+        got = retention.prune_empty_output_dirs(
+            SimpleNamespace(write_dir=out, empty_dir_keep_hours=24), apply=True)
+        if got.get("dirs_removed") != 1 or stale.exists() or not (out / "fresh").is_dir():
+            return False
+
+        # ⑤ Step 7 删掉的死代码不能又冒出来，模块仍能正常导入；
+        # ⑥ Step 3.1：API 的 run_agent 必须还是 executor_loop 那个实现（别漂回旧文件）。
+        import app.api.runs as runs_api
+        import app.ppt.qa as qa
+        import app.tools.pptx_render as pr
+        from app.executor_loop import run_agent as prod_agent
+
+        return bool(not hasattr(pr, "_clean_text_lines")
+                    and not hasattr(pr, "_pages_from_text")
+                    and not hasattr(qa, "audit_rendered")
+                    and callable(pr._build) and callable(pr._design_checks)
+                    and runs_api.run_agent is prod_agent)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _subagent_deliverable_contract() -> bool:
+    """子智能体要成品时工具清单含交付工具；只回文字判 SUB_NO_DELIVERABLE。"""
+    from types import SimpleNamespace
+
+    from app.skills import build_registry
+    from app.subagent import _has_final, _needs_deliverable, run_sub_task
+
+    tmp = Path(tempfile.mkdtemp(prefix="laser_sub_deliver_"))
+    try:
+        data, out = tmp / "data", tmp / "output"
+        data.mkdir()
+        out.mkdir()
+        sb = Sandbox([data], [out], tmp / "runs")
+        c = ToolContext(sandbox=sb, artifacts_dir=out, cfg=CONFIG)
+        reg = build_registry(CONFIG)
+
+        class _LLM:
+            def __init__(self):
+                self.names: list[str] = []
+
+            def chat_tools(self, messages, tools, timeout=None):
+                self.names = [str((t or {}).get("function", {}).get("name") or "")
+                              for t in (tools or [])]
+                return SimpleNamespace(tool_calls=[], content="我已经分析完了")
+
+        llm = _LLM()
+        r = run_sub_task("做一份 PPT", "", c, reg, llm, CONFIG, agent="sub-test")
+        return bool(
+            r.ok is False and r.error_code == "SUB_NO_DELIVERABLE"
+            and "create_pptx" in llm.names
+            and "render_report" in llm.names
+            and _needs_deliverable("做一份 PPT")
+            and not _needs_deliverable("算一下平均")
+            and not _has_final([])
+            and _has_final(["output/docs/pptx/a.pptx"])
+        )
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _asr_rate_limit() -> bool:
+    """同一来源 1 秒内第二次转写必须 429；1 分钟后/窗口清空后恢复。"""
+    from app.api import voice as voice_api
+
+    orig = voice_api._asr_source
+    voice_api._ASR_HITS.clear()
+    voice_api._asr_source = lambda request: "selftest-source"
+    try:
+        first, _ = voice_api._asr_rate_check(None)
+        second, retry = voice_api._asr_rate_check(None)
+        return bool(first and not second and retry >= 1)
+    finally:
+        voice_api._asr_source = orig
+        voice_api._ASR_HITS.clear()
+
+
+def _model_provider_toggle() -> bool:
+    """provider 停用后保留 Key/模型，但不再参与选择；当前 active 自动切走。"""
+    import tempfile
+
+    import app.config as cfgmod
+    from app import models
+
+    tmp = Path(tempfile.mkdtemp(prefix="laser_provider_toggle_"))
+    old_env = cfgmod.ENV_PATH
+    try:
+        env = tmp / ".env"
+        env.write_text("OPENAI_API_KEY=sk-a\nOPENAI_BASE_URL=https://a/v1\nMODEL=a\n",
+                       encoding="utf-8")
+        cfgmod.ENV_PATH = env
+        cfg = replace(CONFIG, env_path=env, api_key="sk-a", base_url="https://a/v1",
+                      model="a")
+        path = models._cfg_path(cfg)
+        path.write_text(json.dumps({
+            "version": 2, "active": "m1",
+            "items": [
+                {"id": "m1", "name": "A", "model": "a",
+                 "base_url": "https://a/v1", "api_key": "sk-a",
+                 "provider_id": "p1", "provider_name": "P1",
+                 "provider_order": 0, "enabled": True,
+                 "provider_enabled": True},
+                {"id": "m2", "name": "B", "model": "b",
+                 "base_url": "https://b/v1", "api_key": "sk-b",
+                 "provider_id": "p2", "provider_name": "P2",
+                 "provider_order": 1, "enabled": True,
+                 "provider_enabled": True},
+            ],
+        }, ensure_ascii=False), encoding="utf-8")
+        d = models.toggle_provider(cfg, "p1", False)
+        p1 = next(x for x in d["providers"] if x["id"] == "p1")
+        if p1["enabled"] is not False or d["active"] != "m2":
+            return False
+        raw = models.load(cfg)
+        if next(x for x in raw["items"] if x["id"] == "m1")["api_key"] != "sk-a":
+            return False
+        d2 = models.toggle_provider(cfg, "p1", True)
+        p1b = next(x for x in d2["providers"] if x["id"] == "p1")
+        return bool(p1b["enabled"] is True
+                    and any(x["id"] == "m1" and x["enabled"] for x in d2["items"]))
+    finally:
+        cfgmod.ENV_PATH = old_env
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _ppt_auto_design_and_merge() -> bool:
+    """天坛应选 culture/editorial；显式 slides + content 时 content 不被丢。"""
+    from types import SimpleNamespace
+
+    from app.ppt.content import build_deck
+    from app.ppt.util import pick_scenario
+    from app.tools.pptx import _auto_design, _prepare_design
+
+    if pick_scenario("介绍北京的天坛公园") != "culture":
+        return False
+    local, od = _auto_design("介绍北京的天坛公园")
+    if local != "editorial" or od not in (
+            "warm-editorial", "editorial", "publication", "storytelling",
+            "elegant", "vintage", "premium", "refined"):
+        return False
+    notes: list[str] = []
+    raw, uri = _prepare_design("default", "介绍北京的天坛公园", "", notes)
+    if raw != "editorial" or not notes:
+        return False
+
+    fake = SimpleNamespace(step_results={})
+    deck, notes2 = build_deck(
+        fake, title="天坛公园",
+        spec={"slides": [
+            {"layout": "cover", "title": "天坛公园"},
+            {"layout": "cards", "title": "主要建筑", "items": [
+                {"title": "祈年殿", "desc": "三重檐圆形大殿"},
+            ]},
+        ]},
+        content="# 历史沿革\n- 始建于明永乐十八年\n- 明清两代皇帝祭天场所\n"
+                "# 参观信息\n- 建议从南门进入\n- 联票可参观祈年殿",
+    )
+    if "显式 slides 之外补充了 content 正文页" not in "；".join(notes2):
+        return False
+    titles = {str(s.get("title") or "") for s in deck["slides"]}
+    return bool(deck.get("title") == "天坛公园"
+                and "历史沿革" in titles and "参观信息" in titles)
+
+
+def _ppt_design_default_and_variety() -> bool:
+    """PPT 默认走 OpenDesign；没连接/读不到才回退内置；内置主题要有配色变体。"""
+    from app.design_systems import design_variant
+    from app.tools import pptx as px
+
+    fake = {k: f"od://design-systems/{k}/DESIGN.md"
+            for k in ("editorial", "warm-editorial", "paper",
+                      "agentic", "minimal", "clean")}
+    orig_index = px._od_index
+    try:
+        # ① 没有 OpenDesign：必须退回内置，且 URI 为空（不能塞不存在的资源）
+        px._od_index = lambda: {}
+        notes: list[str] = []
+        raw, uri = px._prepare_design("", "介绍北京的天坛公园", "", notes)
+        if raw != "editorial" or uri:
+            return False
+        if not any("OpenDesign 未连接" in n for n in notes):
+            return False
+        notes = []
+        raw2, uri2 = px._prepare_design("default", "新品发布会", "", notes)
+        if raw2 != "dark-tech" or uri2:
+            return False
+
+        # ② 有 OpenDesign：默认取它的设计系统，本地只做排版兜底
+        px._od_index = lambda: dict(fake)
+        notes = []
+        raw3, uri3 = px._prepare_design("", "介绍北京的天坛公园", "", notes)
+        if raw3 != "editorial" or not uri3.startswith("od://design-systems/"):
+            return False
+        if not any("默认使用 OpenDesign" in n for n in notes):
+            return False
+        # 显式点内置系统时不被强行改成 OpenDesign
+        if px._prepare_design("business-clean", "经营复盘", "", []) != (
+                "business-clean", ""):
+            return False
+    finally:
+        px._od_index = orig_index
+
+    # ③ 内置系统按内容指纹轮换配色，同一内容稳定
+    accents = {design_variant("editorial", s)[0].get("accent")
+               for s in ("A", "天坛一", "天坛二", "展览", "品牌", "城市")}
+    if len([a for a in accents if a]) < 2:
+        return False
+    return design_variant("editorial", "A") == design_variant("editorial", "A")
+
+
+def _ppt_detail_layouts() -> bool:
+    """详细内容不丢条数；历史/格局/参观按关系选时间线/分层/流程版式。"""
+    from app.ppt.content import build_deck
+
+    deck, _ = build_deck(None, title="天坛公园", content="""
+# 历史沿革
+- 始建于明永乐十八年（1420 年），明清皇帝祭天祈谷的场所
+- 嘉靖九年（1530 年）改分祀，增建圜丘坛
+- 乾隆年间重修祈年殿，形成今日格局
+- 1918 年辟为公园，1988 年列入全国重点文物保护单位
+- 1998 年列入世界文化遗产名录
+
+# 建筑格局
+- 整体北圆南方，寓意天圆地方
+- 祈年殿：三重檐圆形大殿，蓝瓦金顶
+- 皇穹宇与回音壁：圆形围墙，声学反射
+- 圜丘坛：三层汉白玉圆台，中心天心石
+- 丹陛桥：长约 360 米，连接祭天与祈谷区域
+
+# 参观建议
+- 南门进入，按圜丘坛—回音壁—祈年殿顺序游览
+- 旺季提前预约，联票更划算
+- 清晨与傍晚光线柔和，适合拍摄古建细节
+- 建议预留 3-4 小时，穿舒适鞋
+""")
+    layouts = {str(s.get("layout") or "") for s in deck["slides"]}
+    if not {"timeline", "architecture", "process"} <= layouts:
+        return False
+
+    # 同一章节 12 条要点：续页承载，不能静默丢
+    many = "# 详细事实\n" + "\n".join(f"- 第 {i} 条具体事实与数字 {i}%" for i in range(1, 13))
+    deck2, _ = build_deck(None, title="详细", content=many)
+    pages = [s for s in deck2["slides"]
+             if str(s.get("layout")) in ("content", "cards")]
+    kept = sum(len(s.get("bullets") or []) for s in pages)
+    return bool(len(pages) >= 2 and kept >= 12)
+
+
+def _ppt_code_relations() -> bool:
+    """代码不进普通正文；技术任务走独立 code 页；矩阵/金句按关系版式。"""
+    from types import SimpleNamespace
+    from app.ppt.content import build_deck
+
+    code = """# 调用方式
+- 先初始化客户端
+```python
+client = OpenAI(api_key="sk-...")
+resp = client.chat.completions.create(model="gpt-4o")
+```
+- 失败后指数退避重试
+"""
+    plain, _ = build_deck(SimpleNamespace(task="介绍 GPT 模型", step_results={}),
+                          title="GPT", content=code)
+    plain_text = " ".join(str(s.get("code") or "") + " ".join(
+        str(x) for x in (s.get("bullets") or [])) for s in plain["slides"])
+    if "client = OpenAI" in plain_text or "```" in plain_text:
+        return False
+
+    tech, _ = build_deck(SimpleNamespace(task="API 技术分享，包含代码", step_results={}),
+                         title="API", content=code)
+    if not any(str(s.get("layout")) == "code" for s in tech["slides"]):
+        return False
+
+    deck, _ = build_deck(None, title="T", content=(
+        "# 优先级矩阵\n- 先做：直营扩店\n- 重点投：海外通道\n"
+        "- 顺手做：包装升级\n- 暂缓：自建物流\n"
+        "# 一句话观点\n- 预算优先给高回报低投入的项目\n"))
+    layouts = {str(s.get("layout")) for s in deck["slides"]}
+    return bool("matrix" in layouts and "quote" in layouts)
+
+
+def _ppt_layout_audit() -> bool:
+    """几何体检要能抓到溢出，修复要能把 6 条要点拆成两页。"""
+    from pptx import Presentation
+    from pptx.util import Inches, Pt
+    from app.ppt.layout_audit import audit_presentation, repair_pages
+
+    prs = Presentation()
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    box = slide.shapes.add_textbox(Inches(0.5), Inches(1), Inches(2), Inches(0.5))
+    tf = box.text_frame
+    tf.paragraphs[0].text = "很长的文字" * 20
+    tf.paragraphs[0].font.size = Pt(18)
+    issues = audit_presentation(prs).get("issues") or []
+    if not any(x.get("kind") == "overflow" for x in issues):
+        return False
+    deck = {"slides": [
+        {"layout": "content", "title": "溢出页",
+         "bullets": [f"第 {i} 条具体事实与数字 {i}%" for i in range(6)]},
+    ]}
+    fixed, notes = repair_pages(deck, [{"page": 1, "kind": "overflow"}])
+    pages = fixed["slides"]
+    if not (len(pages) == 2 and notes and pages[0]["bullets"]):
+        return False
+    fixed2, _ = repair_pages({"slides": [
+        {"layout": "timeline", "title": "历史", "items": ["2020 A"]},
+        {"layout": "kpi", "title": "数据", "kpis": ["大幅降低"]},
+    ]}, [{"page": 1, "kind": "overflow"}, {"page": 2, "kind": "overflow"}])
+    return bool(len(fixed2["slides"]) == 2)
+
+
+def _ppt_expand_agent() -> bool:
+    """二次扩写：先大纲再逐页正文，模型返回 slides 时要被采用。"""
+    from types import SimpleNamespace
+    from app.tools.pptx import _expand_with_model
+
+    class _LLM:
+        def __init__(self):
+            self.calls = 0
+
+        def chat_json(self, system, user, **kw):
+            self.calls += 1
+            if "关系大纲" in system:
+                return {"outline": [
+                    {"title": "为什么要讲 GPT", "role": "content",
+                     "relation": "开场", "points": ["规模", "能力"]},
+                    {"title": "能力与限制", "role": "comparison",
+                     "relation": "展开", "points": ["对比"]},
+                ]}
+            return {"slides": [
+                {"layout": "content", "title": "为什么值得关注",
+                 "bullets": ["参数规模达到百亿级", "支持多轮对话与工具调用",
+                             "推理成本逐年下降"]},
+                {"layout": "comparison", "title": "能力与限制",
+                 "columns": [{"title": "优势", "items": ["通用性强"]},
+                             {"title": "限制", "items": ["幻觉仍需校验"]}]},
+            ]}
+
+    llm = _LLM()
+    ctx = SimpleNamespace(llm=llm, step_results={}, task="详细介绍 GPT")
+    spec, notes = _expand_with_model(ctx, title="GPT", task="详细介绍 GPT",
+                                     source="GPT 是通用大模型；支持多轮对话。")
+    return bool(spec and len(spec["slides"]) == 2 and llm.calls == 2
+                and any("二次扩写" in n for n in notes))
+
+
+def _ppt_image_chart() -> bool:
+    """图片版 chart/case 不能只剩标题。"""
+    from app.ppt.html_deck import _slide_html
+
+    theme = {"bg": "#FFFFFF", "ink": "#111111", "muted": "#666666",
+             "accent": "#C96442", "accent2": "#30302E", "surface": "#FFFFFF",
+             "line": "#DDDDDD", "cover_bg": "#30302E", "cover_ink": "#FFFFFF",
+             "display_font": "SimSun", "font": "Microsoft YaHei"}
+    html = _slide_html({"layout": "chart", "title": "趋势",
+                        "chart": {"categories": ["A", "B"],
+                                  "series": [{"name": "销量", "values": [1, 2]}]}},
+                       theme, 1, 2, "Demo")
+    if "A" not in html or "1" not in html or "销量" in html:
+        return False
+    html2 = _slide_html({"layout": "case", "title": "案例",
+                         "items": [{"title": "客户", "desc": "增长 30%"}]},
+                        theme, 1, 2, "Demo")
+    return "客户" in html2 and "增长" in html2
+
+
+def _ppt_code_page_qa() -> bool:
+    """code 页含 URL/value/s2 不应被判执行元数据。"""
+    from types import SimpleNamespace
+
+    from app.ppt.content import build_deck
+    from app.ppt.qa import audit_deck
+
+    deck, _ = build_deck(SimpleNamespace(task="技术分享，包含代码"),
+                         title="技术分享", content="""
+# 调用方式
+```python
+url = "https://api.example.com"
+value = compute()
+s2 = load("a")
+```
+""")
+    code_pages = [s for s in deck["slides"] if str(s.get("layout")) == "code"]
+    if not code_pages:
+        return False
+    errors, _ = audit_deck(deck)
+    return not errors and "url =" in str(code_pages[0].get("code") or "")
+
+
+def _ppt_layout_repair() -> bool:
+    """空 timeline / 缺 columns 的 comparison / 非数字 KPI 要自动降级，不再 BAD_CONTENT。"""
+    from app.ppt.content import build_deck
+    from app.ppt.qa import audit_deck
+
+    spec = {"slides": [
+        {"layout": "cover", "title": "MiniMax 公司介绍", "subtitle": "多模态"},
+        {"layout": "timeline", "title": "发展历程", "bullets": [
+            "2021 年成立", "2022 年发布 abab", "2024 年海螺 AI 上线"]},
+        {"layout": "comparison", "title": "行业对比", "bullets": [
+            "OpenAI：闭源 API", "MiniMax：开源与闭源并行",
+            "国内厂商：价格战", "MiniMax：多模态差异化"]},
+        {"layout": "kpi", "title": "核心数据", "kpis": [
+            "大幅降低", "权重开放"]},
+        {"layout": "closing", "title": "总结", "insight": "多模态与产品化。"},
+    ]}
+    deck, _ = build_deck(None, title="MiniMax", spec=spec)
+    pages = [s for s in deck["slides"] if isinstance(s, dict)]
+    timeline = [s for s in pages if str(s.get("layout")) == "timeline"]
+    if timeline and not timeline[0].get("items"):
+        return False
+    if any(str(s.get("layout")) == "comparison"
+           and not (s.get("columns") or (s.get("left") and s.get("right")))
+           for s in pages):
+        return False
+    if any(str(s.get("layout")) == "kpi" for s in pages):
+        return False
+    errors, _ = audit_deck(deck)
+    return not errors
+
+
+def _ppt_thin_spec_expand() -> bool:
+    """显式 slides 偏薄且有素材时，二次扩写真的补页，而不是原样交付。"""
+    import tempfile
+
+    from app.config import BASE_DIR, CONFIG, RESOURCE_DIR
+    from app.registry import ToolContext
+    from app.sandbox import Sandbox
+    from app.schemas import ToolResult
+    from app.tools.pptx import _create_pptx
+
+    class _LLM:
+        calls = 0
+
+        def chat_json(self, system, user, **kw):
+            _LLM.calls += 1
+            if "关系大纲" in system:
+                return {"outline": [{"title": f"第{i}页", "role": "content",
+                                     "relation": "承接", "points": ["事实"]}
+                                    for i in range(1, 9)]}
+            return {"slides": [{
+                "layout": "content",
+                "title": f"DeepSeek 事实 {i}",
+                "bullets": [f"事实 {i}-1：2024 年发布 V2，推理成本下降",
+                            f"事实 {i}-2：MoE 架构参数规模扩大",
+                            f"事实 {i}-3：开源权重允许社区复现"],
+            } for i in range(1, 9)]}
+
+    tmp = Path(tempfile.mkdtemp(prefix="laser_thin_expand_"))
+    data, out = tmp / "data", tmp / "output"
+    data.mkdir()
+    out.mkdir()
+    try:
+        sb = Sandbox([data], [out], tmp / "runs",
+                     own_roots=(BASE_DIR, RESOURCE_DIR))
+        ctx = ToolContext(sandbox=sb, artifacts_dir=out, cfg=CONFIG,
+                          confirm=lambda req: True,
+                          task="做一个介绍 DeepSeek 模型的 PPT", llm=_LLM())
+        ctx.step_results = {"s5": ToolResult(ok=True, data={
+            "text": "DeepSeek 是 AI 研究公司。" * 40,
+            "path": "output/docs/text/deepseek_intro.md",
+        })}
+        slides = [
+            {"layout": "cover", "title": "DeepSeek 模型介绍", "subtitle": "国产模型"},
+            {"layout": "cards", "title": "DeepSeek 是什么", "items": [
+                {"title": "AI 研究公司", "desc": "通用人工智能"},
+                {"title": "深度求索", "desc": "杭州公司"},
+                {"title": "开源模型", "desc": "多代模型"}]},
+            {"layout": "timeline", "title": "发展历程", "items": [
+                {"time": "2023", "title": "V1", "desc": "初代"},
+                {"time": "2024", "title": "V2", "desc": "MoE"},
+                {"time": "2025", "title": "R1", "desc": "推理"}]},
+            {"layout": "cards", "title": "应用价值", "items": [
+                {"title": "企业", "desc": "低成本"},
+                {"title": "学术", "desc": "复现"},
+                {"title": "开发者", "desc": "生态"}]},
+            {"layout": "closing", "title": "总结", "insight": "开源与低成本。"},
+        ]
+        r = _create_pptx(ctx, title="DeepSeek 模型介绍", slides=slides,
+                         from_step="s5", filename="thin.pptx")
+        return bool(r.ok and int((r.data or {}).get("slides") or 0) >= 10
+                    and _LLM.calls == 2
+                    and any("二次扩写" in n for n in r.notes))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _ppt_dict_repr_guard() -> bool:
+    """字典字面量不能拆进标题；cards 不因“领先/能力”被误判成流程/架构。"""
+    from app.ppt.content import build_deck
+    from app.ppt.qa import audit_deck
+    from app.ppt.schema import split_item_text
+
+    if split_item_text(
+            "{'title': 'AI 研究公司', 'desc': '专注于构建世界领先的通用人工智能'}"
+    ) != ("AI 研究公司", "专注于构建世界领先的通用人工智能"):
+        return False
+
+    spec = {"slides": [
+        {"layout": "cover", "title": "DeepSeek 模型介绍"},
+        {"layout": "cards", "title": "DeepSeek 是什么", "items": [
+            {"title": "AI 研究公司", "desc": "专注于构建世界领先的通用人工智能"},
+            {"title": "深度求索", "desc": "杭州深度求索人工智能基础技术研究有限公司"},
+            {"title": "开源模型", "desc": "以开源方式发布多代大语言模型"},
+        ]},
+        {"layout": "cards", "title": "应用价值", "items": [
+            {"title": "企业应用", "desc": "低成本接入大模型能力"},
+            {"title": "学术研究", "desc": "开源权重便于复现研究"},
+            {"title": "开发者生态", "desc": "社区驱动快速迭代"},
+        ]},
+        {"layout": "closing", "title": "总结与展望", "insight": "开源推动普惠。"},
+    ]}
+    deck, _ = build_deck(None, title="DeepSeek 模型介绍", spec=spec)
+    if deck.get("title") != "DeepSeek 模型介绍":
+        return False
+    pages = [s for s in deck["slides"] if str(s.get("title") or "").startswith(
+        ("DeepSeek 是", "应用价值"))]
+    if len(pages) != 2 or any(str(p.get("layout")) != "cards" for p in pages):
+        return False
+    for page in pages:
+        for item in page.get("items") or []:
+            if "{'title'" in str(item.get("title") or "") or "'desc'" in str(
+                    item.get("desc") or ""):
+                return False
+    text = " ".join(
+        str(s.get("title") or "") + " " + " ".join(
+            f"{x.get('title') or ''} {x.get('desc') or ''}"
+            if isinstance(x, dict) else str(x)
+            for x in (s.get("items") or s.get("bullets") or [])
+        )
+        for s in deck["slides"]
+    )
+    if "{'title'" in text or "'desc'" in text:
+        return False
+
+    bad = {"slides": [
+        {"layout": "cover", "title": "封面"},
+        {"layout": "content", "title": "坏页",
+         "bullets": ["{'title': 'A', 'desc': 'B'}"]},
+    ]}
+    errors, _ = audit_deck(bad)
+    return bool(any("对象字面量" in e for e in errors))
+
+
+def _ppt_editable_cover_rotation() -> bool:
+    """默认可编辑；显式图片版才截图；封面构图相邻两次必须不同。"""
+    import os
+    from types import SimpleNamespace
+
+    from app.tools.pptx import _use_image
+    from app.tools.pptx_render import pick_cover_variant
+
+    deck = {"slides": [{"layout": "content"} for _ in range(8)]}
+    ctx = SimpleNamespace(cfg=SimpleNamespace(mock=False),
+                          task="做一个介绍 DeepSeek 的 PPT")
+    if _use_image(ctx, deck, "", "auto"):
+        return False
+    ctx.task = "生成图片版，不用可编辑"
+    if not _use_image(ctx, deck, "", "auto"):
+        return False
+    ctx.task = "不要图片版，要可编辑"
+    if _use_image(ctx, deck, "", "auto"):
+        return False
+    ctx.task = "做成图片版，不要可编辑"
+    if not _use_image(ctx, deck, "", "auto"):
+        return False
+    if not _use_image(ctx, deck, "", "image"):
+        return False
+    if _use_image(ctx, deck, "", "editable"):
+        return False
+
+    if pick_cover_variant(seed="x", requested="split") != "split":
+        return False
+    old = os.environ.pop("LASER_COVER_VARIANT", None)
+    try:
+        a = pick_cover_variant(seed="x", style="editorial")
+        b = pick_cover_variant(seed="x", style="editorial")
+    finally:
+        if old is not None:
+            os.environ["LASER_COVER_VARIANT"] = old
+    return a != b
+
+
+def _ppt_opendesign_source_marker() -> bool:
+    """自动选 OpenDesign 后，design_source 不能误报 internal。"""
+    import tempfile
+
+    from app.config import BASE_DIR, CONFIG, RESOURCE_DIR
+    from app.registry import ToolContext
+    from app.sandbox import Sandbox
+    from app.tools import pptx as px
+
+    tmp = Path(tempfile.mkdtemp(prefix="laser_od_source_"))
+    data, out = tmp / "data", tmp / "output"
+    data.mkdir()
+    out.mkdir()
+    fake = {"claude": "od://design-systems/claude/DESIGN.md",
+            "agentic": "od://design-systems/agentic/DESIGN.md",
+            "linear-app": "od://design-systems/linear-app/DESIGN.md"}
+
+    def fake_profile(uri: str):
+        return (
+            {"accent": "#C96442", "bg": "#F5F4ED", "cover_style": "editorial"},
+            {"uri": uri,
+             "layout": {"density": "dense", "max_bullets": 6,
+                        "section_pages": True, "cover_style": "editorial"}},
+        )
+
+    old_index, old_profile = px._od_index, px.opendesign_profile
+    try:
+        px._od_index = lambda: dict(fake)
+        px.opendesign_profile = fake_profile
+        sb = Sandbox([data], [out], tmp / "runs",
+                     own_roots=(BASE_DIR, RESOURCE_DIR))
+        ctx = ToolContext(sandbox=sb, artifacts_dir=out, cfg=CONFIG,
+                          task="做一个介绍 DeepSeek 模型的 PPT",
+                          confirm=lambda req: True)
+        r = px._create_pptx(
+            ctx, title="DeepSeek 模型介绍",
+            slides=[
+                {"layout": "cover", "title": "DeepSeek 模型介绍"},
+                {"layout": "cards", "title": "DeepSeek 是什么", "items": [
+                    {"title": "AI 研究公司", "desc": "通用人工智能"},
+                    {"title": "深度求索", "desc": "杭州公司"},
+                    {"title": "开源模型", "desc": "多代大模型"},
+                ]},
+                {"layout": "closing", "title": "总结", "insight": "开源与低成本。"},
+            ],
+            filename="od_source.pptx")
+        data0 = r.data or {}
+        r2 = px._create_pptx(
+            ctx, title="Explicit 风格", design_system="business-clean",
+            slides=[
+                {"layout": "cover", "title": "Explicit 风格"},
+                {"layout": "cards", "title": "要点", "items": [
+                    {"title": "A", "desc": "B"},
+                    {"title": "C", "desc": "D"},
+                ]},
+                {"layout": "closing", "title": "总结", "insight": "结论。"},
+            ], filename="explicit.pptx")
+        data2 = r2.data or {}
+        return bool(
+            r.ok
+            and data0.get("design_source") == "opendesign"
+            and str(data0.get("opendesign_uri") or "").startswith(
+                "od://design-systems/")
+            and not data0.get("render_mode") == "image"
+            and r2.ok
+            and data2.get("design_source") == "internal"
+            and str((data2.get("design_system") or {}).get("id")
+                    or (data2.get("design_system") or {}).get("name") or "")
+            .startswith("business")
+        )
+    finally:
+        px._od_index, px.opendesign_profile = old_index, old_profile
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+
+def _net_soft_failure() -> bool:
+    """403/429 不应把任务判死：能回退搜索摘要就回退，并把降级写进 warnings。"""
+    import tempfile
+    from pathlib import Path
+
+    from app.tools.web import _degraded_result, _fetch_url
+    import selftest as st
+
+    c = st.ctx(Path(tempfile.mkdtemp()))
+    c.network_allowed = True
+    url = "https://baike.baidu.com/item/阶跃星辰"
+    c.web_notes = [f"[bing-rss] 阶跃星辰\n{url}\n百度百科：阶跃星辰是一家多模态大模型公司"]
+    r = _fetch_url(c, url, max_chars=500)
+    data = r.data or {}
+    if not r.ok or data.get("mode") != "snippet" or data.get("degraded") is not True:
+        return False
+    if r.needs_replan is not False or r.replan_reason:
+        return False
+    if "多模态" not in str(data.get("text") or ""):
+        return False
+    if not any("原页" in w for w in (r.warnings or [])):
+        return False
+    r2 = _degraded_result("https://example.com/x", "HTTP 403")
+    d2 = r2.data or {}
+    return bool(r2.ok and d2.get("mode") == "unavailable"
+                and d2.get("unavailable") is True
+                and any("不要重试" in w for w in (r2.warnings or [])))
+
+
+def _net_browsing_pipeline() -> bool:
+    """搜索 RSS、正文抽取、站点适配、批量占位符参数都要稳。"""
+    import tempfile
+    import urllib.error
+    from pathlib import Path
+
+    from app.tools.web import (
+        _cache_get, _cache_put, _content_text, _decode_body, _is_placeholder_url,
+        _parse_bing_rss, _retryable_net_error, _site_adapter, _fetch_urls,
+        html_to_text, _norm_url,
+    )
+    import selftest as st
+
+    rss = ('<?xml version="1.0"?><rss><channel><item><title>DeepSeek</title>'
+           '<link>https://example.com/a</link>'
+           '<description>&lt;b&gt;hello&lt;/b&gt;</description></item>'
+           '</channel></rss>')
+    if _parse_bing_rss(rss, 3) != [{
+            "title": "DeepSeek", "url": "https://example.com/a",
+            "snippet": "hello"}]:
+        return False
+    html = ("<html><nav>MENU</nav><main><h1>标题</h1><p>正文内容</p></main>"
+            "<footer>FOOT</footer></html>")
+    text = html_to_text(html)
+    if "MENU" in text or "FOOT" in text or "正文内容" not in text or "# 标题" not in text:
+        return False
+    if "#" not in text:
+        return False
+    gh = _site_adapter("https://github.com/foo/bar/blob/main/README.md")
+    wiki = _site_adapter("https://zh.wikipedia.org/wiki/阶跃星辰")
+    if not gh or gh.get("kind") != "github-raw" or not gh["url"].startswith(
+            "https://raw.githubusercontent.com/"):
+        return False
+    if not wiki or wiki.get("kind") != "wikipedia-api":
+        return False
+    if _content_text('{"a": 1}', "application/json")[1] != "json":
+        return False
+    if _content_text("plain text", "text/plain")[1] != "text":
+        return False
+    import gzip
+
+    payload = b"hello" * 100
+    if _decode_body(gzip.compress(payload), "gzip", 10) != payload[:10]:
+        return False
+    if not _retryable_net_error(urllib.error.HTTPError(
+            "https://x/", 500, "err", {}, None)):
+        return False
+    if _retryable_net_error(urllib.error.HTTPError(
+            "https://x/", 403, "err", {}, None)):
+        return False
+    if _norm_url("https://a/x/") != _norm_url("https://a/x"):
+        return False
+    if _norm_url("https://a:8080/x") == _norm_url("https://a/x"):
+        return False
+    _cache_put("|test-key", ("u", "c", "t"))
+    if _cache_get("|test-key") != ("u", "c", "t"):
+        return False
+
+    c = st.ctx(Path(tempfile.mkdtemp()))
+    c.network_allowed = True
+    r = _fetch_urls(c, ["{{s3.结果}}"], max_chars=500)
+    if r.ok or r.error_code != "BAD_ARGS" or not r.data:
+        return False
+    rows = r.data.get("results") or []
+    if not rows or rows[0].get("error_code") != "BAD_ARGS":
+        return False
+    return _is_placeholder_url("{{s3.x}}")
+
+
+def _net_unicode_url() -> bool:
+    """中文路径/查询要转成 ASCII，否则 http.client 请求行直接 UnicodeEncodeError。"""
+    import urllib.request
+    from app.tools.web import _ascii_url
+
+    u = _ascii_url("https://zh.wikipedia.org/wiki/阶跃星辰?q=中文")
+    if "%E9%98%B6" not in u or "%E4%B8%AD%E6%96%87" not in u:
+        return False
+    if "阶跃星辰" in u or "q=中文" in u:
+        return False
+    urllib.request.Request(u)
+    if _ascii_url("http://[2601:1c0:4401:2f0::1]:8080/x") != (
+            "http://[2601:1c0:4401:2f0::1]:8080/x"):
+        return False
+    if "user:pass@" not in _ascii_url("https://user:pass@example.com:8443/a"):
+        return False
+    return True
+
+
+def _net_placeholder_guard() -> bool:
+    """`{{s3...}}` 不是 URL；百度百科 403 要给出站点级提示。"""
+    import urllib.error
+    from app.tools.web import _explain_net_error, _is_placeholder_url
+
+    if not _is_placeholder_url("{{s3.结果中的另一权威页URL（如新闻/模型介绍）}}"):
+        return False
+    if _is_placeholder_url("https://baike.baidu.com/item/阶跃星辰"):
+        return False
+    err = urllib.error.HTTPError(
+        "https://baike.baidu.com/item/x", 403, "Forbidden", {}, None)
+    msg = _explain_net_error(err, "https://baike.baidu.com/item/x")
+    return "百度百科" in msg and "WAF" in msg
+
+
+def _net_fake_ip_proxy() -> bool:
+    """代理 fake-IP（198.18.0.0/15）可放行；本机/内网守卫仍然有效。"""
+    import ipaddress
+    import socket as _socket
+    from app.tools import web
+
+    if web._classify(ipaddress.ip_address("198.18.0.135")) != "fake":
+        return False
+    if web._classify(ipaddress.ip_address("127.0.0.1")) != "hard":
+        return False
+    if web._classify(ipaddress.ip_address("10.1.2.3")) != "private":
+        return False
+
+    fake = [( _socket.AF_INET, _socket.SOCK_STREAM, 6, "",
+              ("198.18.0.135", 0)) ]
+    orig = web.socket.getaddrinfo
+    web.socket.getaddrinfo = lambda *a, **k: fake
+    try:
+        blocked = False
+        try:
+            web._check_public_url("https://www.bing.com/search?q=x")
+        except web._NetBlocked as e:
+            blocked = "NET_ALLOW_PROXY" in str(e)
+        if not blocked:
+            return False
+        web._check_public_url("https://www.bing.com/search?q=x", allow_fake_ip=True)
+    finally:
+        web.socket.getaddrinfo = orig
+    return True
+
+
+def _audit_fix_guards() -> bool:
+    """复核发现并修掉的边界：占位句、假完整 deck、dump 绕过、别名版式、缺表、版本。"""
+    import os
+    from types import SimpleNamespace
+
+    from app.ppt.content import DeckContentError, build_deck
+    from app.ppt.qa import audit_deck
+    from app.ppt.schema import clean_lines
+    from app.schemas import ToolResult
+    from app.tools.report import _render_report
+    from app import retention
+
+    tmp = Path(tempfile.mkdtemp(prefix="laser_audit_guards_"))
+    try:
+        # 2.6：只有章节标题不能再伪造“（正文为空，请补充具体事实）”
+        raised = False
+        try:
+            build_deck(None, title="T", content="# 只有章节")
+        except DeckContentError as e:
+            raised = e.code == "NEED_SYNTHESIS"
+        if not raised:
+            return False
+
+        # 2.4：只有封面 + 结论不算完整 deck
+        raised = False
+        try:
+            build_deck(None, spec={"slides": [
+                {"layout": "cover", "title": "封面", "subtitle": "副标题"},
+                {"layout": "conclusion", "title": "结论",
+                 "statement": "一句话", "actions": ["动作"]},
+            ]})
+        except DeckContentError as e:
+            raised = e.code == "EMPTY_SOURCE"
+        if not raised:
+            return False
+
+        # 2.12：dump + aggregate 也不能把旧稿原表行当正文
+        dump = "## 第 1 页\n华东 ｜ 120\n华南 ｜ 90\n"
+        agg = ToolResult(ok=True, data={
+            "group_by": ["品类"], "metric": "销量", "agg": "sum",
+            "table": [{"品类": "A", "value": 1}],
+            "group_count": 1, "total_value": 1,
+        })
+        fake = SimpleNamespace(step_results={
+            "s1": ToolResult(ok=True, data={"text": dump}),
+            "s2": agg,
+        })
+        raised = False
+        try:
+            build_deck(fake, title="T", from_step="s1,s2")
+        except DeckContentError as e:
+            raised = e.code == "NEED_SYNTHESIS"
+        if not raised:
+            return False
+
+        # 2.2：clean_lines 取 dict 字段，不再 str(dict)
+        lines = clean_lines([{"title": "Alpha", "desc": "Beta"}])
+        if lines != ["Alpha"]:
+            return False
+
+        # Step0：只有 read_table 范围、没有聚合/正文 → NEED_SYNTHESIS
+        read = ToolResult(ok=True, data={
+            "shape": [10, 3], "columns": ["a", "b", "c"],
+            "head": [{"a": 1}],
+        })
+        fake_read = SimpleNamespace(step_results={"s1": read})
+        raised = False
+        try:
+            build_deck(fake_read, title="T", tables=["s1"])
+        except DeckContentError as e:
+            raised = e.code == "NEED_SYNTHESIS"
+        if not raised:
+            return False
+
+        # 2.5：trend 别名 + 空 series 必须被 QA 拦
+        deck = {"slides": [
+            {"layout": "cover", "title": "封面"},
+            {"layout": "trend", "title": "趋势",
+             "chart": {"categories": ["A"], "series": []}},
+        ]}
+        errors, _ = audit_deck(deck)
+        if not any("图表" in e for e in errors):
+            return False
+
+        # 3.11：缺表要有可读 warning，而不是静默成功
+        data, out = tmp / "data", tmp / "output"
+        data.mkdir()
+        out.mkdir()
+        from app.registry import ToolContext
+        from app.sandbox import Sandbox
+
+        sb = Sandbox([data], [out], tmp / "runs")
+        ctx = ToolContext(sandbox=sb, artifacts_dir=out, cfg=CONFIG)
+        res = _render_report(ctx, title="复核报告", summary="结论摘要", tables=["missing"])
+        if not res.ok or not any("找不到数据表" in w for w in res.warnings):
+            return False
+
+        # 2.9/retention：文件名时间新、mtime 旧的新版本不能被删
+        ws = tmp / "ws"
+        deck_dir = ws / "ppt_versions" / "deck"
+        deck_dir.mkdir(parents=True)
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        fresh = deck_dir / f"{stamp}_new.pptx"
+        fresh.write_text("x", encoding="utf-8")
+        old_mtime = time.time() - 60 * 86400
+        os.utime(fresh, (old_mtime, old_mtime))
+        stale = deck_dir / "20200101-000000_old.pptx"
+        stale.write_text("x", encoding="utf-8")
+        retention.prune_ppt_versions(
+            SimpleNamespace(workspace=ws, ppt_versions_keep=1,
+                            ppt_versions_days=30), apply=True)
+        if not fresh.is_file() or stale.exists():
+            return False
+
+        # 4.6：allow_render=False 时 preview_html 不能触发 LibreOffice
+        from docx import Document
+
+        from app import libreoffice
+        from app.preview import preview_html
+
+        docx = tmp / "a.docx"
+        Document().save(str(docx))
+        called = {"n": 0}
+        # 断言“不启动转换”，而不是“不调用入口”：allow_render=False 允许
+        # 读已有页图缓存。把真正会起 LibreOffice/PDFium 的底层函数全部打桩。
+        _prims = ("to_pdf", "_kit_convert", "_soffice_convert", "_render_pdf")
+        _orig = {n: getattr(libreoffice, n) for n in _prims}
+
+        def _boom(*a, **k):
+            called["n"] += 1
+            raise AssertionError("远程预览不应启动转换")
+
+        for _n in _prims:
+            setattr(libreoffice, _n, _boom)
+        try:
+            page = preview_html(docx, "output/a.docx", allow_render=False)
+        finally:
+            for _n, _fn in _orig.items():
+                setattr(libreoffice, _n, _fn)
+        if not page or called["n"] != 0:
+            return False
+
+        # 1.4：远程 run_command 直接失败关闭
+        ctx_remote = ToolContext(sandbox=sb, artifacts_dir=out, cfg=CONFIG,
+                                 remote=True, allow_write=True)
+        from app.tools.shell import _run_command
+
+        shell = _run_command(ctx_remote, "echo hi")
+        if shell.ok or shell.error_code != "REMOTE_SHELL_DISABLED":
+            return False
+
+        # 1.2：绝对路径也要拒绝 Windows 保留名
+        raised = False
+        try:
+            from app.output_layout import OutputNameError, output_path
+
+            output_path(ctx, str(out / "CON.pptx"), suffix=".pptx", claim=True)
+        except OutputNameError:
+            raised = True
+        if not raised:
+            return False
+
+        # 6.12：SVG 用白名单重建，script/onload/href 都不留
+        from app.tools.report import _chart_block
+
+        evil = tmp / "evil.svg"
+        evil.write_text(
+            '<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)">'
+            '<script>alert(1)</script>'
+            '<a href="javascript:alert(1)"><rect width="10" height="10"/></a>'
+            '</svg>', encoding="utf-8")
+        block = _chart_block(evil)
+        if "<script" in block.lower() or "onload" in block.lower() \
+                or "href" in block.lower() or "<rect" not in block.lower():
+            return False
+
+        # 7.x：工具执行元数据（质量分/error_code/notes）不能进 PPT 正文
+        deck2, _ = build_deck(None, title="复核", content=(
+            "# 结论\n"
+            "- 内容/设计检查 92 分\n"
+            "- error_code: NET_ERROR\n"
+            "- notes: 搜索失败\n"
+            "- 华东贡献 42%，是主要增长来源\n"))
+        text2 = " ".join(
+            str(x) for s in deck2["slides"] for x in (
+                [s.get("title")] + list(s.get("bullets") or [])
+            )
+        )
+        if "设计检查" in text2 or "NET_ERROR" in text2 or "notes:" in text2:
+            return False
+        if "华东贡献 42%" not in text2:
+            return False
+        return True
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _remote_hardening_privacy() -> bool:
+    """远程脱敏与转码门禁：settings/remote-safe 不带本机网关/路径，媒体端点要同一道门。"""
+    from types import SimpleNamespace
+
+    from fastapi import HTTPException
+
+    from app.api import media as api_media
+    from app.api import settings as api_settings
+
+    d = api_settings._redacted_public(api_settings.CONFIG.public())
+    for key in ("env_path", "base_url", "sub_base_url", "read_dir", "read_dirs",
+                "write_dir", "write_dirs", "default_paths", "skills_root",
+                "message", "local_ai_home", "voice_service"):
+        if key in d:
+            return False
+    if not d.get("remote"):
+        return False
+    models = api_settings._redacted_models()
+    for item in (models.get("providers") or []) + (models.get("items") or []):
+        if isinstance(item, dict) and any(
+                k in item for k in ("base_url", "api_key", "key", "env_path")):
+            return False
+
+    orig_ok = api_media.desktop_ok
+    orig_active = api_media.LEASE.active
+    api_media.desktop_ok = lambda request: False
+    api_media.LEASE.active = lambda: False
+    try:
+        try:
+            api_media.media_transcode_status("nope", SimpleNamespace())
+        except HTTPException as e:
+            status = e.status_code
+        else:
+            status = 0
+        try:
+            api_media.media_output("nope", SimpleNamespace())
+        except HTTPException as e:
+            status2 = e.status_code
+        else:
+            status2 = 0
+    finally:
+        api_media.desktop_ok = orig_ok
+        api_media.LEASE.active = orig_active
+    return status == 403 and status2 == 403
+
+
+def _health_status_privacy() -> bool:
+    """/api/health 给探活；远程身份读 /api/status 时不能拿到本机路径/网关。"""
+    from fastapi.testclient import TestClient
+
+    from app import server as srv
+
+    c = TestClient(srv.app)
+    h = c.get("/api/health")
+    if h.status_code != 200 or not (h.json() or {}).get("ok"):
+        return False
+    if "read_dirs" in (h.json() or {}) or "base_url" in (h.json() or {}):
+        return False
+    desktop = c.get("/api/status")
+    if desktop.status_code != 200 or "read_dirs" not in (desktop.json() or {}):
+        return False
+    orig = srv.api_remote.desktop_authorized
+    srv.api_remote.desktop_authorized = lambda request: False
+    try:
+        remote = c.get("/api/status").json() or {}
+    finally:
+        srv.api_remote.desktop_authorized = orig
+    return bool(remote.get("ready") is not None
+                and "read_dirs" not in remote and "base_url" not in remote
+                and "skills_root" not in remote and "skills" in remote)
 
 
 if __name__ == "__main__":

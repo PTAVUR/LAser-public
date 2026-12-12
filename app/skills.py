@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 import shutil
 import sys
 import threading
@@ -137,6 +138,9 @@ class Skill:
     credit: dict = field(default_factory=dict)
     order: int = 100
     by_default: bool = True
+    # 内置核心技能：工具照常注册，但不出现在技能面板/加号菜单。
+    # 与“停用”不同 —— hidden 技能默认强制启用，避免用户保存其它技能时把它关掉。
+    hidden: bool = False
     need: str = ""          # 外部依赖名（见 _NEED_CHECKS），空表示没有
     # 按**模块**的外置依赖：{"convert": "flyingmouse"}。
     # 为什么需要这个：一个技能里可能只有一部分能力靠外部程序，另一部分是自带的。
@@ -150,6 +154,12 @@ class Skill:
     # 运行时状态
     enabled: bool = True
     enabled_subs: set[str] = field(default_factory=set)
+    # 已勾选、但工具模块因外部依赖/加载失败而没注册的子项。它们的 prompt
+    # 不能再进规划器，否则模型会照着规则调用一个不在工具清单里的工具。
+    unavailable_subs: set[str] = field(default_factory=set)
+    # 这一轮实际加载的模块（按启用的子项裁过）。build_registry 必须用它，
+    # 不能直接用 `modules`，否则停用子项后旧工具仍会被注册。
+    active_modules: list[str] = field(default_factory=list)
     available: bool = True
     reason: str = ""
     tools: list[str] = field(default_factory=list)
@@ -169,6 +179,7 @@ class Skill:
             "credit": dict(self.credit or {}),
             "enabled": self.enabled,
             "available": self.available,
+            "hidden": self.hidden,
             "reason": self.reason,
             "path": str(self.path) if self.path else "",
             # 界面据此决定：显示不显示那个展开箭头、点开后列哪几项
@@ -178,6 +189,9 @@ class Skill:
                     "name": x["name"],
                     "summary": x.get("summary", ""),
                     "enabled": bool(self.enabled and x["id"] in self.enabled_subs),
+                    # 勾了但这次加载不到（缺外部程序/模块坏了）：界面能标灰，
+                    # 规划器也会把它的规则排除掉。
+                    "unavailable": x["id"] in self.unavailable_subs,
                     # 有独立目录的才能单独卸载；skill.json 里声明的工具模块没有目录，
                     # 界面上就不给它那个按钮 —— 点了也只能报错，不如不显示。
                     "removable": bool(x.get("path")),
@@ -188,6 +202,8 @@ class Skill:
 
 
 _MODULES: dict[tuple[str, str], Any] = {}
+# 模块文件指纹：改了代码/重新安装后必须重新加载，否则进程里一直用旧工具。
+_MODULE_STAMP: dict[tuple[str, str], tuple[int, int]] = {}
 _LOCK = threading.Lock()
 
 
@@ -202,33 +218,53 @@ def seed_default_skills(cfg) -> list[str]:
     自己加课、卸载，这些都得有可写目录。`_MEIPASS` 是只读临时目录、退出即删，
     从那里读等于"改不了、留不住"。
 
-    目标目录已存在就**整块跳过**（哪怕里面只有一个技能）：宁可少更新一次，
-    也不拿内置版本盖掉用户改过的东西。返回释放了哪些技能 id，日志里好说话。
+    首次启动整块释放；已有 `skills/` 时只补**缺失的隐藏核心技能**，
+    不覆盖用户改过的其它内容（隐藏技能不在 UI 里，用户无法自己恢复）。
+    返回释放了哪些技能目录名，日志里好说话。
     """
     import shutil
 
     root = skills_root(cfg)
-    if root.exists():
-        return []
-
     from .config import RESOURCE_DIR        # 延迟导入：config 顶层不依赖 skills
 
-    packed = RESOURCE_DIR / "skills"
+    packed = Path(RESOURCE_DIR) / "skills"
     if not packed.is_dir():
         return []                            # 源码跑、或老包没带技能：照常启动（无技能）
     try:
-        root.parent.mkdir(parents=True, exist_ok=True)
-        root.mkdir(parents=True, exist_ok=True)
         seeded: list[str] = []
+        if not root.exists():
+            root.parent.mkdir(parents=True, exist_ok=True)
+            root.mkdir(parents=True, exist_ok=True)
+            for child in sorted(packed.iterdir()):
+                if not child.is_dir() or child.name.startswith((".", "_", "__")):
+                    continue
+                dest = root / child.name
+                if dest.exists():
+                    continue
+                shutil.copytree(child, dest,
+                                ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".trash"))
+                seeded.append(child.name)
+            return seeded
+
+        # 已有技能目录：不整块覆盖，只补缺失的内置隐藏技能（如 PPT）。
         for child in sorted(packed.iterdir()):
             if not child.is_dir() or child.name.startswith((".", "_", "__")):
                 continue
             dest = root / child.name
             if dest.exists():
                 continue
-            shutil.copytree(child, dest,
-                            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".trash"))
-            seeded.append(child.name)
+            try:
+                data = _read_manifest(child)
+            except Exception:  # noqa: BLE001  坏 manifest 不拖垮启动
+                continue
+            if not _flag(data.get("hidden", data.get("internal", False))):
+                continue
+            try:
+                shutil.copytree(child, dest,
+                                ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".trash"))
+                seeded.append(child.name)
+            except OSError:
+                continue
         return seeded
     except OSError as e:
         # 程序放在只读目录（Program Files）时释放失败：不阻塞启动，界面里会显示"没有技能"
@@ -247,6 +283,13 @@ def _read_manifest(path: Path) -> dict:
     if not isinstance(data, dict):
         raise ValueError("skill.json 必须是一个对象")
     return data
+
+
+def _flag(value: Any) -> bool:
+    """skill.json 的布尔字段：接受 true/false，也接受 "1"/"true" 这类字符串。"""
+    if isinstance(value, bool):
+        return value
+    return str(value or "").strip().lower() in ("1", "true", "yes", "on")
 
 
 def _load_subdirs(path: Path) -> list[dict]:
@@ -292,6 +335,7 @@ def _load_subdirs(path: Path) -> list[dict]:
             "prompt": prompt,
             "path": child,
             "requires": [str(x) for x in (meta.get("requires") or [])],
+            "tools": [str(x) for x in (meta.get("tools") or []) if str(x).strip()],
         })
     return out
 
@@ -311,6 +355,7 @@ def _parse_subskills(raw, modules: list[str]) -> list[dict]:
     seen: set[str] = set()
     if isinstance(raw, list):
         for item in raw:
+            tools: list[str] = []
             if isinstance(item, str):
                 sid, name, summary, module, needs = item.strip(), "", "", item.strip(), []
             elif isinstance(item, dict) and str(item.get("id") or "").strip():
@@ -319,6 +364,9 @@ def _parse_subskills(raw, modules: list[str]) -> list[dict]:
                 summary = str(item.get("summary") or "").strip()
                 module = str(item.get("module") or sid).strip()
                 needs = [str(x) for x in (item.get("requires") or []) if str(x).strip()]
+                # 可选元数据：这块能力正常会注册哪些工具。模块因缺外部程序没加载时，
+                # activate() 用它明确告诉模型"不要调 convert_file"。
+                tools = [str(x) for x in (item.get("tools") or []) if str(x).strip()]
             else:
                 continue
             if not sid or sid in seen:
@@ -326,10 +374,10 @@ def _parse_subskills(raw, modules: list[str]) -> list[dict]:
             seen.add(sid)
             out.append({"id": sid, "name": name or sid, "summary": summary,
                         "module": module or sid, "prompt": "", "path": None,
-                        "requires": needs})
+                        "requires": needs, "tools": tools})
     if not out:
         out = [{"id": m, "name": m, "summary": "", "module": m, "prompt": "",
-                "path": None, "requires": []} for m in modules]
+                "path": None, "requires": [], "tools": []} for m in modules]
     return out
 
 
@@ -360,7 +408,8 @@ def _mk_skill(path: Path) -> Skill:
         hint=str(data.get("hint") or ""),
         examples=[str(x) for x in (data.get("examples") or []) if str(x).strip()],
         order=order,
-        by_default=bool(data.get("default", True)),
+        by_default=_flag(data.get("default", True)),
+        hidden=_flag(data.get("hidden", data.get("internal", False))),
         credit=data.get("credit") if isinstance(data.get("credit"), dict) else {},
     )
     if not skill.modules:
@@ -393,12 +442,21 @@ def discover(cfg) -> list[Skill]:
     if not root.is_dir():
         return []
     out: list[Skill] = []
+    seen: dict[str, Path] = {}
     for child in sorted(root.iterdir()):
         if not child.is_dir() or child.name.startswith((".", "_")):
             continue
         if not (child / MANIFEST).is_file():
             continue
-        out.append(_mk_skill(child))
+        skill = _mk_skill(child)
+        # 两个目录写同一个 id：先出现的保留，后面的标成不可用。
+        # 否则注册表/界面/启停列表会出现两条同 id 记录，互相覆盖。
+        if skill.id in seen:
+            skill.available = False
+            skill.reason = f"技能 id「{skill.id}」与 {seen[skill.id].name} 重复"
+        else:
+            seen[skill.id] = child
+        out.append(skill)
     out.sort(key=lambda s: (s.order, s.id))
     return out
 
@@ -477,7 +535,9 @@ def resolve_enabled(ids: list[str], skills: list[Skill]) -> tuple[list[str], lis
     返回 (最终的启用列表, 被自动带上的 id)。顺序按技能定义顺序，方便稳定落盘。
     """
     want = {str(i).strip() for i in ids if str(i).strip()}
-    by_id = {s.id: s for s in skills}
+    by_id: dict[str, Skill] = {}
+    for s in skills:
+        by_id.setdefault(s.id, s)
     added: list[str] = []
     # 依赖可能不止一层，最多展开 5 轮，防止 skill.json 里写出环
     for _ in range(5):
@@ -497,8 +557,13 @@ def resolve_enabled(ids: list[str], skills: list[Skill]) -> tuple[list[str], lis
 def _import_module(skill_id: str, module: str, path: Path) -> Any:
     """按文件路径加载技能里的工具模块（模块名带技能前缀，避免撞名）。"""
     key = (skill_id, module)
+    try:
+        st = path.stat()
+        stamp = (int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        stamp = (0, 0)
     with _LOCK:
-        if key in _MODULES:
+        if key in _MODULES and _MODULE_STAMP.get(key) == stamp:
             return _MODULES[key]
         name = f"laser_skill_{skill_id}_{module}"
         spec = importlib.util.spec_from_file_location(name, path)
@@ -512,6 +577,7 @@ def _import_module(skill_id: str, module: str, path: Path) -> Any:
             sys.modules.pop(name, None)
             raise
         _MODULES[key] = mod
+        _MODULE_STAMP[key] = stamp
         return mod
 
 
@@ -539,6 +605,13 @@ def activate(cfg, enabled_specs: list[str] | None = None) -> list[Skill]:
     else:
         picked = parse_specs(enabled_specs)
 
+    # 隐藏的核心技能不走 UI 开关：默认配置下强制带上，避免用户保存其它技能时
+    # 把 PPT 这类基础能力顺手关掉。显式传入 enabled_specs 的测试/内部调用不强制。
+    if enabled_specs is None:
+        for s in skills:
+            if s.hidden and s.by_default:
+                picked.setdefault(s.id, None)
+
     resolved, _added = resolve_enabled(sorted(picked), skills)
     # 被依赖带上来的技能：调用方没指定子项，按"全开"处理
     picked = {sid: picked.get(sid) for sid in resolved}
@@ -546,6 +619,10 @@ def activate(cfg, enabled_specs: list[str] | None = None) -> list[Skill]:
     for s in skills:
         s.enabled = s.id in picked
         if not s.enabled:
+            continue
+        # 重复 id 的第二份在 discover 里已标不可用：绝不能再 import 它的模块，
+        # 否则注册表里“第一条技能”实际执行的是第二条目录的代码。
+        if not s.available:
             continue
         subs = _pick_subs(s, picked.get(s.id))
         s.enabled_subs = {x["id"] for x in subs}
@@ -556,48 +633,110 @@ def activate(cfg, enabled_specs: list[str] | None = None) -> list[Skill]:
             continue
         # 有子项就按子项对应的模块加载；没有子项（老技能）就走 s.modules
         modules = [x["module"] for x in subs if x.get("module")] or list(s.modules)
+        tools_root = ((s.path or Path()) / TOOLS_DIR).resolve()
+        clean_modules: list[str] = []
         for mod_name in modules:
-            path = (s.path or Path()) / TOOLS_DIR / f"{mod_name}.py"
-            if not path.is_file():
+            # module 名来自 skill.json，不能带路径分隔符/..：否则可以加载
+            # 技能目录外的 Python 文件。
+            if not re.fullmatch(r"[a-z0-9_-]+", str(mod_name or "")):
+                s.available, s.reason = False, f"模块名不合法：{mod_name!r}"
+                break
+            path = tools_root / f"{mod_name}.py"
+            try:
+                inside = path.resolve().parent == tools_root
+            except OSError:
+                inside = False
+            if not inside or not path.is_file():
                 s.available, s.reason = False, f"缺工具模块：{path.name}"
                 break
+            # 这一块依赖的外部程序/目录不在：跳过模块本身，别把工具名
+            # 写进 s.tools —— 否则规划器会看到一个永远调不通的工具。
+            needs = s.module_needs.get(mod_name)
+            if needs and not _check_need(s, needs, cfg)[0]:
+                continue
             try:
                 mod = _import_module(s.id, mod_name, path)
             except Exception as e:  # noqa: BLE001
                 s.available, s.reason = False, f"模块加载失败：{type(e).__name__}: {e}"
                 break
+            clean_modules.append(mod_name)
             for tool in getattr(mod, "TOOLS", []):
                 if tool.name not in s.tools:
                     s.tools.append(tool.name)
+        s.active_modules = clean_modules
         # 纯提示词技能（没有任何工具，只给模型灌知识）是合法的 —— 教学类就是这样。
         # 只有"声明了模块却一个工具都没导出来"才算坏。
-        if s.available and not s.tools and modules:
+        if s.available and not s.tools and modules and not s.prompt:
             s.available, s.reason = False, "没有导出任何工具（检查 TOOLS 列表）"
         if s.available and not s.tools and not s.prompt:
             s.available, s.reason = False, "既没有工具也没有 prompt.md，这个技能是空的"
-        # 父级规则 + 已启用子项的规则，拼成规划器真正看到的那段
-        parts = [s.prompt] if s.prompt else []
+
+        # 子项被勾选 ≠ 子项可用：模块可能因为缺外部程序（飞鼠/路线）没加载。
+        # 这些子项的 prompt 绝不能进规划器，否则模型会照着规则调用没注册的工具。
+        loaded_subs: list[dict] = []
+        sub_reasons: dict[str, str] = {}
         for x in subs:
+            mod = str(x.get("module") or "")
+            if mod and mod not in clean_modules:
+                needs = s.module_needs.get(mod)
+                reason = _check_need(s, needs, cfg)[1] if needs else "工具模块没有加载"
+                sub_reasons[x["id"]] = reason
+                s.unavailable_subs.add(x["id"])
+                continue
+            if not mod and s.modules and not clean_modules:
+                # 子目录子项没有自己的 module，工具由父技能提供；父模块全没加载时，
+                # 它同样不能进提示词。
+                sub_reasons[x["id"]] = "父技能的工具模块没有加载"
+                s.unavailable_subs.add(x["id"])
+                continue
+            loaded_subs.append(x)
+
+        # 父级规则 + **实际可用**子项的规则，拼成规划器真正看到的那段
+        parts = [s.prompt] if s.prompt else []
+        for x in loaded_subs:
             if x.get("prompt"):
                 parts.append(f"### {x['name']}\n\n{x['prompt']}")
         if len(parts) > 1:
             s.prompt = "\n\n".join(parts)
-        # 子项被裁掉一部分时补一句边界：prompt.md 通常是按"整个技能"写的，
-        # 比如路线技能的规则里还写着"只问路线就用 route_plan"，
-        # 而那个工具这次并没注册 —— 不点明的话模型会照着规则去调一个不存在的工具。
-        if subs and len(subs) < len(s.subskills):
-            names = "、".join(x["name"] for x in subs)
-            s.prompt = (s.prompt.rstrip()
-                        + f"\n\n## 本轮只启用了这些能力\n{names}。同类里的其它能力这次没启用："
-                        + "不要调用工具清单以外的工具，也不要用未启用那部分的规则回答。")
+        # 子项被裁掉（未勾选或模块不可用）时补一句边界：prompt.md 通常是按
+        # "整个技能"写的，比如转换技能的规则里还写着 convert_file，而飞鼠没装时
+        # 那个工具根本没注册 —— 不点明的话模型会照着规则去调不存在的工具。
+        if subs and len(loaded_subs) < len(s.subskills):
+            names = "、".join(x["name"] for x in loaded_subs) or "（无）"
+            note = (s.prompt.rstrip()
+                    + f"\n\n## 本轮只启用了这些能力\n{names}。同类里的其它能力这次没启用："
+                    + "不要调用工具清单以外的工具，也不要用未启用那部分的规则回答。")
+            if s.unavailable_subs:
+                missing: list[str] = []
+                for x in s.subskills:
+                    if x["id"] not in s.unavailable_subs:
+                        continue
+                    reason = sub_reasons.get(x["id"], "")
+                    tools = [str(t) for t in (x.get("tools") or []) if str(t).strip()]
+                    line = f"- {x['name']}"
+                    if reason:
+                        line += f"（{reason}）"
+                    if tools:
+                        line += "：不要调用 " + "、".join(f"`{t}`" for t in tools)
+                    else:
+                        line += "：它宣传的工具这次没有注册，不要调用"
+                    missing.append(line)
+                note += "\n\n### 本轮不可用的子项\n" + "\n".join(missing)
+            s.prompt = note
     return skills
 
 
 def normalize(cfg, specs: list[str]) -> tuple[list[str], list[str]]:
     """校验 spec 并补齐依赖，**不落盘**。返回 (最终 spec 列表, 被自动带上的技能 id)。"""
     skills = discover(cfg)
-    by_id = {s.id: s for s in skills}
+    by_id: dict[str, Skill] = {}
+    for s in skills:
+        by_id.setdefault(s.id, s)
     picked = parse_specs(specs)
+    # 界面看不到隐藏技能，保存时也不会带上它；这里补回去，保证它始终启用。
+    for s in by_id.values():
+        if s.hidden and s.by_default:
+            picked.setdefault(s.id, None)
     unknown = [k for k in picked if k not in by_id]
     if unknown:
         raise SkillError(f"没有这些技能：{', '.join(unknown)}")
@@ -630,11 +769,13 @@ def build_registry(cfg, enabled_ids: list[str] | None = None):
     for s in skills:
         if not (s.enabled and s.available):
             continue
-        for mod_name in s.modules:
+        for mod_name in (s.active_modules or s.modules):
             needs = s.module_needs.get(mod_name)
             if needs and not _check_need(s, needs, cfg)[0]:
                 continue        # 这一块依赖的外部程序不在：跳过它，别拖累同技能的其它模块
             mod = tool_module(s.id, mod_name)
+            if mod is None:
+                continue
             for tool in getattr(mod, "TOOLS", []):
                 reg.register(tool)
     reg.skills = skills
@@ -657,8 +798,8 @@ def build_registry(cfg, enabled_ids: list[str] | None = None):
 
 
 def skill_list(cfg) -> list[dict]:
-    """给界面用的清单：所有技能（含停用与不可用的），外加"开着但工具没加载到"的提示。"""
-    return [s.public() for s in activate(cfg)]
+    """给界面用的清单：可见技能（含停用与不可用）；隐藏的核心技能不返回。"""
+    return [s.public() for s in activate(cfg) if not s.hidden]
 
 
 # ─────────────────────────────────────────────────────────────
@@ -757,6 +898,8 @@ def remove_skill(cfg, sid: str, sub: str = "") -> dict:
     skill = skills.get(str(sid or "").strip())
     if skill is None or skill.path is None:
         raise SkillError(f"没有这个技能：{sid}")
+    if skill.hidden and skill.by_default:
+        raise SkillError(f"「{skill.name}」是内置核心技能，不能卸载")
 
     sub = str(sub or "").strip()
     if sub:
@@ -800,9 +943,15 @@ def remove_skill(cfg, sid: str, sub: str = "") -> dict:
 
     # 名字冲突就加序号：同一门课反复"卸载→还原→卸载"很常见，
     # 用时间戳兜底再加一层 --2 --3，不会互相覆盖。
-    stem = f"{skill.id}" + (f"__{sub}" if sub else "") + f"-{_stamp()}"
+    # skill.id 来自 skill.json，可能带 `..\`：回收站目录名必须 slug 化，
+    # 否则“卸载”会变成把目录移到 skills 根甚至程序目录之外。
+    safe_id = re.sub(r"[^0-9a-zA-Z_-]+", "_", str(skill.id)).strip("_") or "skill"
+    safe_sub = re.sub(r"[^0-9a-zA-Z_-]+", "_", str(sub or "")).strip("_")
+    stem = f"{safe_id}" + (f"__{safe_sub}" if safe_sub else "") + f"-{_stamp()}"
     _trash_root(cfg).mkdir(parents=True, exist_ok=True)
     dest = _trash_root(cfg) / stem
+    if not _safe_inside(_trash_root(cfg), dest):
+        raise SkillError(f"回收站路径不合法：{dest}")
     n = 1
     while dest.exists() or Path(str(dest) + ".json").exists():
         n += 1

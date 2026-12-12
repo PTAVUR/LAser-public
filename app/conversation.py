@@ -807,8 +807,19 @@ class ConversationStore:
         conv.pinned = bool(data.get("pinned"))
         conv.source = str(data.get("source") or "")
         self._items[cid] = conv
-        self._evict()
+        self._evict(skip=cid)
         return conv
+
+    @_locked
+    def protect(self, cid: str) -> None:
+        """把正在跑的会话 pin 住；和 `_evict` 共用 store 锁，避免保护前被淘汰。"""
+        if cid:
+            self.protected.add(str(cid))
+
+    @_locked
+    def unprotect(self, cid: str) -> None:
+        if cid:
+            self.protected.discard(str(cid))
 
     @_locked
     def create(self) -> Conversation:
@@ -822,7 +833,7 @@ class ConversationStore:
         conv = Conversation(id=cid, created_at=_now(), path=self.root / f"{cid}.json")
         self._items[cid] = conv
         conv.save()
-        self._evict()
+        self._evict(skip=cid)
         return conv
 
     @_locked
@@ -889,8 +900,8 @@ class ConversationStore:
         return items[:limit]
 
     @_locked
-    def drop(self, cid: str) -> None:
-        """忘掉这段对话 —— 挪进回收站，不是真删。
+    def drop(self, cid: str) -> bool:
+        """忘掉这段对话 —— 挪进回收站，不是真删。返回是否真的挪走了。
 
         为什么改掉 unlink：删除是**不可逆**的，而用户点那个「×」经常只是想清一下列表。
         挪进 `_trash/` 之后能反悔，代价只是磁盘上多留几份文件（最多 10 段）。
@@ -899,14 +910,15 @@ class ConversationStore:
         self._summary_cache.pop(f"{cid}.json", None)
         src = self.root / f"{cid}.json"
         if not src.is_file():
-            return
+            return False
         trash = self.root / "_trash"
         try:
             trash.mkdir(parents=True, exist_ok=True)
             src.replace(trash / f"{cid}.json")      # 同一目录树内，原子
         except OSError:
-            return
+            return False
         self._trim_trash()
+        return True
 
     def trash(self, limit: int = 10) -> list[dict]:
         """回收站里有什么。删除时间用文件 mtime —— 不必往里塞新字段。"""
@@ -964,8 +976,10 @@ class ConversationStore:
         if not CID_RE.match(cid or ""):
             return False
         p = self.root / "_trash" / f"{cid}.json"
+        if not p.is_file():
+            return False
         try:
-            p.unlink(missing_ok=True)
+            p.unlink()
             return True
         except OSError:
             return False
@@ -988,18 +1002,23 @@ class ConversationStore:
             except OSError:
                 pass
 
-    def _evict(self) -> None:
+    def _evict(self, skip: str = "") -> None:
         overflow = len(self._items) - self.keep
         if overflow <= 0:
             return
         # 先丢内存里最久没动过的（磁盘文件保留，下次用到再读回来）。
         # protected 里的是正在跑任务的，一律不动 —— 宁可在内存里多留几段
         # （每段几十 KB），也不能让运行中的会话变成两份。
-        order = sorted(self._items.items(), key=lambda kv: kv[1].turns[-1].ts if kv[1].turns else "")
+        #
+        # skip：刚 get/create 的那段绝不能在这一轮被踢掉。新建会话没有 turns，
+        # 排序键是空串，恰好最容易被选中；读进来的旧会话也可能因为最后一条
+        # 时间早而被立刻淘汰 —— 两种都会让内存/磁盘出现两个实例。
+        order = sorted(self._items.items(),
+                       key=lambda kv: kv[1].turns[-1].ts if kv[1].turns else "")
         for cid, _ in order:
             if overflow <= 0:
                 break
-            if cid in self.protected:
+            if cid == skip or cid in self.protected:
                 continue
             self._items.pop(cid, None)
             overflow -= 1

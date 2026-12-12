@@ -9,6 +9,7 @@ import asyncio
 import threading
 import time
 import uuid
+from collections import deque
 from typing import Any
 
 QUEUE_MAX = 4000
@@ -58,7 +59,9 @@ class RunSession:
         # 补发到那里为止、之后只从自己的队列里取 —— 不重不漏，多端互不影响。
         self.feeders: list[asyncio.Queue] = []
         self._feeders_lock = threading.Lock()
-        self.history: list[dict] = []
+        # 事件历史有上限：长轮次/多端重连补发时不能无限涨（单会话几百 MB
+        # 的情况真实发生过）。4000 条足够覆盖普通重连；更早的从 trace 文件看。
+        self.history: deque[dict] = deque(maxlen=4000)
         self.finished = False
         self.finished_at: float | None = None
         self.seq = 0

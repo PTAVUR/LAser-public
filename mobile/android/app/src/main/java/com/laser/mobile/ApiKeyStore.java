@@ -43,10 +43,10 @@ final class ApiKeyStore {
             return;
         }
         try {
-            byte[] iv = new byte[IV_BYTES];
-            new SecureRandom().nextBytes(iv);
             Cipher cipher = Cipher.getInstance(TRANSFORMATION);
-            cipher.init(Cipher.ENCRYPT_MODE, key(), new GCMParameterSpec(TAG_BITS, iv));
+            // Keystore 默认禁止调用方提供 IV；让它生成并用 getIV 存下来。
+            cipher.init(Cipher.ENCRYPT_MODE, key());
+            byte[] iv = cipher.getIV();
             byte[] enc = cipher.doFinal(v.getBytes(StandardCharsets.UTF_8));
             String packed = Base64.encodeToString(iv, Base64.NO_WRAP) + ":"
                     + Base64.encodeToString(enc, Base64.NO_WRAP);

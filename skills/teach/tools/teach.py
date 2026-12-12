@@ -215,6 +215,11 @@ def _create_lesson(ctx: ToolContext, topic: str, lesson_id: str = "", name: str 
         "examples": [str(x).strip() for x in (examples or []) if str(x).strip()][:4],
     }
 
+    if getattr(ctx, "remote", False):
+        return ToolResult(
+            ok=False, error_code="REMOTE_WRITE_DENIED",
+            error="新建课程会写程序目录 skills/teach，只能在电脑本机操作。",
+        )
     root = Path(getattr(cfg, "skills_root", Path("skills"))) / "teach"
     target = root / lid
     if target.exists() and not overwrite:
@@ -243,7 +248,7 @@ def _create_lesson(ctx: ToolContext, topic: str, lesson_id: str = "", name: str 
         summary=(f"已生成子技能「{label}」（{lid} · {MODE_LABEL[mode]}，教案 {len(text)} 字）{extra}。"
                  f"到输入栏左下角 ＋ 展开「教学」，勾上这一门就生效 —— **本轮不受影响**，"
                  f"所以这一轮不要接着讲课，先告诉用户去勾选"),
-        warnings=notes,
+        notes=notes,
     )
 
 
@@ -262,5 +267,6 @@ TOOLS = [
         args_model=CreateLessonArgs,
         fn=_create_lesson,
         write=True,
+        local_only=True,
     ),
 ]

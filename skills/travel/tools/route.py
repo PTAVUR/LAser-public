@@ -336,6 +336,13 @@ def _route_plan(
                 data={"side": side, "city": name},
             )
 
+    # 本地站名预检之后才要求联网；没有网络时也能明确告诉用户“没有火车站”。
+    if not ctx.network_allowed:
+        return ToolResult(
+            ok=False, error_code="NET_DENIED",
+            error="路线规划要连 12306，需要先允许联网",
+        )
+
     # 进度回调：planner 每抓一次数据就回一句，这里按 1.5 秒节流再往界面上推，
     # 否则一次查询能刷出上百条 notice，把步骤区顶没。
     last = [0.0]

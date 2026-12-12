@@ -63,9 +63,9 @@ hiddenimports += [
     # 私有格式那四个工具一调就 ImportError，而技能本身加载完全正常。
     "app.formats",
     # 多机器人（2026-11-22）：`app/api/runs.py` / `app/cli.py` 里是函数内
-    # `from ..orchestrator_loop import run_agent`——只有切到新架构那一轮才走到。
+    # `from ..orchestrator import run_agent`——只有切到新架构那一轮才走到。
     # 不写进来，打包版一切「多机器人」就 ModuleNotFoundError。
-    "app.orchestrator_loop",
+    "app.orchestrator",
     # 技能模块 research.py 里的运行时 import，静态分析看不见
     "app.identify",
     "app.semantics",
@@ -81,7 +81,6 @@ hiddenimports += [
     "Crypto.Cipher.AES",
     "docx",
     "pptx",
-    "xlsxwriter",
     "fpdf",
     "openpyxl",
     "xlrd",
@@ -98,8 +97,24 @@ hiddenimports += [
     "encodings.idna",
 ]
 
+def _web_datas() -> list[tuple[str, str]]:
+    """web/ 逐文件收集，排除权利不清晰的启动音频和 .bak 备份。"""
+    out: list[tuple[str, str]] = []
+    root = os.path.join(SPECPATH, "web")
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d != "__pycache__"]
+        for name in filenames:
+            full = os.path.join(dirpath, name)
+            rel = os.path.relpath(full, root).replace("\\", "/")
+            if ".bak-" in name.lower() or rel.startswith("splash/audio/"):
+                continue
+            out.append((full, os.path.join("web", os.path.dirname(rel))
+                        if os.path.dirname(rel) else "web"))
+    return out
+
+
 datas = [
-    ("web", "web"),
+    *_web_datas(),
     (".env.example", "."),
     ("THIRD_PARTY_NOTICES.md", "."),
 ]
@@ -116,6 +131,13 @@ def _sensitive(name: str) -> bool:
     low = name.lower()
     return low.startswith(".") or low.endswith((".env", ".key", ".pem", ".p12", ".pfx"))
 
+# 随包预置的工具箱子项：文档写明它们开箱可用（纯提示词/固化的小工具），
+# 因此要随 exe 一起带；`skills/tools/` 下其它生成物是用户/测试造的工具，不能带。
+_BUNDLED_TOOL_SKILLS = (
+    "merge_tables", "split_table", "files_by_date",
+    "docx_tables_to_xlsx", "xlsx_sheets_to_csv",
+)
+
 # 技能目录：**带上**，但不整目录直塞 —— 只取技能本体，
 # 跳过回收站（.trash）、草稿（_开头）和 __pycache__。
 # 带着它的意义：别人只拿到一个 exe 时，首次启动会自动落到 exe 旁边
@@ -130,8 +152,12 @@ if os.path.isdir(_skills_dir):
             _dirs[:] = [d for d in _dirs if d != "__pycache__"]
             # teach/ 下是用户生成的课程，tools/ 下是用户造的工具：技能本体
             # （skill.json/prompt.md/tools/*.py）要带，用户数据不能塞进 exe。
-            if _name in ("teach", "tools") and os.path.normpath(_root) == os.path.normpath(_child):
+            # tools 的预置子项（见 _BUNDLED_TOOL_SKILLS）例外，要随包。
+            if _name == "teach" and os.path.normpath(_root) == os.path.normpath(_child):
                 _dirs[:] = [d for d in _dirs if d == "tools"]
+            elif _name == "tools" and os.path.normpath(_root) == os.path.normpath(_child):
+                _dirs[:] = [d for d in _dirs
+                            if d == "tools" or d in _BUNDLED_TOOL_SKILLS]
             for _f in _files:
                 if _f.endswith(".pyc") or _sensitive(_f):
                     continue

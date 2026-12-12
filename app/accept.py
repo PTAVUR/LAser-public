@@ -1,6 +1,5 @@
 # -*- coding: utf-8 -*-
 """交付验收：**产物到底有没有、是不是空的、报告里有没有图**。
-
 ## 为什么在 `sanity.py` 之外再加一层
 
 `sanity.py` 管的是"数算得对不对"（分组合计能不能加回源表、换个维度总数一不一样），
@@ -26,6 +25,8 @@
 - 任何异常都吞掉，绝不能让一轮跑完的任务因为验收而变 error。
 """
 from __future__ import annotations
+
+import zipfile
 
 # 报告小于这个字节数就基本可以断定是空壳（正常带样式的报告至少几 KB）
 MIN_REPORT_BYTES = 2048
@@ -61,6 +62,30 @@ def _size(p) -> int:
         return -1
 
 
+def _office_ok(p, suffix: str) -> bool:
+    """docx/pptx/xlsx 是 ZIP；能被打开且含 [Content_Types].xml 才算没有损坏。"""
+    if suffix in (".doc", ".xls", ".ppt"):
+        return True          # 旧 OLE 格式不做结构校验，避免误杀正常文件
+    try:
+        with zipfile.ZipFile(p) as z:
+            names = set(z.namelist())
+            if "[Content_Types].xml" not in names:
+                return False
+            return z.testzip() is None
+    except (OSError, zipfile.BadZipFile):
+        return False
+
+
+def _pdf_ok(p) -> bool:
+    """PDF 至少要有魔数头；0 字节/被截断的写入要判 warn，而不是“验收通过”。"""
+    try:
+        with open(p, "rb") as f:
+            head = f.read(1024)
+    except OSError:
+        return False
+    return b"%PDF-" in head
+
+
 def _read_text(p, limit: int = SCAN_LIMIT) -> str:
     try:
         with open(p, "rb") as f:
@@ -92,6 +117,11 @@ def check(executor) -> dict:
                 continue
             vpath, p = files[0]
             size = _size(p)
+            suffix = p.suffix.lower()
+            if suffix == ".pdf" and size > 0 and not _pdf_ok(p):
+                checks.append({"name": "报告产物", "status": "warn",
+                               "detail": f"{st.id} 的 PDF {vpath} 不是有效 PDF（可能被截断）"})
+                continue
             if size < 0:
                 checks.append({"name": "报告产物", "status": "warn",
                                "detail": f"{st.id} 的报告 {vpath} 打不开（可能已被移走）"})
@@ -103,8 +133,14 @@ def check(executor) -> dict:
             else:
                 checks.append({"name": "报告产物", "status": "ok",
                                "detail": f"报告 {size / 1024:.1f} KB"})
-            if chart_steps:
+            args = getattr(st, "args", None) or {}
+            wanted_charts = args.get("charts") if isinstance(args, dict) else None
+            want_chart = bool(wanted_charts) if wanted_charts is not None else bool(chart_steps)
+            wanted_tables = args.get("tables") if isinstance(args, dict) else None
+            html = ""
+            if want_chart or wanted_tables:
                 html = _read_text(p)
+            if want_chart:
                 if not html:
                     checks.append({"name": "报告配图", "status": "info",
                                    "detail": "报告太大或读不出来，没检查里面有没有图"})
@@ -112,9 +148,44 @@ def check(executor) -> dict:
                     checks.append({"name": "报告配图", "status": "ok",
                                    "detail": "报告里嵌了图"})
                 else:
+                    n = len(wanted_charts or chart_steps)
                     checks.append({"name": "报告配图", "status": "warn",
-                                   "detail": f"这轮画了 {len(chart_steps)} 张图，"
+                                   "detail": f"这轮画了 {n} 张图，"
                                              "但报告里没有任何图（charts 可能传错了步骤 id）"})
+            if wanted_tables:
+                if not html:
+                    checks.append({"name": "报告表格", "status": "info",
+                                   "detail": "报告太大或读不出来，没检查里面有没有表"})
+                elif "<table" in html.lower():
+                    checks.append({"name": "报告表格", "status": "ok",
+                                   "detail": f"报告里嵌了 {len(wanted_tables)} 张表"})
+                else:
+                    checks.append({"name": "报告表格", "status": "warn",
+                                   "detail": "报告里没有任何表（tables 可能传错了步骤 id）"})
+
+        elif tool in ("export_document", "create_pptx", "edit_pptx"):
+            if not files:
+                checks.append({"name": "文档产物", "status": "warn",
+                               "detail": f"{st.id} 成功了，但没有找到产物文件"})
+                continue
+            bad = []
+            total = 0
+            for vpath, p in files:
+                size = _size(p)
+                total += max(0, size)
+                if size <= 0:
+                    bad.append(f"{vpath} 是空文件或已被移走")
+                elif p.suffix.lower() in (".docx", ".pptx", ".xlsx") \
+                        and not _office_ok(p, p.suffix.lower()):
+                    bad.append(f"{vpath} 不是可打开的 Office 文件（可能损坏）")
+                elif p.suffix.lower() == ".pdf" and not _pdf_ok(p):
+                    bad.append(f"{vpath} 不是有效 PDF（可能被截断）")
+            if bad:
+                checks.append({"name": "文档产物", "status": "warn",
+                               "detail": "；".join(bad[:3])})
+            else:
+                checks.append({"name": "文档产物", "status": "ok",
+                               "detail": f"{len(files)} 个文件（{total / 1024:.1f} KB）"})
 
         elif tool == "export_table":
             if not files:
@@ -135,14 +206,21 @@ def check(executor) -> dict:
             # 光看文件大小拦不住"只有表头没有数据"。
             data = getattr(res, "data", None)
             declared = data.get("rows") if isinstance(data, dict) else None
+            suffix = str(vpath).lower()
+            if isinstance(declared, int) and declared <= 0:
+                checks.append({"name": "表格产物", "status": "warn",
+                               "detail": f"{st.id} 导出成功，但数据是 0 行"})
+                continue
+            # 结构校验放在 0 行之后、行数格式化之前：xlsx 是 ZIP，损坏时仍可能
+            # 有几 KB / 有行数；以前放在 elif 链尾永远走不到。
+            if suffix.endswith((".xlsx", ".xlsm")) and not _office_ok(p, ".xlsx"):
+                checks.append({"name": "表格产物", "status": "warn",
+                               "detail": f"{vpath} 不是可打开的 xlsx（可能损坏）"})
+                continue
             rows = ""
             if isinstance(declared, int):
-                if declared <= 0:
-                    checks.append({"name": "表格产物", "status": "warn",
-                                   "detail": f"{st.id} 导出成功，但数据是 0 行"})
-                    continue
                 rows = f"，{declared} 行"
-            elif str(vpath).lower().endswith(".csv"):
+            elif suffix.endswith(".csv"):
                 text = _read_text(p)
                 body = text.count("\n")
                 if body < 2:

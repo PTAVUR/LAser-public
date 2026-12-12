@@ -68,34 +68,66 @@ def load() -> list[dict]:
         return []
     out: list[dict] = []
     for raw in items:
-        item = normalize(raw)
+        try:
+            item = normalize(raw)
+        except Exception:  # noqa: BLE001 —— 一条坏配置不该让整个调度线程停摆
+            continue
         if item:
             out.append(item)
     return out
 
 
-def normalize(raw) -> dict | None:
-    """把一条配置规范化。缺 task / time 的直接丢弃（留着只会每次巡检都报错）。"""
+def normalize(raw, *, strict: bool = False) -> dict | None:
+    """把一条配置规范化。缺 task / time 的直接丢弃（留着只会每次巡检都报错）。
+
+    `strict=True` 只用于用户保存/更新：`days` 里有非法值必须报错，不能悄悄
+    变成空列表（空列表 = 每天跑）。读旧文件时仍用 strict=False 容错。
+    """
     if not isinstance(raw, dict):
+        if strict:
+            raise ValueError("任务配置必须是对象")
         return None
     task = " ".join(str(raw.get("task") or "").split())
     hhmm = str(raw.get("time") or "").strip()
     if not task or not _parse_hhmm(hhmm):
+        if strict:
+            raise ValueError("任务和时间都不能为空，时间格式是 HH:MM")
         return None
     days = []
-    for d in raw.get("days") or []:
+    raw_days = raw.get("days", []) if "days" in raw else []
+    if raw_days is None:
+        raw_days = []
+    if isinstance(raw_days, (str, int)):
+        raw_days = [raw_days]
+    if not isinstance(raw_days, (list, tuple, set)):
+        if strict:
+            raise ValueError("days 必须是 0-6 的列表（0=周一，6=周日）")
+        raw_days = []
+    bad_days = []
+    for d in raw_days:
         try:
             n = int(d)
         except (TypeError, ValueError):
+            bad_days.append(d)
             continue
-        if 0 <= n <= 6 and n not in days:
-            days.append(n)
+        if 0 <= n <= 6:
+            if n not in days:
+                days.append(n)
+        else:
+            bad_days.append(d)
+    if strict and bad_days:
+        raise ValueError(f"days 里有非法值：{bad_days!r}；只能是 0-6（0=周一，6=周日）")
+    # 读旧文件时 days 全是坏值：不能解释成“每天”（那会静默提高运行频率），
+    # 直接停用这条，等用户改好再启用。
+    bad_all = bool(raw_days) and not days and not strict
     return {
         "id": str(raw.get("id") or "").strip() or _new_id(),
         "task": task[:500],
         "time": hhmm,
         "days": sorted(days),          # 空 = 每天
-        "enabled": bool(raw.get("enabled", True)),
+        "enabled": bool(raw.get("enabled", True)) and not bad_all,
+        "reason": ("days 配置非法（应为 0-6），已自动停用："
+                   f"{bad_days!r}") if bad_all else str(raw.get("reason") or ""),
         "last_run": str(raw.get("last_run") or ""),
         "last_status": str(raw.get("last_status") or ""),
         "conv_id": str(raw.get("conv_id") or ""),
@@ -143,23 +175,30 @@ def upsert(item: dict) -> dict:
     时，它也变成远程任务；本机用户改一条远程任务时仍保持远程（安全优先，
     真要转回本机请删掉重建）。
     """
-    clean = normalize(item)
-    if clean is None:
-        raise ValueError("任务和时间都不能为空，时间格式是 HH:MM")
-    remote = bool(clean.get("remote")) or _request_remote()
+    sid = str((item or {}).get("id") or "").strip()
     with _LOCK:
         items = load()
-        for i, old in enumerate(items):
-            if old["id"] == clean["id"]:
-                # 改的时候保留没传的字段（比如用户只改时间）
-                merged = {**old, **clean,
-                          "last_run": old.get("last_run", ""),
-                          "last_status": old.get("last_status", ""),
-                          "conv_id": old.get("conv_id", ""),
-                          "remote": remote or bool(old.get("remote", False))}
-                items[i] = merged
-                save(items)
-                return merged
+        old = next((x for x in items if x["id"] == sid), None) if sid else None
+        # 部分更新必须先和旧值合并，再 normalize。直接 normalize(item) 会把
+        # 没传的 days/enabled/accept 全部填成默认值（空 = 每天、True、none），
+        # 用户只改时间就会把周几和验收标准悄悄重置。
+        raw = {**old, **{k: v for k, v in (item or {}).items() if v is not None}} if old else dict(item or {})
+        clean = normalize(raw, strict=True)
+        if clean is None:
+            raise ValueError("任务和时间都不能为空，时间格式是 HH:MM")
+        remote = bool(clean.get("remote")) or _request_remote()
+        if old is not None:
+            merged = {**old, **clean,
+                      "last_run": old.get("last_run", ""),
+                      "last_status": old.get("last_status", ""),
+                      "conv_id": old.get("conv_id", ""),
+                      "remote": remote or bool(old.get("remote", False))}
+            for i, cur in enumerate(items):
+                if cur["id"] == old["id"]:
+                    items[i] = merged
+                    break
+            save(items)
+            return merged
         clean["remote"] = remote
         items.append(clean)
         save(items)
@@ -207,21 +246,26 @@ def due(items: list[dict], now: time.struct_time | None = None) -> list[dict]:
     now = now or time.localtime()
     today = time.strftime("%Y-%m-%d", now)
     weekday = (now.tm_wday) % 7          # 0 = 周一（tm_wday 本来就是周一为 0）
+    yesterday_wd = (weekday - 1) % 7
     minutes_now = now.tm_hour * 60 + now.tm_min
     out = []
     for item in items:
         if not item.get("enabled"):
             continue
-        if item.get("days") and weekday not in item["days"]:
-            continue
+        days = item.get("days")
         if str(item.get("last_run") or "") == today:
             continue
         parsed = _parse_hhmm(item.get("time") or "")
         if not parsed:
             continue
         target = parsed[0] * 60 + parsed[1]
-        lag = minutes_now - target
-        if 0 <= lag <= CATCHUP_MINUTES:
+        # 今天到点没跑（或程序刚开）；以及跨零点：昨天到点、今天凌晨才开机，
+        # 3 小时窗口内也要补跑（以前 lag 为负直接漏掉）。
+        lag_today = minutes_now - target
+        lag_yday = minutes_now + 1440 - target
+        ok_today = (not days or weekday in days) and 0 <= lag_today <= CATCHUP_MINUTES
+        ok_yday = (not days or yesterday_wd in days) and 0 <= lag_yday <= CATCHUP_MINUTES
+        if ok_today or ok_yday:
             out.append(item)
     return out
 
@@ -244,9 +288,20 @@ def _fire(item: dict) -> None:
     try:
         from .api.runs import start_task
 
+        started: dict[str, str] = {}
+
+        def _on_start(cid: str) -> None:
+            started["cid"] = cid
+            register_open(cid, item["id"])
+
         info = start_task(item["task"], source="schedule", remote=remote,
-                          on_start=lambda cid: register_open(cid, item["id"]))
+                          on_start=_on_start)
     except Exception as e:  # noqa: BLE001
+        # on_start 可能在 _launch 失败前就登记了：不 pop 的话 _OPEN 每条失败 +1，
+        # 以后同一会话还会被误当成这条定时任务的验收对象。
+        if started.get("cid"):
+            with _LOCK:
+                _OPEN.pop(started["cid"], None)
         log.exc("scheduler/fire", e, note=f"定时任务「{item['task'][:30]}」没有起来")
         _mark(item, status="failed", conv_id="")
         record_run(item, "failed")

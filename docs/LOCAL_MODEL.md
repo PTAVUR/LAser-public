@@ -1,6 +1,6 @@
 # 本地小模型与 LoRA 适配器
 
-> 状态：适配器权重**不随本仓库分发**。计划发布到 Hugging Face；发布后会把两个模型页链接补到这里。
+> 状态：适配器权重**不随本仓库分发**。`failure-v2` 已发布到 Hugging Face（私有仓，公开前会补链接）；`state-tag-v1` 待发布。
 
 ## 它是什么
 
@@ -9,7 +9,7 @@ LAser 的本地小模型是可选项，底座是 **Gemma 4 E2B（4bit）**。它
 | 用途 | 适配器 | 说明 |
 |---|---|---|
 | 长对话状态压缩 | `state-tag-v1` | 把对话压成 `【已完成】/【待办】/【约束】` |
-| 失败归因 | `failure-v1` | 把错误归到 `args / file / perm / net / dep / timeout / output` |
+| 失败归因 | `failure-v2` | 把错误归到 `args / file / perm / net / dep / timeout / output` |
 | 请求等价判定 | 无独立适配器 | 可选，默认关闭 |
 
 两个适配器都是 **LoRA**：
@@ -22,7 +22,7 @@ LAser 的本地小模型是可选项，底座是 **Gemma 4 E2B（4bit）**。它
 
 ## 为什么不在 GitHub
 
-`adapter_model.safetensors` 超过 GitHub 单文件 100 MiB 的上限；而且它是 Gemma 4 的衍生作品，不适合塞进 MIT 代码仓库的历史。计划用 Hugging Face 托管权重，GitHub 只保留说明和代码。
+`adapter_model.safetensors` 超过 GitHub 单文件 100 MiB 的上限；而且权重是 Gemma 4 的衍生作品（Apache 2.0），与代码仓的 MIT 分开授权更清楚。计划用 Hugging Face 托管权重，GitHub 只保留说明和代码。
 
 ## 目录结构
 
@@ -33,7 +33,7 @@ LAser 的本地小模型是可选项，底座是 **Gemma 4 E2B（4bit）**。它
 ├─ state-tag-v1/
 │  ├─ adapter_config.json
 │  └─ adapter_model.safetensors
-└─ failure-v1/
+└─ failure-v2/
    ├─ adapter_config.json
    └─ adapter_model.safetensors
 ```
@@ -58,18 +58,19 @@ model.eval()
 
 LAser 的语音输入使用 Gemma 4 E2B 的**底模音频塔**，转写时会临时关闭状态适配器。因此：
 
-- 只做语音转写：不需要 `state-tag-v1` 或 `failure-v1`；
+- 只做语音转写：不需要 `state-tag-v1` 或 `failure-v2`；
 - 要做长对话压缩：需要 `state-tag-v1`；
-- 要做失败归因：需要 `failure-v1`。
+- 要做失败归因：需要 `failure-v2`。
 
 ## 许可
 
-`state-tag-v1`、`failure-v1` 是 Gemma 4 的衍生作品，受
-[Gemma Terms of Use](https://ai.google.dev/gemma/terms) 和
-[Gemma Prohibited Use Policy](https://ai.google.dev/gemma/prohibited_use_policy) 约束。
-它们**不是 MIT**。底模 `gemma-4-E2B-it` 归 Google 所有。
+底模 Gemma 4 E2B 由 Google 以 **Apache License 2.0** 发布
+（[Gemma 4 license](https://ai.google.dev/gemma/docs/gemma_4_license)）。
+`state-tag-v1`、`failure-v2` 作为其衍生作品，同样按 Apache 2.0 分发；
+HF 模型仓根目录附 `LICENSE` 全文。底模 `gemma-4-E2B-it` 归 Google 所有，
+"Gemma" 是 Google 商标，仅作描述性使用。
 
-LAser 的代码采用 MIT；MIT 不覆盖适配器权重或 Gemma 底模。
+LAser 的代码采用 MIT；MIT 不覆盖适配器权重或底模。
 
 ## 联系
 

@@ -240,7 +240,7 @@ def _github_repos(query: str, limit: int = 5) -> tuple[list[dict], str]:
     url = ("https://api.github.com/search/repositories?q="
            + urllib.parse.quote_plus(query) + f"&per_page={max(1, min(limit, 8))}")
     try:
-        _final, _ctype, body = _http_get(url, timeout=15)
+        _final, _ctype, body = _http_get(url, timeout=15, allow_fake_ip=True)
         data = json.loads(body)
     except Exception as e:  # noqa: BLE001
         return [], f"github：{type(e).__name__}"
@@ -264,7 +264,7 @@ def _repo_readme(repo: str, max_chars: int = 6000) -> str:
     for name in ("README.md", "readme.md", "README.rst", "README.txt"):
         url = f"https://raw.githubusercontent.com/{repo}/HEAD/{name}"
         try:
-            _final, ctype, body = _http_get(url, timeout=12)
+            _final, ctype, body = _http_get(url, timeout=12, allow_fake_ip=True)
         except Exception:  # noqa: BLE001
             continue
         if "text" in ctype.lower() or "markdown" in ctype.lower():
@@ -289,7 +289,8 @@ def _repo_code_hints(repo: str, max_files: int = 2) -> list[dict]:
     from app.tools.web import _http_get
 
     try:
-        _f, _c, body = _http_get(f"https://api.github.com/repos/{repo}/contents/", timeout=15)
+        _f, _c, body = _http_get(f"https://api.github.com/repos/{repo}/contents/", timeout=15,
+                                 allow_fake_ip=True)
         items = json.loads(body)
     except Exception:  # noqa: BLE001
         return []
@@ -300,7 +301,8 @@ def _repo_code_hints(repo: str, max_files: int = 2) -> list[dict]:
                 "src", "source", "lib", "core", "ncmdump"):
             try:
                 _f, _c, b2 = _http_get(
-                    f"https://api.github.com/repos/{repo}/contents/{it['name']}", timeout=15)
+                    f"https://api.github.com/repos/{repo}/contents/{it['name']}", timeout=15,
+                    allow_fake_ip=True)
                 cands.extend(json.loads(b2))
             except Exception:  # noqa: BLE001
                 continue
@@ -316,7 +318,8 @@ def _repo_code_hints(repo: str, max_files: int = 2) -> list[dict]:
     for c in picks[:max(1, max_files)]:
         try:
             _f, ctype, text = _http_get(
-                f"https://raw.githubusercontent.com/{repo}/HEAD/{c['path']}", timeout=15)
+                f"https://raw.githubusercontent.com/{repo}/HEAD/{c['path']}", timeout=15,
+                allow_fake_ip=True)
         except Exception:  # noqa: BLE001
             continue
         hints = _hints_from(text, 8)
@@ -408,7 +411,7 @@ def _lookup(ctx: ToolContext, topic: str, target: str = "", max_pages: int = 2) 
         for h in web_hits[:1]:
             try:
                 _check_public_url(h["url"], allow_local=False)
-                _final, ctype, page = _http_get(h["url"], timeout=12)
+                _final, ctype, page = _http_get(h["url"], timeout=12, allow_fake_ip=True)
             except Exception as e:  # noqa: BLE001
                 pages.append({"url": h["url"], "error": type(e).__name__})
                 continue

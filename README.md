@@ -222,7 +222,7 @@ LAser 会把你的每一段对话存成独立记录（保存在 `workspace/conve
 
 ### 启动动画
 
-每次打开软件会有个带英文旁白的炫酷开场动画，按 `Esc` 或点右上角 `SKIP` 随时跳过。你可以在 **设置 → 启动动画** 里改它的样子（对应 `.env` 开关）：
+源码运行时启动动画可带英文旁白；发布包按 `laser.spec`/`make_dev_kit.py` 构建时会排除 `web/splash/audio`（音频权利未清），只保留静态启动画面。按 `Esc` 或点右上角 `SKIP` 随时跳过。你可以在 **设置 → 启动动画** 里改它的样子（对应 `.env` 开关）：
 
 - `SPLASH`：`on`（完整动画）/ `off`（只放静态图）/ `none`（什么都不显示直接进界面）
 - `SPLASH_MODE`：`always`（每次看）/ `daily`（每天只看一次）
@@ -374,7 +374,7 @@ ollama create laser-state -f Modelfile
 
 如果不装 ollama，或者你想把部分模型层放到内存、按实测精度来打分，可以走内置服务：
 1. 下载底模：必须是 **`bnb-4bit`** 预量化版（`unsloth/gemma-4-E2B-it-bnb-4bit`，原版 fp16 塞不进 8 GB 显存），放到 `Sub-LAser\models\base\gemma-4-E2B-it-bnb4bit`。
-2. 放适配器：从本仓库 Releases 下载 `state-tag-v1.zip` 和 `failure-v1.zip`，解压到 `models/lora/` 下（注意里面直接就是 `adapter_config.json` 和 `adapter_model.safetensors`，别多套一层文件夹）。
+2. 放适配器：从 Hugging Face 下载 `state-tag-v1` 和 `failure-v2`（链接见 `docs/LOCAL_MODEL.md`），解压/复制到 `models/lora/` 下（里面直接就是 `adapter_config.json` 和 `adapter_model.safetensors`，别多套一层文件夹）。
 3. 在 `Sub-LAser` 目录建一个 Python 3.11+ 虚拟环境并装好 `requirements.txt` 里的依赖，然后打开 LAser → **设置 → 本地小模型** 点启用并保存（如果 `Sub-LAser` 不在默认位置，在 `.env` 里用 `LOCAL_AI_HOME=...` 指一下路径）。
 
 在设置面板里，你可以：
@@ -554,16 +554,31 @@ LAser/
 | 音视频 | `media_info` / `trim_media` / `grab_frames` / `play_media` | 看音视频参数、裁剪/抽音轨、视频抓帧、本地播放器打开 |
 | 扩展与工具 | `tool_list` / `tool_make` / `tool_run` / `create_lesson` | 工具箱造小工具、教学技能生成新课程 |
 
+> PPT 正式任务走设计模式：先选场景主题（工作汇报 / 经营分析 / 学术 / 产品 / 教学 / 极简），再用封面、目录、章节过渡、KPI、图表、对比、时间线、能力矩阵、流程、架构、案例、卡片、结论、表格等版式；8 页以上建议穿插章节页，`title/content` 快速模式只作兜底。
+>
+> 视觉风格另由 `design_system` 控制：`academic-paper` / `swiss-grid` / `dark-tech` / `editorial` / `business-clean` / `teaching-soft`。`scenario` 管内容语境，`design_system` 管字体、底色、卡片形状和章节页风格；两者可以组合。
+>
+> 默认优先走 OpenDesign：留空 `design_system` 时，如果已关联 OpenDesign，会按内容主题从它自带的 `DESIGN.md` 里选一套（文化 / 科技 / 学术 / 教学 / 经营 / 品牌各有一组候选），并把密度、要点数、章节页规则带进排版；只有没连接或读取失败才回退上面的内置主题。内置主题本身也按内容指纹轮换配色/版式变体。
+>
+> 设计流程参考了 [PPTAgent](https://github.com/icip-cas/PPTAgent)（MIT）的“参考演示 → 页面角色/内容 schema → 逐页检查”思路；设计系统分层参考了 [OpenDesign](https://github.com/nexu-io/open-design)（Apache-2.0）的 `DESIGN.md` / `tokens.css` 组织方式。具体场景、版式、模板和代码均为 LAser 自写，没有复制第三方品牌模板。
+>
+> 设置 → 插件里可以关联本机安装的 OpenDesign：选择安装目录后，LAser 只扫描该目录及下两层，找到 `Open Design.exe` 或 `od` 后连接本地 daemon，并通过 MCP 调用。连接后可列出/读取它的 MCP resources（设计系统 `DESIGN.md`、skills 等），也可在 `create_project` / `start_run` 里指定 `designSystem` 使用它的审美资源。OpenDesign 需要用户自行安装，LAser 不打包、不上传项目文件。
+
 </details>
 
 ### 5. 依赖与第三方能力来源
 
-- 主要运行依赖包括 `fastapi` / `uvicorn`、`openai`、`pydantic`、`pandas`、`openpyxl`、`xlrd`、`python-dotenv`、`pywebview`、`python-docx`、`python-pptx` / `lxml` / `XlsxWriter`、`fpdf2`（LGPL-3.0）、`pypdfium2`、`pycryptodome`、`pefile`、`edge-tts`（LGPL-3.0）、`cryptography`、`qrcode` 等（完整列表见 `requirements.txt` 与 `THIRD_PARTY_NOTICES.md`）。
+- 主要运行依赖包括 `fastapi` / `uvicorn`、`openai`、`pydantic`、`pandas` / `numpy`、`openpyxl`、`xlrd`、`python-dotenv`、`pywebview`、`python-docx`、`python-pptx` / `lxml` / `XlsxWriter` / `Pillow`、`fpdf2`（LGPL-3.0）、`pypdfium2`、`pycryptodome`、`pefile`、`edge-tts`（LGPL-3.0）、`cryptography`、`qrcode` 等（完整列表见 `requirements.txt` 与 `THIRD_PARTY_NOTICES.md`）。
+- 外部运行组件：
+  - **Microsoft Edge / Google Chrome（可选）**：高保真图片版 PPT 截图和 `fetch_url(browser=true)` 浏览器兜底需要本机 Edge 或 Chrome；只有 WebView2 Runtime 不够。默认原生可编辑 PPT 不依赖它。
+  - **Node.js / npm（可选）**：仅 dsh 插件安装/运行需要；不随发布包分发。
+  - **构建期依赖**：PyInstaller、altgraph、pyinstaller-hooks-contrib、ruff、vulture 等只用于构建/检查，完整说明见 `THIRD_PARTY_NOTICES.md`。
 - 第三方能力与数据使用提醒：
   - **FlyingMouse Format**（`skills/convert/`）：开源但**非商用许可**，个人免费，**商用前需取得作者书面许可或关闭该技能**；
   - **mpv**（`skills/media/`）：开源 **GPL-2.0-or-later**，自用无限制，若随程序一起对外打包分发需履行源码告知义务；
   - **foobar2000**（`skills/media/`）：闭源免费软件，**仅限个人免费使用**；
   - **libreoffice-kit**：**MPL-2.0** 协议，随包置于 `ext/libreoffice-kit/`；
+  - **OpenDesign**（可选）：**Apache-2.0**，不随 LAser 分发；只有用户本机安装并在设置里关联后，才通过本地 MCP 调用；
   - **OpenFlights / OpenStreetMap / Photon / OSRM**：**ODbL 1.0** 协议，对外展示或分发相关结果需署名；
   - **12306 / 火车票网 / 飞常准 / 网易云音乐接口**：属于非授权页面或网页端接口，仅限个人本机研究与试听，接口随时可能失效，请勿高频请求或再分发；
   - **网易云音乐标识**：仅作界面入口图标参考，非官方合作，商用前须替换。
@@ -592,7 +607,7 @@ LAser/
 |---|---|
 | 本仓库自己的代码（`app/`、`skills/`、`scripts/`、`web/`、`main.py` 等） | **MIT 协议**（全文见 `LICENSE`）：可以自由使用、修改、分发和商用，保留版权和许可声明就行 |
 | `README.md`、`docs/` 和示例数据 | 仅供学习交流，转载或引用时注明出处即可 |
-| 本地小模型适配器（`state-tag-v1` / `failure-v1`） | **不是 MIT**：它们基于 Google Gemma 4 训练衍生，受 [Gemma Terms of Use](https://ai.google.dev/gemma/terms) 约束，分发时必须附带原条款 |
+| 本地小模型适配器（`state-tag-v1` / `failure-v2`） | **Apache 2.0**：底模 Gemma 4 由 Google 以 Apache 2.0 发布，适配器作为衍生作品同样按 Apache 2.0 分发（全文见 HF 仓库 `LICENSE`）；本仓库代码仍是 MIT |
 | 第三方程序、字体与数据 | 各自受原本条款约束（如 FlyingMouse Format 禁商用、mpv 为 GPL-2.0、fpdf2/edge-tts 为 LGPL-3.0、系统字体归原字体厂商所有；用软件处理你自己的合法文件产出的报告归你，但里面若夹带第三方版权内容仍受原权利人约束） |
 
 ---

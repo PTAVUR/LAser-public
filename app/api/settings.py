@@ -9,7 +9,8 @@ from dataclasses import replace
 from fastapi import APIRouter, HTTPException, Request
 from starlette.concurrency import run_in_threadpool
 
-from .remote import desktop_ok
+from . import as_bool
+from .remote import desktop_authorized
 
 from .. import log, state
 from ..remote_policy import LEASE
@@ -29,10 +30,49 @@ router = APIRouter()
 from .skills import _count_files
 
 
+# 远程会话不该看到的本机路径/网关/密钥提示。`/api/settings`、`remote-safe`
+# 和 `/api/status` 用同一份清单，避免一个端点脱敏、另一个原样下发。
+_PRIVATE_SETTING_KEYS = (
+    "env_path", "base_url", "sub_base_url", "fix_base_url",
+    "message", "skills_root", "runs_root", "workspace",
+    "read_dir", "write_dir", "read_dirs", "write_dirs", "default_paths",
+    "local_ai_home", "local_ai_ollama_url", "voice_home", "voice_service",
+    "doc_engine",
+)
+
+
+def _redacted_public(data: dict | None) -> dict:
+    out = dict(data or {})
+    for key in _PRIVATE_SETTING_KEYS:
+        out.pop(key, None)
+    out["remote"] = True
+    return out
+
+
+def _redacted_models() -> dict:
+    """模型库给远程的最小视图：名称/启用状态够用，网关地址不下发。"""
+    pub = dict(model_public(CONFIG) or {})
+    # 顶层 `path` 是 models.json 的绝对路径，远程视图不能带出去。
+    pub.pop("path", None)
+    for group in ("providers", "items"):
+        for item in pub.get(group) or []:
+            if isinstance(item, dict):
+                for key in ("base_url", "api_key", "key", "env_path"):
+                    item.pop(key, None)
+    return pub
+
+
 @router.get("/api/settings")
-def get_settings():
-    """返回当前接入配置（Key 只给打码后的形式）。"""
-    return CONFIG.public()
+def get_settings(request: Request):
+    """返回当前接入配置（Key 只给打码后的形式）。
+
+    远程会话拿到的是脱敏视图：路径、完整网关 URL 等桌面信息不下发；
+    远程仍能读到模型名/是否就绪等界面必需字段。
+    """
+    data = CONFIG.public()
+    if not desktop_authorized(request):
+        data = _redacted_public(data)
+    return data
 
 
 # ── 手机端 API 配置（用户明确要求手机可自填，并选择同步哪些字段）──
@@ -153,7 +193,7 @@ async def mobile_api_set(payload: dict, request: Request):
     unknown = fields - _MOBILE_API_FIELDS
     if unknown:
         raise HTTPException(400, "不支持的字段：" + "、".join(sorted(unknown)))
-    if (not desktop_ok(request)
+    if (not desktop_authorized(request)
             and ({"base_url", "api_key"} & fields)
             and not LEASE.active()):
         raise HTTPException(
@@ -162,7 +202,7 @@ async def mobile_api_set(payload: dict, request: Request):
     base = str(payload.get("base_url") or "").strip()
     model = str(payload.get("model") or "").strip()
     key = str(payload.get("api_key") or "").strip()
-    remote = not desktop_ok(request)
+    remote = not desktop_authorized(request)
     base_changed = bool(
         "base_url" in fields
         and _url_origin(base) != _url_origin(CONFIG.base_url))
@@ -476,13 +516,13 @@ def local_ai_bench(payload: dict | None = None):
 
 @router.post("/api/settings")
 def save_settings(payload: dict):
-    mock = bool(payload.get("mock"))
+    mock = as_bool(payload.get("mock"))
     api_key = (payload.get("api_key") or "").strip()
     base_url = (payload.get("base_url") or "").strip()
     model = (payload.get("model") or "").strip()
     # 「用回内置备用 Key」：显式清空自己那把。否则表单留空会被当成"沿用"，
     # 填过自己 Key 的人就再也退不回备用那把了（实测踩到）。
-    use_fallback = bool(payload.get("use_fallback"))
+    use_fallback = as_bool(payload.get("use_fallback"))
 
     if not mock:
         if not use_fallback and not api_key and not CONFIG.key():
@@ -502,16 +542,16 @@ def save_settings(payload: dict):
         apply_settings(
             api_key, base_url, model, mock,
             wait_hint=None if payload.get("wait_hint") is None
-            else bool(payload.get("wait_hint")),
+            else as_bool(payload.get("wait_hint")),
             wait_hint_music=None if payload.get("wait_hint_music") is None
-            else bool(payload.get("wait_hint_music")),
+            else as_bool(payload.get("wait_hint_music")),
             fx_scroll=None if payload.get("fx_scroll") is None
-            else bool(payload.get("fx_scroll")),
+            else as_bool(payload.get("fx_scroll")),
             fx_overshoot=None if payload.get("fx_overshoot") is None
-            else bool(payload.get("fx_overshoot")),
+            else as_bool(payload.get("fx_overshoot")),
             # 跑完提示音：前端不传就保持原值（和上面几个开关同一套约定）
             notify_sound=None if payload.get("notify_sound") is None
-            else bool(payload.get("notify_sound")),
+            else as_bool(payload.get("notify_sound")),
         )
     except OSError as e:
         raise HTTPException(500, f"写入配置失败（{CONFIG.env_path}）：{e}") from e
@@ -560,11 +600,20 @@ def save_remote_safe(payload: dict, request: Request):
                 raise HTTPException(400, "模型库里没有这一条")
             if item.get("is_plugin"):
                 raise HTTPException(400, "插件提供的模型不能从远程切换")
-            if (not desktop_ok(request) and not LEASE.active()
-                    and (item.get("base_url") != CONFIG.base_url
-                         or item.get("model") != CONFIG.model)):
+            # 公开视图不含明文 Key；从模型库原始条目里比一把，避免“同一个
+            # 网关、同一个模型、只换 Key”被当成普通切换而绕过租约。
+            from ..models import load as _load_models
+
+            raw_items = _load_models(CONFIG).get("items") or []
+            raw_item = next((x for x in raw_items if x.get("id") == model_id), {})
+            item_key = str(raw_item.get("api_key") or raw_item.get("key") or "").strip()
+            changed = (item.get("base_url") != CONFIG.base_url
+                       or item.get("model") != CONFIG.model
+                       or item_key != str(CONFIG.own_key() or "").strip())
+            if (not desktop_authorized(request) and not LEASE.active()
+                    and changed):
                 raise HTTPException(
-                    403, "远程切换不同网关/模型的条目需要电脑开启 30 分钟临时写入。")
+                    403, "远程切换不同网关/模型/Key 的条目需要电脑开启 30 分钟临时写入。")
             old_model_id = str(data.get("active") or "")
         # 这两个写入各自是原子的，但合在一起不是。先确定模型合法，再写；
         # 后一步失败就把前一步回滚，避免“开关改了、模型没换”这种半套配置。
@@ -596,7 +645,8 @@ def save_remote_safe(payload: dict, request: Request):
           peer=request.client.host if request.client else "",
           path="/api/settings/remote-safe",
           detail="model=" + (model_id or "unchanged"))
-    return {"ok": True, **CONFIG.public(), "models": model_public(CONFIG)}
+    return {"ok": True, **_redacted_public(CONFIG.public()),
+            "models": _redacted_models()}
 
 
 @router.post("/api/settings/network")
@@ -639,8 +689,10 @@ def save_parallel(payload: dict):
             parallel_net=payload.get("parallel_net"),
             parallel_delegate=payload.get("parallel_delegate"),
         )
-    except (OSError, TypeError, ValueError) as e:
+    except OSError as e:
         raise HTTPException(500, f"写入配置失败（{CONFIG.env_path}）：{e}") from e
+    except (TypeError, ValueError) as e:
+        raise HTTPException(400, f"并行设置参数不合法：{e}") from e
     return {"ok": True, **CONFIG.public()}
 
 
@@ -736,19 +788,21 @@ def save_splash(payload: dict | None = None):
     try:
         apply_splash_settings(
             screen=None if body.get("screen") is None else str(body.get("screen")),
-            enabled=None if body.get("enabled") is None else bool(body.get("enabled")),
+            enabled=None if body.get("enabled") is None else as_bool(body.get("enabled")),
             mode=None if body.get("mode") is None else str(body.get("mode")),
             theme=None if body.get("theme") is None else str(body.get("theme")),
             speed=None if body.get("speed") is None else float(body.get("speed")),
-            voice=None if body.get("voice") is None else bool(body.get("voice")),
+            voice=None if body.get("voice") is None else as_bool(body.get("voice")),
             volume=None if body.get("volume") is None else float(body.get("volume")),
-            sound=None if body.get("sound") is None else bool(body.get("sound")),
-            skip=None if body.get("skip") is None else bool(body.get("skip")),
-            confirm=None if body.get("confirm") is None else bool(body.get("confirm")),
+            sound=None if body.get("sound") is None else as_bool(body.get("sound")),
+            skip=None if body.get("skip") is None else as_bool(body.get("skip")),
+            confirm=None if body.get("confirm") is None else as_bool(body.get("confirm")),
             identity=None if body.get("identity") is None else str(body.get("identity")),
         )
-    except (OSError, TypeError, ValueError) as e:
+    except OSError as e:
         raise HTTPException(500, f"写入配置失败（{CONFIG.env_path}）：{e}") from e
+    except (TypeError, ValueError) as e:
+        raise HTTPException(400, f"启动动画设置参数不合法：{e}") from e
     return {"ok": True, **splash.settings(), "available": splash.available()}
 
 

@@ -21,7 +21,8 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from . import log, state
 from .api import (conversations as api_conversations, data as api_data,
                   fix as api_fix, media as api_media, models as api_models,
-                  music as api_music, plugins as api_plugins, remote as api_remote,
+                  music as api_music, opendesign as api_opendesign,
+                  plugins as api_plugins, remote as api_remote,
                   runs as api_runs, schedules as api_schedules,
                   settings as api_settings, skills as api_skills,
                   usage as api_usage, voice as api_voice)
@@ -108,7 +109,7 @@ def _bootstrap_nav(request: Request) -> bool:
 _LOCAL_OPEN = {
     "/", "/login", "/splash", "/__desktop", "/logo.png", "/preview-window",
     "/manifest.json", "/sw.js", "/icon-180.png", "/icon-192.png",
-    "/icon-512.png", "/api/ping.gif", "/api/status", "/api/client-error",
+    "/icon-512.png", "/api/ping.gif", "/api/health", "/api/client-error",
     "/api/remote/ca.crt",
 }
 
@@ -132,6 +133,8 @@ def _guard_reject(request: Request, detail: str) -> JSONResponse:
 _REMOTE_ADMIN_PREFIXES = (
     "/api/settings", "/api/models", "/api/plugins", "/api/skills",
     "/api/local-ai", "/api/llm", "/api/fix", "/api/voice", "/api/plugin",
+    # OpenDesign 关联会执行本机程序，只允许桌面端触发。
+    "/api/opendesign",
     # 定时任务会脱离当前租约长期运行，不能让手机拿 30 分钟租约留一条后台任务。
     "/api/schedules",
 )
@@ -167,6 +170,13 @@ def _remote_admin_blocked(request: Request) -> bool:
         return True
     if path == "/api/notify":
         return True
+    # 一次清空全部历史/永久清空回收站属于不可逆批量操作，远程租约也不够。
+    if request.method == "DELETE" and path.rstrip("/") == "/api/runs":
+        return True
+    if (request.method == "DELETE"
+            and (path.startswith("/api/conversations/trash/")
+                 or path.startswith("/api/conversation/trash/"))):
+        return True
     return False
 
 
@@ -176,7 +186,8 @@ def _remote_admin_blocked(request: Request) -> bool:
 _DESKTOP_ONLY_PREFIXES = (
     "/api/settings", "/api/models", "/api/plugins", "/api/skills",
     "/api/schedules", "/api/local-ai", "/api/llm", "/api/fix", "/api/voice",
-    "/api/reveal", "/plugin-api", "/api/plugin", "/api/remote/pair", "/api/remote/lease",
+    "/api/reveal", "/plugin-api", "/api/plugin", "/api/opendesign",
+    "/api/remote/pair", "/api/remote/lease",
     "/api/remote/tailscale", "/api/remote/actions", "/api/remote/qr",
     # 媒体缓存的清空/统计只允许桌面。手机 API 配置是“远程可改、但必须
     # 租约+电脑确认”的入口，不能在这里一刀切；端点内部用 desktop_ok 判。
@@ -271,10 +282,13 @@ async def _guard_request(request: Request, call_next):
     # 在这个前提下桌面 Cookie 或公开页面才可信。
     local_trusted = local_peer and (desktop_ok or path in _LOCAL_OPEN)
     if local_peer and not desktop_ok and _desktop_only(request):
-        return JSONResponse(
-            status_code=403,
-            content={"detail": "该设置只接受桌面窗口访问。"},
-        )
+        # 手机页面需要轮询租约倒计时；仅放行这个只读 GET。
+        if not (request.method == "GET"
+                and path.rstrip("/") == "/api/remote/lease"):
+            return JSONResponse(
+                status_code=403,
+                content={"detail": "该设置只接受桌面窗口访问。"},
+            )
     # 远程开关关闭时，任何没有桌面 Cookie 的请求都拒绝 —— 包括本机反代/
     # Tailscale Serve 转进来的、Host 被改写成 127.0.0.1 的请求。
     if not remote_active and not local_trusted:
@@ -311,6 +325,18 @@ async def _guard_request(request: Request, call_next):
                     content={"detail": "未登录：先打开 /login，用配对码连接这台电脑。"},
                 )
             return RedirectResponse("/login", status_code=302)
+        # 远程会话也不能读取桌面管理接口/触发本机管理动作；
+        # remote-safe、租约倒计时、脱敏后的 /api/settings 是明确白名单。
+        remote_safe_get = (
+            request.method == "GET"
+            and (path.rstrip("/") == "/api/remote/lease"
+                 or path.rstrip("/") == "/api/settings")
+        )
+        if _desktop_only(request) and not remote_safe_get:
+            return JSONResponse(
+                status_code=403,
+                content={"detail": "该设置只允许在电脑本机访问。"},
+            )
         if _remote_write_required(request):
             if not LEASE.active():
                 audit("remote.write", False, peer=request.client.host if request.client else "",
@@ -481,21 +507,56 @@ async def _log_unhandled(request: Request, exc: Exception):
     )
 
 
+_CLIENT_ERR_LOCK = threading.Lock()
+_CLIENT_ERR_HITS: dict[str, list[float]] = {}
+_CLIENT_ERR_WINDOW = 60.0
+_CLIENT_ERR_MAX = 20
+_CLIENT_ERR_MAX_KEYS = 1024
+
+
+def _client_error_allowed(request: Request) -> bool:
+    """按来源限制前端报错的频率，避免未认证接口被刷爆日志/内存。"""
+    peer = api_remote._peer(request)[:64] or "?"
+    now = time.time()
+    with _CLIENT_ERR_LOCK:
+        hits = [t for t in _CLIENT_ERR_HITS.get(peer, [])
+                if now - t < _CLIENT_ERR_WINDOW]
+        if len(_CLIENT_ERR_HITS) > _CLIENT_ERR_MAX_KEYS:
+            stale = [k for k, v in _CLIENT_ERR_HITS.items()
+                     if not v or now - v[-1] >= _CLIENT_ERR_WINDOW]
+            for k in stale:
+                _CLIENT_ERR_HITS.pop(k, None)
+            if len(_CLIENT_ERR_HITS) >= _CLIENT_ERR_MAX_KEYS and peer not in _CLIENT_ERR_HITS:
+                oldest = min(_CLIENT_ERR_HITS, key=lambda k: _CLIENT_ERR_HITS[k][-1])
+                _CLIENT_ERR_HITS.pop(oldest, None)
+        if len(hits) >= _CLIENT_ERR_MAX:
+            _CLIENT_ERR_HITS[peer] = hits
+            return False
+        hits.append(now)
+        _CLIENT_ERR_HITS[peer] = hits
+        return True
+
+
 @app.post("/api/client-error")
-async def client_error(payload: dict):
+async def client_error(payload: dict, request: Request):
     """前端 JS 报错上报口。
 
     页面里的异常没有 console 可看（桌面端没有开发者工具），不主动上报就等于不存在。
     这里只做记录，不回任何敏感信息；服务只监听 127.0.0.1，不对外开放。
+    远程模式下这个口未认证可达，所以消息要清掉换行并加固定前缀，且按来源限速 ——
+    否则任何人都能往 laser.log 里注入伪造日志行或刷爆磁盘。
     """
-    kind = str(payload.get("kind") or "js")[:20]
-    msg = str(payload.get("message") or "")[:600]
-    stack = str(payload.get("stack") or "")[:3000]
+    if not _client_error_allowed(request):
+        return JSONResponse(status_code=429, content={"ok": False})
+    kind = re.sub(r"[^\w.-]", "", str(payload.get("kind") or "js"))[:20] or "js"
+    msg = (str(payload.get("message") or "")[:600]
+           .replace("\r", " ").replace("\n", " "))
+    stack = str(payload.get("stack") or "")[:3000].replace("\r", "")
     if msg:
         # 栈缩进一级，和 Python 侧 traceback 的排版一致，日志里一眼能分出
         # "哪一行是错误、哪几行是栈"
         tail = "".join("\n    " + ln for ln in stack.splitlines()) if stack else ""
-        log.warn(f"frontend/{kind}", msg + tail)
+        log.warn(f"frontend/{kind}", "[client-error] " + msg + tail)
     return {"ok": True}
 
 
@@ -712,10 +773,16 @@ def ping():
     )
 
 
+@app.get("/api/health")
+def health():
+    """无敏感字段的探活口：桌面启动/自检用它，避免为了探活而放开 /api/status。"""
+    return {"ok": True, "app": "LAser"}
+
+
 @app.get("/api/status")
-def status():
+def status(request: Request):
     ok, msg = CONFIG.ready()
-    return {
+    payload = {
         "ready": ok,
         "message": msg,
         "mock": CONFIG.mock,
@@ -732,10 +799,26 @@ def status():
         "read_dirs": [str(p) for p in CONFIG.read_dirs],
         "write_dirs": [str(p) for p in CONFIG.write_dirs],
         "default_paths": CONFIG.default_paths,
-        "skills": [s.public() for s in getattr(state.REGISTRY, "skills", [])],
+        "skills": [s.public() for s in getattr(state.REGISTRY, "skills", [])
+                    if not getattr(s, "hidden", False)],
         "skills_root": str(CONFIG.skills_root),
         "doc_engine": _doc_engine_status(),
     }
+    # 远程会话也需要 ready/mock/fx/skills 来画界面，但不能拿到本机路径/网关。
+    # 这里按请求身份脱敏，而不是把整条接口设成桌面专属，免得远程界面半残。
+    if not api_remote.desktop_authorized(request):
+        for key in ("base_url", "read_dir", "write_dir", "read_dirs",
+                    "write_dirs", "default_paths", "skills_root",
+                    "max_steps", "max_replans", "doc_engine"):
+            payload.pop(key, None)
+        payload["message"] = "已就绪" if ok else "模型未就绪"
+        for skill in payload.get("skills") or []:
+            if isinstance(skill, dict):
+                skill.pop("path", None)
+                for sub in skill.get("subskills") or []:
+                    if isinstance(sub, dict):
+                        sub.pop("path", None)
+    return payload
 
 
 def _doc_engine_status() -> dict:
@@ -760,6 +843,7 @@ app.include_router(api_voice.router)
 app.include_router(api_runs.router)
 app.include_router(api_conversations.router)
 app.include_router(api_plugins.router)
+app.include_router(api_opendesign.router)
 app.include_router(api_schedules.router)
 app.include_router(api_usage.router)
 
@@ -772,6 +856,9 @@ try:
     # bind_app 之后，`load` 会顺带把插件接口挂上（每次真重载都重挂，见 bind_app 注释）
     _PLUGIN_HOST.bind_app(app)
     _PLUGIN_HOST.load(CONFIG)
+    # load 在 state 导入期可能已经执行过（_loaded=True 会早退）；这里显式再挂一次，
+    # 否则重启后原生插件的 HTTP 路由不会出现在新 app 上。
+    _PLUGIN_HOST.include_routes(app)
     _n = _PLUGIN_HOST.route_count()
     if _n:
         print(f"[插件] 挂载了 {_n} 条插件接口")

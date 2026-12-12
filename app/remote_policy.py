@@ -92,3 +92,5 @@ def audit(action: str, allowed: bool, *, peer: str = "", path: str = "",
                 f.write(line)
     except Exception:  # noqa: BLE001
         pass
+
+

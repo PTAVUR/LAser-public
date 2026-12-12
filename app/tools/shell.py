@@ -53,6 +53,21 @@ def _run_command(ctx: ToolContext, command: str, workdir: str = "",
             ok=False, error_code="DANGEROUS_COMMAND",
             error="这条命令会格式化/关机/删除盘符或注册表，已直接拒绝。",
         )
+    if bool(getattr(ctx, "remote", False)):
+        # 远程任务默认禁用 shell：租约只代表“可以写文件”，不代表可以执行命令。
+        # 高风险确认按钮在 API 层也只允许电脑端点，这里直接失败关闭，别让手机
+        # 等满 120 秒再被拒。
+        try:
+            from ..remote_policy import audit
+
+            audit("remote.shell", False, path="run_command",
+                  detail=command[:120])
+        except Exception:  # noqa: BLE001
+            pass
+        return ToolResult(
+            ok=False, error_code="REMOTE_SHELL_DISABLED",
+            error="远程任务不能执行本机命令；请在电脑桌面窗口发起，或让模型改用文件工具。",
+        )
     try:
         cwd = (ctx.sandbox.resolve(workdir, must_exist=True)
                if str(workdir or "").strip()
@@ -74,6 +89,14 @@ def _run_command(ctx: ToolContext, command: str, workdir: str = "",
         "description": str(description or "")[:160],
     })
     if not approved:
+        if bool(getattr(ctx, "remote", False)):
+            try:
+                from ..remote_policy import audit
+
+                audit("remote.shell.confirm", False, path="run_command",
+                      detail=command[:120])
+            except Exception:  # noqa: BLE001
+                pass
         return ToolResult(ok=False, error_code="USER_DENIED",
                           error="用户没有允许这条命令")
 
