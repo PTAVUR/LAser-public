@@ -316,6 +316,11 @@ def build(with_route: bool, with_scripts: bool, with_key: bool = False) -> int:
         if src.is_file():
             (DIST / "docs").mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, DIST / "docs" / doc)
+    # 启动旁白随包分发，权利说明也必须随包：复制成 docs/SPLASH_NOTICE.md。
+    splash_notice = ROOT / "web" / "splash" / "NOTICE.md"
+    if splash_notice.is_file():
+        (DIST / "docs").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(splash_notice, DIST / "docs" / "SPLASH_NOTICE.md")
 
     shutil.copy2(ROOT / ".env.example", DIST / ".env.example")
     # 预生成 .env：对方解压就能跑，不用先填 Key。
@@ -446,6 +451,9 @@ def verify(with_route: bool) -> list[str]:
 
     if with_route and not (DIST / "ext" / "route" / "planner.py").is_file():
         bad.append("要带路线程序，但 ext/route/planner.py 不在包里")
+
+    if not (DIST / "docs" / "SPLASH_NOTICE.md").is_file():
+        bad.append("缺少 docs/SPLASH_NOTICE.md（启动旁白的权利说明）")
 
     total = sum(p.stat().st_size for p in DIST.rglob("*") if p.is_file()) / 1048576
     print(f"\n包内合计 {total:.1f} MB")
