@@ -347,8 +347,8 @@ def build(with_route: bool = True) -> int:
         src = ROOT / d
         if not src.is_dir():
             continue
-        # 第三方真人语音不随源码包分发（授权不明确）。
-        skip = ("splash/audio",) if d == "web" else ()
+        # 启动旁白六段随源码包一起带；授权说明见 web/splash/NOTICE.md。
+        skip = ()
         n = copy_tree(src, DIST / d, skip_rel=skip)
         total += n
         print(f"  复制 {d}/（{n} 个文件）")
@@ -417,7 +417,7 @@ def verify() -> list[str]:
         if (DIST / forbidden).exists():
             bad.append(f"把自己的东西打进去了：{forbidden}")
     # 第三方语音/抓取数据授权不清晰，源码包不随附（见 THIRD_PARTY_NOTICES.md）。
-    for forbidden in ("web/splash/audio", "ext/route/cache/web",
+    for forbidden in ("ext/route/cache/web",
                       "ext/route/data/schedule", "data/splash"):
         if (DIST / forbidden).exists():
             bad.append(f"把不该分发的第三方素材打进去了：{forbidden}")

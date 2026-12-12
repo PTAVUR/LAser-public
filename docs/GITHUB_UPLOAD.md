@@ -46,15 +46,15 @@ git ls-files | Select-String -Pattern '(^|/)(\.env|models\.json|workspace/|relea
 
 以下内容不是 MIT，上传/分发前需要确认授权，不能直接当成本项目代码发布：
 
-- `web/splash/audio/`：第三方真人语音，`web/splash/NOTICE.md` 已注明权利不清晰。
+- `web/splash/audio/`：第三方真人语音，`web/splash/NOTICE.md` 已注明权利不清晰。发布包会带上这 6 段，必须同时保留该 NOTICE。
 - `skills/.trash/teach__*`：用户课程内容。
 - `demo-550c-boot/` 中的 UEG 标识/脚本（工作区已删除，但历史提交仍可能保留）。
 - `ext/route/cache/web/station_name.js`、`ext/route/data/schedule/`：路线程序抓取数据，NOTICE 明确不得再分发；当前工作区未跟踪，源码包也已排除。
 - 移动端 `marked.umd.js`、`purify.min.js`、AndroidX 依赖已在 `THIRD_PARTY_NOTICES.md` 补声明。
 
-**当前仍被 Git 跟踪、但授权不清晰的素材**（只改工作区不够，必须从索引/历史处理）：
+**当前仍被 Git 跟踪、但授权不清晰的素材**：
 
-- `web/splash/audio/en/*.mp3`（6 个）
+- `web/splash/audio/en/*.mp3`（6 个）：**保留**，发布包会带上；再分发时保留 `web/splash/NOTICE.md`。
 - `data/splash/ref-original.wav`、`data/splash/takes/en/*.wav`（8 个）
 - `skills/.trash/teach__*`（9 个，用户课程）
 - `demo-550c-boot/*`（7 个，工作区已删除）

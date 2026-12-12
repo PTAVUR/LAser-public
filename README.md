@@ -218,7 +218,7 @@ LAser 会把你的每一段对话存成独立记录（保存在 `workspace/conve
 
 ### 启动动画
 
-源码运行时启动动画可带英文旁白；发布包按 `laser.spec`/`make_dev_kit.py` 构建时会排除 `web/splash/audio`（音频权利未清），只保留静态启动画面。按 `Esc` 或点右上角 `SKIP` 随时跳过。你可以在 **设置 → 启动动画** 里改它的样子（对应 `.env` 开关）：
+启动动画带 6 段英文旁白（`web/splash/audio/en/line-1..6.mp3`），源码版和发布包都会带上；前 5 段是第三方真人声，第 6 段是本程序自制的克隆落幕词，授权边界见 `web/splash/NOTICE.md`。按 `Esc` 或点右上角 `SKIP` 随时跳过。你可以在 **设置 → 启动动画** 里改它的样子（对应 `.env` 开关）：
 
 - `SPLASH`：`on`（完整动画）/ `off`（只放静态图）/ `none`（什么都不显示直接进界面）
 - `SPLASH_MODE`：`always`（每次看）/ `daily`（每天只看一次）

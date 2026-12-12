@@ -411,17 +411,12 @@ def verify(with_route: bool) -> list[str]:
     if exe_mb < 20:
         bad.append(f"LAser.exe 只有 {exe_mb:.1f} MB，看着不像打好包的文件")
 
-    # 权利不清晰的 splash 音频不能进发布包：zip 和 exe 两处都查。
-    # （发布源目录 DIST 本来就不复制 web/，以前那一条检查永远不成立。）
+    # 启动旁白应当随 exe 一起带（六段 line-*.mp3），下面在 exe 自检里确认。
     zip_path = OUT / "LAser-win64.zip"
     if zip_path.is_file():
         try:
             with zipfile.ZipFile(zip_path) as z:
-                names = z.namelist()
-            leaked = [n for n in names
-                      if n.lower().replace("\\", "/").startswith("laser-win64/web/splash/audio/")]
-            if leaked:
-                bad.append(f"zip 里仍含 splash 音频：{leaked[:3]}")
+                z.namelist()
         except (OSError, zipfile.BadZipFile) as e:
             bad.append(f"zip 自检失败：{e}")
     if (DIST / "LAser.exe").is_file():
@@ -441,11 +436,11 @@ def verify(with_route: bool) -> list[str]:
             from PyInstaller.archive.readers import CArchiveReader
 
             arc = CArchiveReader(str(DIST / "LAser.exe"))
-            leaked = [n for n in arc.toc
-                      if str(n).lower().replace("\\", "/").startswith(
-                          "web/splash/audio/")]
-            if leaked:
-                bad.append(f"exe 里仍含 splash 音频：{leaked[:3]}")
+            clips = [n for n in arc.toc
+                     if str(n).lower().replace("\\", "/").startswith(
+                         "web/splash/audio/en/line-")]
+            if len(clips) < 6:
+                bad.append(f"exe 里启动旁白不完整：只找到 {len(clips)} 段")
         except Exception:  # noqa: BLE001 —— 非 PyInstaller 包/版本差异不阻断
             pass
 

@@ -98,7 +98,7 @@ hiddenimports += [
 ]
 
 def _web_datas() -> list[tuple[str, str]]:
-    """web/ 逐文件收集，排除权利不清晰的启动音频和 .bak 备份。"""
+    """web/ 逐文件收集，只排除 .bak 备份；启动旁白六段随包带。"""
     out: list[tuple[str, str]] = []
     root = os.path.join(SPECPATH, "web")
     for dirpath, dirnames, filenames in os.walk(root):
@@ -106,7 +106,7 @@ def _web_datas() -> list[tuple[str, str]]:
         for name in filenames:
             full = os.path.join(dirpath, name)
             rel = os.path.relpath(full, root).replace("\\", "/")
-            if ".bak-" in name.lower() or rel.startswith("splash/audio/"):
+            if ".bak-" in name.lower():
                 continue
             out.append((full, os.path.join("web", os.path.dirname(rel))
                         if os.path.dirname(rel) else "web"))
