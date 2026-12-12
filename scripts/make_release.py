@@ -40,7 +40,7 @@ DIST = OUT / "LAser-win64"
 # 这两个中性默认值必须与 .env.example / app.config 保持一致。
 DEFAULT_BASE_URL = "https://api.deepseek.com/v1"
 DEFAULT_MODEL = "deepseek-chat"
-DOCS = ("ORCHESTRATOR.md", "REMOTE.md", "TAILSCALE.md")
+DOCS = ("ORCHESTRATOR.md", "REMOTE.md", "TAILSCALE.md", "LOCAL_OFFICE_KIT.md")
 # 路线程序只随包带代码/说明：NOTICE.md 明确写了 cache/web/station_name.js 等
 # 抓取数据不得再分发。首次查询时 planner 会按需联网获取。
 ROUTE_FILES = ("planner.py", "app.py", "scrape.py", "README.md", "NOTICE.md")
