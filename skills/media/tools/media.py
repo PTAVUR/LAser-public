@@ -83,13 +83,17 @@ class _MediaError(Exception):
 def _mpv(ctx: ToolContext) -> Path:
     cfg = getattr(ctx, "cfg", None)
     raw = getattr(cfg, "mpv_exe", None) if cfg else None
-    if not raw or not Path(raw).is_file():
-        raise _MediaError(
-            "NO_ENGINE",
-            f"没找到 mpv：{raw}。装好 mpv 后把 exe 路径填进 .env 的 MPV_EXE"
-            "（或加进 PATH），然后重开程序。",
-        )
-    return Path(raw)
+    path = Path(raw) if raw else Path("")
+    if not path.is_file():
+        # 只有用户明确配置了目录才显示路径；未配置时只给安装/配置提示，
+        # 不能把开发者机器上的候选目录当成"本机路径"报出来。
+        if str(path.parent) not in ("", "."):
+            msg = (f"没找到 mpv：{path}。检查 .env 的 MPV_EXE 是否指向真实存在的 exe。")
+        else:
+            msg = ("没找到 mpv。装好 mpv 后把 exe 路径填进 .env 的 MPV_EXE"
+                   "（或加进 PATH），然后重开程序。")
+        raise _MediaError("NO_ENGINE", msg)
+    return path
 
 
 def _foobar(ctx: ToolContext) -> Path | None:

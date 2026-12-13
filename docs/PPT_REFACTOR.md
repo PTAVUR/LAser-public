@@ -66,7 +66,7 @@ app/tools/pptx_render.py （底层 python-pptx 几何渲染）
 
 ## 删除与备份
 
-- 旧代码备份：`F:\LAser\_backup\ppt_refactor_20261208_130315`
+- 旧代码备份：`<LAser 仓库>\_backup\ppt_refactor_20261208_130315`
 - 已删除缓存：
   - `workspace/preview_cache`（500 个文件，28.5 MB）
   - `workspace/cache/plans`（14 个文件）

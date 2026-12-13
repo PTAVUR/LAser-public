@@ -3,7 +3,7 @@ r"""检查手写外壳是否跟得上生产 Orchestrator。
 
 用法：
 
-    cd F:\LAser
+    cd <LAser 仓库>
     python docs\手写主循环\check_orchestrator_shell.py
     python docs\手写主循环\check_orchestrator_shell.py app\orchestrator_loop.py
 

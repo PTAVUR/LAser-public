@@ -44,14 +44,14 @@
 - `loop_skeleton.py` 不能直接跑；另外两个文件能直接运行，用假模型和假工具演示，不依赖网络、数据库或 API Key。
 
 ```powershell
-cd F:\LAser\docs\手写主循环
+cd <LAser 仓库>\docs\手写主循环
 python loop_plan_execute.py
 python loop_react.py          # 纯 ReAct
 python loop_react.py hybrid   # 混合版：带 Plan steps 的 ReAct
 # 手写时先编辑 loop_skeleton.py，不要直接改参考实现
 
 # 最新架构：先对齐外壳，再逐方法填
-cd F:\LAser
+cd <LAser 仓库>
 python docs\手写主循环\check_orchestrator_shell.py
 # 复制到 app/orchestrator_loop.py 后，检查 app 那份：
 python docs\手写主循环\check_orchestrator_shell.py app\orchestrator_loop.py

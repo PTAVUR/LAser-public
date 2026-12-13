@@ -3,7 +3,7 @@ r"""检查经典 executor 手写外壳是否跟得上生产 `_Run`。
 
 用法：
 
-    cd F:\LAser
+    cd <LAser 仓库>
     python docs/手写主循环/check_executor_shell.py
     python docs/手写主循环/check_executor_shell.py app/executor_loop.py
 

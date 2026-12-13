@@ -4,7 +4,7 @@
 
 - **状态：已恢复并完成当前可做的代码整改；只剩真机/外部环境验证与发布动作。**
 - 本阶段已重打 exe 并跑发布包自检；没有同步 `public`、没有 `git commit` / `git push`。
-- 代码改动已经落在 `F:\LAser` 工作区；最新全量自测 **393/393 通过**（`fix26`），`workspace/runs` 与 `workspace/output` 前后不增长。
+- 代码改动已经落在 `<LAser 仓库>` 工作区；最新全量自测 **393/393 通过**（`fix26`），`workspace/runs` 与 `workspace/output` 前后不增长。
 - Step 1～7 的代码项已完成（4.7 为内存限速策略、5.1/5.9 为真机项、5.7/旧构建为用户确认项）；Step 1.10 / 5.1 Android `wrap()` 仍需真机/JS bridge 复现。
 
 ## 1. 验证状态（必须如实看待）
@@ -214,7 +214,7 @@
 
 - **OpenDesign 权限已做兼容修复**：daemon 对 workspace 绑定的自带 design-system 仍会返回 `WORKSPACE_DESIGN_SYSTEM_PERMISSION_DENIED`；LASer 现在对 `od://design-systems/<id>/DESIGN.md` 改从 OpenDesign 安装目录的 `resources/open-design/design-systems` 只读回退，已实测 `agentic` 的 3034 字 DESIGN.md 可读取并解析主题。第三方/工作区自建设计系统仍需 OpenDesign 自身权限。
 - **exe 已重打**：`LAser.exe` 72,069,597 B，SHA256 `B71169CA443DFD8186F7935C7EDA9FE335AB5A11C6332D7D5D199AEC498ED771`；`release/LAser-win64.zip` 143,684,549 B，发布自检通过（zip/exe 内无 splash 音频、无 `.bak-*`）。
-- **public 未同步**：源码修复只在 `F:\LAser`，`public` 仍是上一版。
+- **public 未同步**：源码修复只在 `<LAser 仓库>`，`public` 仍是上一版。
 - **未 commit / push**：所有改动都在工作区。
 - **工作区测试隔离**：本轮全量测试使用临时目录，`workspace/runs` 与 `workspace/output` 前后保持 78/30；后续重跑仍应确认不新增真实 run/output。
 - **Android 真机**：已通过 adb 安装最新 release APK 并启动，未出现 `FATAL EXCEPTION`/`NetworkOnMainThreadException`；但远程页配对会话未在本次自动化中完整跑通，语音/同步/通知仍需在已登录远程页上人工点一次。
@@ -286,7 +286,7 @@
 
 ## 2026-12-10 复核收尾：runs.py 注释重建 + 最终 exe
 
-`app/api/runs.py` 在批量替换时曾因 PowerShell 按 GBK 读取 UTF-8 而损坏；已从当时的编译缓存恢复全部字符串/文档字符串，并用 `F:\LAser-public` 的同名函数注释按“代码行骨架”回贴了 97 行注释，新增的远程可见性/备份保护等函数补了简短说明。行为与消息已恢复，`compileall`、`ruff F,E9`、自测均通过；注释措辞与原稿不会逐字一致。
+`app/api/runs.py` 在批量替换时曾因 PowerShell 按 GBK 读取 UTF-8 而损坏；已从当时的编译缓存恢复全部字符串/文档字符串，并用 `<LAser-public 仓库>` 的同名函数注释按“代码行骨架”回贴了 97 行注释，新增的远程可见性/备份保护等函数补了简短说明。行为与消息已恢复，`compileall`、`ruff F,E9`、自测均通过；注释措辞与原稿不会逐字一致。
 
 最终自测：**395/395**，工作区 `runs` 80→80、`output` 31→31。
 

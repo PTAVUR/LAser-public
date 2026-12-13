@@ -1,7 +1,7 @@
 # Orchestrator 验证报告（A 组基线）
 
-> 日期：2026-12-04  
-> 环境：`F:\LAser`，学校网关 `deepseek-v4-flash` 作执行模型  
+> 日期：2026-12-04
+> 环境：`<LAser 仓库>`，学校网关 `deepseek-v4-flash` 作执行模型
 > 目的：以 A 组（不走独立 planner）为基线，验证 Orchestrator + Qwen planner 对任务完成速度、质量和稳定性的影响。
 
 ---
@@ -246,10 +246,10 @@
 
 ## 7. 运行记录
 
-- 完整结果：`C:\Users\AVUR\AppData\Local\Temp\orch_pilot\final_matrix.json`
-- 全部尝试：`C:\Users\AVUR\AppData\Local\Temp\orch_pilot\all_results.json`
-- A T1 复读原文：`C:\Users\AVUR\AppData\Local\Temp\A_T1_reasoning.txt`
-- A T5 复读原文：`C:\Users\AVUR\AppData\Local\Temp\A_T5_reasoning.txt`
+- 完整结果：`<临时目录>\orch_pilot\final_matrix.json`
+- 全部尝试：`<临时目录>\orch_pilot\all_results.json`
+- A T1 复读原文：`<临时目录>\A_T1_reasoning.txt`
+- A T5 复读原文：`<临时目录>\A_T5_reasoning.txt`
 
 关键运行 ID：
 
@@ -281,7 +281,7 @@
 - 架构：Orchestrator + 独立 planner + 复核开启；
 - 外部能力全部用本地 fixture / mock：联网搜索、路线、旅行、格式检索、造课；
 - 每个任务 1 次，共 30 个任务族；失败步骤按“跳过”继续，联网/写盘按预授权处理；
-- 运行记录在 `F:\LAser\workspace\runs\rep-*`。
+- 运行记录在 `<LAser 仓库>\workspace\runs\rep-*`。
 
 ### 9.2 结果
 
@@ -336,8 +336,8 @@
 - 任务：T1、T2、T3、T5、T6、T7，每个 arm 各 1 次；A/D 共 12 次。
 - 配置：`mock=False`、计划缓存关闭、并行关闭、`max_replans=2`、`max_wall_s=600`。
 - 结果文件：
-  - `C:\Users\AVUR\AppData\Local\Temp\orch_pilot\ad_recheck_final_2026-12-05.json`
-  - `C:\Users\AVUR\AppData\Local\Temp\orch_pilot\ad_recheck_analysis.json`
+  - `<临时目录>\orch_pilot\ad_recheck_final_2026-12-05.json`
+  - `<临时目录>\orch_pilot\ad_recheck_analysis.json`
 
 ### 10.2 最终结果
 
@@ -454,7 +454,7 @@
 
 ### 11.4 回归结果
 
-- 30 个任务族：**30/30 `done`**；`missing_col`、`missing_file` 均变为 0 秒澄清，不再静默替换/换文件。最终汇总：`C:\Users\AVUR\AppData\Local\Temp\repetition_suite\final_30_2026-12-05.json`。
+- 30 个任务族：**30/30 `done`**；`missing_col`、`missing_file` 均变为 0 秒澄清，不再静默替换/换文件。最终汇总：`<临时目录>\repetition_suite\final_30_2026-12-05.json`。
 - `ranking` 首次复跑曾出现 20,914 字推理、42 字短句重复 15 次；补短段落检测后重跑 **60.1s / 3 步 / 无文件**，不再生成未要求的报告，`top_repeat` 降到 2×56。
 - `tool_make` 从 58.3s 的 294 字段落复读降为 **43.6s、tool_list + tool_run、产出 uppercase.txt**。
 - `kb` 从 100.9s 的 110 字段落复读降为 **24.3s、2 次检索、无文件**。
@@ -477,8 +477,8 @@
 - 使用修改后的最终代码：技能按需加载、核心 `PLAN_SYSTEM` 4,346 字、工具元数据串行、缺文件/缺列前置判断、短段落复读检测。
 - A：classic，无独立 planner；D：学校 deepseek planner + 学校 deepseek worker。
 - 任务 T1/T2/T3/T5/T6/T7，各 1 次，共 12 次；学校 `deepseek-v4-flash`。
-- 结果：`C:\Users\AVUR\AppData\Local\Temp\orch_pilot\ad_after_prompt_recheck.json`
-- 分析：`C:\Users\AVUR\AppData\Local\Temp\orch_pilot\ad_recheck_analysis.json`
+- 结果：`<临时目录>\orch_pilot\ad_after_prompt_recheck.json`
+- 分析：`<临时目录>\orch_pilot\ad_recheck_analysis.json`
 
 ### 12.2 任务表现
 
@@ -534,7 +534,7 @@ T6 仍是 0 秒确定性澄清，不调用模型。排除 T6 后平均耗时：A
 - A：classic，无独立 planner；B：Qwen4 Max planner + 学校 deepseek worker，复核关闭；
 - C：同 B，复核开启；D：学校 deepseek planner + 学校 deepseek worker，复核关闭。
 - 任务 T1/T2/T3/T5/T6/T7，每组 1 次，共 24 次。
-- 汇总文件：`C:\Users\AVUR\AppData\Local\Temp\orch_pilot\abcd_after_prompt_recheck.json`
+- 汇总文件：`<临时目录>\orch_pilot\abcd_after_prompt_recheck.json`
 
 ### 13.2 汇总
 
@@ -578,7 +578,7 @@ T6 仍是 0 秒确定性澄清，不调用模型。排除 T6 后平均耗时：A
 5. **prompt 瘦身对四组都生效**：四组平均总 token 都在 6.0k~6.9k，而旧 pilot 是 A 21.1k / B 22.0k / C 30.7k / D 21.5k；省下的主要是技能全文和常驻规则。
 6. **任务速度有随机性**：A T5 5.8s、D T5 40.9s，单次结果不能证明模型绝对快慢；但 B/C 的中位数明显优于 A/D。
 
-> 修前/修后四组逐项、A=100 归一化指数和逐任务明细，见：`F:\LAser\docs\orchestrator协作与prompt修改实测.md`
+> 修前/修后四组逐项、A=100 归一化指数和逐任务明细，见：`<LAser 仓库>\docs\orchestrator协作与prompt修改实测.md`
 
 
 

@@ -43,7 +43,7 @@
 ## 0. 每次动手前：先跑对齐检查
 
 ```powershell
-cd F:\LAser
+cd <LAser 仓库>
 python docs\手写主循环\check_orchestrator_shell.py
 
 # 已复制到 app/orchestrator_loop.py 后，检查 app 那份：
@@ -243,7 +243,7 @@ Orchestrator 在 7 之前多一步：
 ### 6.1 静态
 
 ```powershell
-cd F:\LAser
+cd <LAser 仓库>
 python -m compileall -q app
 python -m ruff check --select F,E9 app
 ```
@@ -251,7 +251,7 @@ python -m ruff check --select F,E9 app
 ### 6.2 自测
 
 ```powershell
-cd F:\LAser
+cd <LAser 仓库>
 python scripts\selftest.py
 ```
 
@@ -361,7 +361,7 @@ from app.orchestrator import Orchestrator, run_agent
 运行：
 
 ```powershell
-cd F:\LAser
+cd <LAser 仓库>
 python docs\手写主循环\orchestrator_reference.py
 ```
 

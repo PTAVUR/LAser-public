@@ -3,7 +3,7 @@ r"""最新架构的完整可运行参考入口（不是教学假实现）。
 
 真正的完整参考实现是生产代码：
 
-    F:\LAser\app\orchestrator.py
+    <LAser 仓库>\app\orchestrator.py
 
 它包含 2166 行：规划模型 + 执行模型 + 自救 + 并行 + 复核 + 续跑 + 收尾。
 这个文件只做两件事：
@@ -17,7 +17,7 @@ r"""最新架构的完整可运行参考入口（不是教学假实现）。
     这个 reference 只做“可运行入口/兼容性验证”。
 
 用法：
-    cd F:\LAser
+    cd <LAser 仓库>
     python -c "from docs.手写主循环.orchestrator_reference import run_agent; print(run_agent)"
 
 切换最新架构：
@@ -31,7 +31,7 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-# 本文件在 F:\LAser\docs\手写主循环\ 下；parents[2] = F:\LAser
+# 本文件在 <LAser 仓库>\docs\手写主循环\ 下；parents[2] = <LAser 仓库>
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))

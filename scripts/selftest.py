@@ -623,6 +623,8 @@ def main() -> int:
     case("上下文占比：只算当前路径，工具开销算进去，超限封顶 100%")(lambda: _ok(_context_meter()))
     case("格式转换：清 Electron 环境变量、署名带出、缺程序不报错")(lambda: _ok(_convert_skill_wiring()))
     case("音视频：解析 mpv 输出、时间写法、界面标签不点软件名")(lambda: _ok(_media_skill_wiring()))
+    case("外部工具缺依赖时不显示开发机绝对路径")(lambda: _ok(_external_paths_portable()))
+    case("对话/命令结束后清掉正在规划与运行中")(lambda: _ok(_chat_finish_clears_planning()))
     case("插件框架：坏插件不拖垮、重名/抢路由被拒、白名单三态")(lambda: _ok(_plugin_framework()))
     case("插件市场：来源解析/解包安全/清单推导/依赖桩")(lambda: _ok(_plugin_market()))
     case("dsh 插件适配：命令/工具/提示词真的接进来")(lambda: _ok(_dsh_adapters()))
@@ -2732,7 +2734,7 @@ def _internal_error_points_to_file() -> bool:
     r = reg.call("boom_tool", {}, ctx)
     err = r.error or ""
     # 路径形态不必写死：traceback 里的文件名是**编译期**的 co_filename，
-    # 从别的目录 import 时会是 `F:/LAser/app/tools/chart.py`（2026-11-23 实测）。
+    # 从别的目录 import 时会是 `<LAser 仓库>/app/tools/chart.py`（2026-11-23 实测）。
     # 这条用例要守的是"带文件:行号"，不是"相对路径"。
     import re as _re
 
@@ -7514,6 +7516,49 @@ def _conv_concurrent_add() -> bool:
     return bool(no_dup and count_ok and tree_ok)
 
 
+def _external_paths_portable() -> bool:
+    """外部程序缺依赖时不能把开发机目录当成本机路径显示。
+
+    2026-12-13 用户报：别人电脑上音视频技能显示
+    `D:/<开发机目录>/ffmpeg/mpv/mpv.exe`。根因是公共源码里写死了开发机候选路径，
+    而且找不到时仍返回第一个候选。这里钉住：源码无开发机目录；未配置时
+    只显示裸文件名；用户明确配置了但文件不存在时，才显示用户自己的路径。
+    """
+    from dataclasses import replace
+
+    from app.skills import _NEED_CHECKS
+
+    cfg_text = (ROOT / "app" / "config.py").read_text(encoding="utf-8")
+    env_text = (ROOT / ".env.example").read_text(encoding="utf-8")
+    assert "有用的" not in cfg_text, "config.py 仍含开发机目录"
+    assert "D:/" not in env_text and "D:\\" not in env_text, ".env.example 仍含开发机示例路径"
+
+    bare, why = _NEED_CHECKS["media_tools"](
+        replace(CONFIG, mpv_exe=Path("mpv.exe")))
+    assert bare is False
+    assert "D:" not in why and "C:" not in why, why
+
+    bare2, why2 = _NEED_CHECKS["flyingmouse"](
+        replace(CONFIG, flyingmouse_exe=Path("FlyingMouse Format.exe")))
+    assert bare2 is False
+    assert "D:" not in why2 and "C:" not in why2, why2
+
+    bad, why3 = _NEED_CHECKS["media_tools"](
+        replace(CONFIG, mpv_exe=Path("Z:/nope/mpv.exe")))
+    assert bad is False and "mpv.exe" in why3 and "nope" in why3, why3
+    return True
+
+
+def _chat_finish_clears_planning() -> bool:
+    """对话/命令结束后不能还显示"正在规划…"或"运行中"。"""
+    html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
+    return bool(
+        'ev.kind === "command" || ev.kind === "chat"' in html
+        and 'resetUI 留下的"正在规划' in html
+        and 'ev.status === "cancelled" ? "已停止" : "已结束"' in html
+    )
+
+
 def _media_skill_wiring() -> bool:
     """音视频技能：解析、时间写法、界面标签不点软件名（2026-11-01）。
 
@@ -7583,10 +7628,9 @@ def _media_skill_wiring() -> bool:
     # ④ 依赖检查
     from app.skills import _NEED_CHECKS
 
-    ok_here, _why = _NEED_CHECKS["media_tools"](CONFIG)
     bad, reason = _NEED_CHECKS["media_tools"](
         replace(CONFIG, mpv_exe=Path("Z:/nope/mpv.exe")))
-    need_ok = ok_here and (bad is False) and "没找到" in reason
+    need_ok = (bad is False) and "没找到" in reason
 
     return bool(parsed_video and parsed_audio and parsed_empty and times
                 and clean_label and same_label and has_notice and code_credit and need_ok)
@@ -7622,10 +7666,9 @@ def _convert_skill_wiring() -> bool:
     # 依赖检查：真的路径 → 可用；瞎编一个 → 不可用且给原因
     from app.skills import _NEED_CHECKS
 
-    ok_here, _why = _NEED_CHECKS["flyingmouse"](CONFIG)
     bad, reason = _NEED_CHECKS["flyingmouse"](
         replace(CONFIG, flyingmouse_exe=Path("Z:/nope/FlyingMouse.exe")))
-    need_ok = ok_here and (bad is False) and "没找到" in reason
+    need_ok = (bad is False) and "没找到" in reason
 
     # 环境清理：这两个名字必须在子进程环境里消失
     cv = _load_convert_module()

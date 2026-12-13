@@ -8726,9 +8726,9 @@ function handle(ev){
     case "run_started":
       $("#live").dataset.has = "1";
       $("#runMeta").textContent = ev.mock ? "离线规则模式" : ev.model;
-      // 插件命令是"一问一答"，没有步骤。留着 resetUI 写的那句"正在规划…"
-      // 会让用户以为后面还有活儿要干。
-      if(ev.kind === "command"){ $("#steps").innerHTML = ""; }
+      // 插件命令 / 闲聊都是"一问一答"，没有步骤。留着 resetUI 写的那句
+      // "正在规划…"会让用户以为后面还有活儿要干。
+      if(ev.kind === "command" || ev.kind === "chat"){ $("#steps").innerHTML = ""; }
       break;
     case "plan": {
       clearWaitHint();                  // 计划出来了，等待期那句话到此为止
@@ -8948,9 +8948,17 @@ function handle(ev){
       if(state.sseWatch){ clearInterval(state.sseWatch); state.sseWatch=null; }
       setRunning(false);
       stopEta();
+      // 收尾后底栏不能继续写"运行中 <run_id>"：那是开始时的状态，
+      // 跑完/停止/失败都要立刻落到终态。
+      $("#runMeta").textContent = state.turnNo
+        ? `会话第 ${state.turnNo} 轮 · ${ev.status === "done" ? "已完成"
+            : ev.status === "cancelled" ? "已停止" : "已结束"}`
+        : "";
       renderUsage(ev.usage, ev.duration_ms);
       if(ev.kind === "chat"){
-        // 闲聊不显示"任务完成 · 共 N 步"这类运行摘要
+        // 闲聊不显示"任务完成 · 共 N 步"这类运行摘要；步骤区也要收掉
+        // resetUI 留下的"正在规划…"，否则回答完了还像在等计划。
+        $("#steps").innerHTML = "";
       }else if(ev.status==="done"){
         // 现在不再有"降级跑出结果"这条路：失败就是 error，成功就是真跑完了。
         // 0 兜底：老记录重放时缺 steps/replans 字段会显示 "undefined"。
@@ -9707,6 +9715,11 @@ function openRunStream(runId){
       clearInterval(state.sseWatch); state.sseWatch = null;
       addNotice("与后端的连接超过 60 秒没有消息，已停止等待；可以刷新页面再查看这次运行。", "err");
       setRunning(false);
+      const _sb = $("#steps");
+      if(_sb && _sb.textContent.includes("正在规划")){
+        _sb.innerHTML = '<div class="empty">与后端的连接中断了</div>';
+      }
+      $("#runMeta").textContent = "";
     }
   }, 5000);
   es.onerror = () => {
@@ -9717,6 +9730,11 @@ function openRunStream(runId){
       addNotice("与后端的连接已断开，本次运行可能已中断，请重新执行任务。", "err");
       if(state.sseWatch){ clearInterval(state.sseWatch); state.sseWatch=null; }
       setRunning(false);
+      const _sb = $("#steps");
+      if(_sb && _sb.textContent.includes("正在规划")){
+        _sb.innerHTML = '<div class="empty">与后端的连接中断了</div>';
+      }
+      $("#runMeta").textContent = "";
     }
   };
   return es;
@@ -10530,6 +10548,10 @@ async function _startRun(text, opts){
     // 顺手把文字放回输入框，他可以直接重发。
     if(mine && mine.parentNode){ mine.remove(); }
     rebuildRail();
+    // 请求都没发出去时，步骤区不能还停在"正在规划…"。
+    const _sb = $("#steps");
+    if(_sb && _sb.textContent.includes("正在规划")){ _sb.innerHTML = ""; }
+    $("#runMeta").textContent = "";
     if(queueItemId){
       addNotice("队列里的这条没有发出去，仍保留在待发送队列：" + e.message, "err");
       renderQueue();

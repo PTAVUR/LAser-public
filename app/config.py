@@ -308,11 +308,10 @@ def _flyingmouse_exe() -> Path:
       2. `skills/convert/launcher.json` —— 飞鼠自己在「接入 Agent」里写的
          那份凭证（`{schemaVersion, executable, args}`），照它的约定读，
          用户从别处接过来就能直接用，不用重新配一遍；
-      3. 常见安装位置：本机绿色版、LOCALAPPDATA 与 ProgramFiles 下的标准安装目录。
+      3. 常见安装位置：LOCALAPPDATA 与 ProgramFiles 下的标准安装目录；
+      4. 系统 `PATH`。
 
-    为什么把"本机绿色版"也写进来：它是这台机器上真实存在的那一份，
-    开箱可用比"什么都让用户配"更重要；但**它不是必须的** ——
-    换台机器填个环境变量就行，代码不用改。
+    找不到时返回裸文件名，由技能提示去配置；不返回任何开发机目录。
     """
     raw = (os.getenv("FLYINGMOUSE_EXE") or "").strip().strip('"')
     if raw:
@@ -329,7 +328,7 @@ def _flyingmouse_exe() -> Path:
     except (OSError, ValueError):
         pass                     # 凭证坏了就当没有，继续往下找
 
-    candidates = [Path(r"D:/有用的/文件转换/FlyingMouse Format（飞鼠格式）最新版/FlyingMouse Format.exe")]
+    candidates: list[Path] = []
     for env, *rest in (("LOCALAPPDATA", "Programs"), ("PROGRAMFILES",), ("PROGRAMFILES(X86)",)):
         base = (os.getenv(env) or "").strip()
         if base:
@@ -340,7 +339,12 @@ def _flyingmouse_exe() -> Path:
                 return c
         except OSError:
             continue
-    return candidates[0]
+    import shutil as _shutil
+    found = _shutil.which("FlyingMouse Format.exe")
+    if found:
+        return Path(found)
+    # 都没找到：只返回裸文件名，绝不带开发机目录（由技能提示用户去配置）
+    return Path("FlyingMouse Format.exe")
 
 
 def _find_exe(env_name: str, *candidates: str) -> Path:
@@ -367,7 +371,8 @@ def _find_exe(env_name: str, *candidates: str) -> Path:
     found = _shutil.which(name) if name else None
     if found:
         return Path(found)
-    return Path(candidates[0]) if candidates else Path("")
+    # 都没找到：只返回裸文件名，绝不把某个候选目录当成"本机路径"显示
+    return Path(name) if name else Path("")
 
 
 def _mpv_exe() -> Path:
@@ -379,7 +384,6 @@ def _mpv_exe() -> Path:
     """
     return _find_exe(
         "MPV_EXE",
-        r"D:/有用的/ffmpeg/mpv/mpv.exe",
         r"C:/Program Files/mpv/mpv.exe",
         r"C:/Program Files (x86)/mpv/mpv.exe",
     )
@@ -394,7 +398,6 @@ def _foobar_exe() -> Path:
     """
     return _find_exe(
         "FOOBAR2000_EXE",
-        r"D:/有用的/foobar2000/foobar2000.exe",
         r"C:/Program Files/foobar2000/foobar2000.exe",
         r"C:/Program Files (x86)/foobar2000/foobar2000.exe",
     )

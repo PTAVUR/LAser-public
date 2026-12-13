@@ -88,6 +88,20 @@ def _ensure_bundled_route(cfg) -> Path:
     return dest
 
 
+def _need_exe(label: str, path, env: str) -> tuple[bool, str]:
+    """外部程序检查：只有用户明确配置了路径且文件不存在，才把路径显示出来。
+
+    未配置时返回的是裸文件名（如 `mpv.exe`），不能把某个候选目录当成
+    "本机路径"展示给用户 —— 那是开发者机器上的目录，换台电脑就不存在。
+    """
+    p = Path(path)
+    if p.is_file():
+        return True, ""
+    if str(p.parent) not in ("", "."):
+        return False, f"没找到 {label}：{p}（检查 .env 的 {env}）"
+    return False, f"没找到 {label}；安装后把路径写进 .env 的 {env}"
+
+
 # 技能声明的外部依赖 → 怎么判断满不满足。
 # 新增一类依赖时在这里加一条，并在 skills/README.md 里写清楚。
 _NEED_CHECKS = {
@@ -99,18 +113,12 @@ _NEED_CHECKS = {
     # 格式转换：要找到 FlyingMouse Format 的 exe。它是**第三方开源程序**
     # （GitHub LaoFeng-mouse/flyingmouse-format，非商用许可），本项目只调用它的 CLI，
     # 不打包、不修改。找不到时技能显示"不可用"，其余功能一律不受影响。
-    "flyingmouse": lambda cfg: (
-        Path(cfg.flyingmouse_exe).is_file(),
-        f"没找到格式转换程序：{cfg.flyingmouse_exe}"
-        "（装好后在设置里填 FLYINGMOUSE_EXE，或把它装到默认位置）",
-    ),
+    "flyingmouse": lambda cfg: _need_exe(
+        "格式转换程序", cfg.flyingmouse_exe, "FLYINGMOUSE_EXE"),
     # 音视频处理：mpv 是必需的那一个（探测/裁剪/抓帧全靠它）。
     # foobar2000 只负责"把声音放给用户听"，没装时自动退回 mpv，所以不在这里拦。
-    "media_tools": lambda cfg: (
-        Path(cfg.mpv_exe).is_file(),
-        f"没找到 mpv：{cfg.mpv_exe}"
-        "（装好后在设置里填 MPV_EXE，或把 mpv 加进 PATH）",
-    ),
+    "media_tools": lambda cfg: _need_exe(
+        "mpv", cfg.mpv_exe, "MPV_EXE"),
 }
 
 

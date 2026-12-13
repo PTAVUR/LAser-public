@@ -118,22 +118,22 @@ run_agent(session, task, cfg, registry, sandbox, context, conversation, home_nod
 每写一部分：
 
 ```powershell
-cd F:\LAser
-F:\LAser\.venv\Scripts\python.exe docs\手写主循环\check_executor_shell.py
+cd <LAser 仓库>
+<LAser 仓库>\.venv\Scripts\python.exe docs\手写主循环\check_executor_shell.py
 ```
 
 如果 `app/executor_loop.py` 存在，它默认检查 app 那份；也可以显式：
 
 ```powershell
-F:\LAser\.venv\Scripts\python.exe docs\手写主循环\check_executor_shell.py app\executor_loop.py
+<LAser 仓库>\.venv\Scripts\python.exe docs\手写主循环\check_executor_shell.py app\executor_loop.py
 ```
 
 全部写完后：
 
 ```powershell
-F:\LAser\.venv\Scripts\python.exe -m compileall -q app
-F:\LAser\.venv\Scripts\python.exe -m ruff check app --select F,E9
-F:\LAser\.venv\Scripts\python.exe scripts\selftest.py
+<LAser 仓库>\.venv\Scripts\python.exe -m compileall -q app
+<LAser 仓库>\.venv\Scripts\python.exe -m ruff check app --select F,E9
+<LAser 仓库>\.venv\Scripts\python.exe scripts\selftest.py
 ```
 
 再按下面顺序改 import，验证默认路径：
