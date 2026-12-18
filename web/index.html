@@ -1299,6 +1299,29 @@
     color:var(--ds-brand);cursor:pointer}
   .skill-pop-link:hover{text-decoration:underline}
   .skill-pop-list{max-height:248px;overflow-y:auto;margin:0 -2px;padding:0 2px}
+  /* 斜杠指令浮层：输入 / 弹出，继续输入按命令名/说明收敛；键盘与鼠标都能选 */
+  .slash-pop{
+    position:absolute;left:0;right:0;bottom:calc(100% + 8px);z-index:35;
+    background:var(--ds-bg);border:1px solid var(--ds-line-2);border-radius:var(--ds-r-md);
+    box-shadow:var(--ds-shadow-3);padding:6px;max-height:min(46vh,340px);overflow-y:auto;
+    overscroll-behavior:contain;
+  }
+  .slash-pop.hidden{display:none}
+  .slash-item{
+    display:flex;align-items:baseline;gap:10px;padding:8px 10px;border-radius:var(--ds-r-sm);
+    cursor:pointer;
+  }
+  .slash-item:hover,.slash-item.on{background:var(--ds-brand-50)}
+  .slash-item .si-name{
+    flex:0 0 auto;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;
+    font-size:12px;font-weight:600;color:var(--ds-brand-ink);
+  }
+  .slash-item .si-desc{
+    flex:1 1 auto;min-width:0;font-size:var(--ds-fs-3);color:var(--ds-ink-3);
+    overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+  }
+  .slash-item .si-src{flex:0 0 auto;font-size:10px;color:var(--ds-ink-4)}
+  .slash-empty{padding:10px;font-size:var(--ds-fs-3);color:var(--ds-ink-4)}
   /* ── 模型切换 ──
      按钮放在发送键左边：这是"这一条消息用哪个模型"的问题，离发送最近最符合直觉。
      弹层靠右对齐（.model-pop），否则会从输入框左侧伸出去，飘在技能加号上方。 */
@@ -3718,6 +3741,7 @@ body.ws-resizing{cursor:col-resize;user-select:none}
     </div>
     <div id="hintChips" class="hint-chips"></div>
     <div class="composer">
+      <div id="slashPop" class="slash-pop hidden" role="listbox" aria-label="斜杠指令"></div>
       <textarea id="task" rows="1" placeholder="给 LAser 发消息，例如：分析这批销售数据找出表现最好的品类，出一份报告"></textarea>
       <div class="composer-bar">
         <button id="skillBtn" class="skill-btn" type="button" title="添加文件、技能与更多" aria-haspopup="true" aria-expanded="false">
@@ -17245,6 +17269,162 @@ $("#task").addEventListener("paste", ev=>{
     ]
   });
 });
+
+/* ── 斜杠指令补全（参考 OpenCode 的 prompt autocomplete）────────────
+   输入框以 / 开头时弹出已启用插件的指令；继续输入按命令名/说明过滤，
+   ↑↓ / Enter / Tab / Esc 与鼠标点击都能选。选中只填入 "/命令 "，不直接发送。 */
+const slashState = { all: [], view: [], at: 0, open: false, loadedAt: 0 };
+
+function slashQuery(){
+  const el = $("#task");
+  if(!el){ return null; }
+  const v = String(el.value || "");
+  if(!v.startsWith("/")){ return null; }
+  if(/\s/.test(v)){ return null; }        // 输入到参数部分就收起，不再抢按键
+  return v.slice(1);
+}
+
+function slashMatches(item, q){
+  if(!q){ return true; }
+  const ql = q.toLowerCase();
+  const name = item.name.toLowerCase();
+  if(name.startsWith(ql)){ return true; }
+  const hay = (item.name + " " + item.desc + " " + item.plugin).toLowerCase();
+  let i = 0;
+  for(const ch of hay){
+    if(ch === ql[i]){ i++; }
+    if(i === ql.length){ return true; }
+  }
+  return false;
+}
+
+async function loadSlashCommands(force){
+  if(!force && slashState.all.length){ return slashState.all; }
+  try{
+    const r = await fetch("/api/plugins");
+    const d = await r.json();
+    const cmds = (d && d.commands) || {};
+    slashState.all = Object.keys(cmds).map(name=>({
+      raw: name,
+      name: "/" + name,
+      desc: String((cmds[name] && cmds[name].description) || ""),
+      plugin: String((cmds[name] && cmds[name].plugin) || "")
+    })).sort((a, b)=> a.raw.localeCompare(b.raw));
+    slashState.loadedAt = Date.now();
+  }catch(e){
+    slashState.all = [];
+  }
+  return slashState.all;
+}
+
+function slashRender(){
+  const pop = $("#slashPop");
+  if(!pop){ return; }
+  const q = slashQuery();
+  if(q == null || !slashState.open){ slashClose(); return; }
+  const ql = q.toLowerCase();
+  slashState.view = slashState.all.filter(x=> slashMatches(x, q)).sort((a, b)=>{
+    const ap = a.name.toLowerCase().startsWith("/" + ql) ? 0 : 1;
+    const bp = b.name.toLowerCase().startsWith("/" + ql) ? 0 : 1;
+    return ap - bp || a.raw.localeCompare(b.raw);
+  });
+  if(slashState.at >= slashState.view.length){ slashState.at = 0; }
+  if(!slashState.view.length){
+    pop.innerHTML = '<div class="slash-empty">没有匹配的指令</div>';
+  }else{
+    pop.innerHTML = slashState.view.map((it, i)=>
+      `<div class="slash-item${i === slashState.at ? " on" : ""}" data-slash="${i}" role="option" aria-selected="${i === slashState.at}">`
+      + `<span class="si-name">${esc(it.name)}</span>`
+      + `<span class="si-desc">${esc(it.desc || "插件指令")}</span>`
+      + (it.plugin ? `<span class="si-src">${esc(it.plugin)}</span>` : "")
+      + `</div>`).join("");
+  }
+  pop.classList.remove("hidden");
+}
+
+function slashClose(){
+  slashState.open = false;
+  slashState.view = [];
+  slashState.at = 0;
+  const pop = $("#slashPop");
+  if(pop){ pop.classList.add("hidden"); pop.innerHTML = ""; }
+}
+
+function slashOnInput(){
+  const q = slashQuery();
+  if(q == null){ slashClose(); return; }
+  const wasOpen = slashState.open;
+  slashState.open = true;
+  slashState.at = 0;
+  slashRender();
+  // 首次打开 / 有一会儿没刷新时重新拉取：插件启用、停用、重载后菜单立即跟上
+  if(!wasOpen || !slashState.all.length || Date.now() - (slashState.loadedAt || 0) > 3000){
+    loadSlashCommands(true).then(()=>{
+      if(slashQuery() != null){ slashRender(); }
+    });
+  }
+}
+
+function slashMove(d){
+  const n = slashState.view.length;
+  if(!n){ return; }
+  slashState.at = (slashState.at + d + n) % n;
+  const pop = $("#slashPop");
+  if(!pop){ return; }
+  pop.querySelectorAll(".slash-item").forEach((el, i)=>{
+    const on = i === slashState.at;
+    el.classList.toggle("on", on);
+    el.setAttribute("aria-selected", on ? "true" : "false");
+    if(on){ el.scrollIntoView({ block:"nearest" }); }
+  });
+}
+
+function slashPick(i){
+  const it = slashState.view[i];
+  const el = $("#task");
+  if(!it || !el){ return; }
+  el.value = it.name + " ";
+  el.style.height = "auto";
+  el.focus();
+  try{ el.setSelectionRange(el.value.length, el.value.length); }catch(e){}
+  slashClose();
+  // 走原有 input 链路：同步草稿、输入框高度和后续状态
+  el.dispatchEvent(new Event("input", { bubbles:true }));
+}
+
+function slashKeydown(e){
+  if(!slashState.open){ return false; }
+  if(e.isComposing || e.keyCode === 229){ return false; }   // 输入法选词不拦截
+  const n = slashState.view.length;
+  if(e.key === "ArrowDown"){ if(n){ e.preventDefault(); slashMove(1); } return true; }
+  if(e.key === "ArrowUp"){ if(n){ e.preventDefault(); slashMove(-1); } return true; }
+  if(e.key === "Tab"){ if(n){ e.preventDefault(); slashPick(slashState.at); } return true; }
+  if(e.key === "Enter"){
+    if(n){ e.preventDefault(); e.stopPropagation(); slashPick(slashState.at); return true; }
+    slashClose();
+    return false;              // 没有匹配时保持原行为：按普通消息/未知命令发送
+  }
+  if(e.key === "Escape"){ e.preventDefault(); e.stopPropagation(); slashClose(); return true; }
+  return false;
+}
+
+(function bindSlashMenu(){
+  const pop = $("#slashPop");
+  const el = $("#task");
+  if(!pop || !el){ return; }
+  pop.addEventListener("mousedown", e=> e.preventDefault());   // 点菜单不抢输入框焦点
+  pop.addEventListener("click", e=>{
+    const row = e.target.closest("[data-slash]");
+    if(row){ slashPick(Number(row.dataset.slash)); }
+  });
+  document.addEventListener("click", e=>{
+    if(!slashState.open){ return; }
+    if(e.target.closest("#slashPop") || e.target.closest("#task")){ return; }
+    slashClose();
+  });
+  el.addEventListener("input", slashOnInput);
+  el.addEventListener("click", slashOnInput);
+})();
 
 $("#task").addEventListener("keydown", e=>{
   if(e.key !== "Enter"){ return; }

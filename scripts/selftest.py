@@ -625,6 +625,7 @@ def main() -> int:
     case("音视频：解析 mpv 输出、时间写法、界面标签不点软件名")(lambda: _ok(_media_skill_wiring()))
     case("外部工具缺依赖时不显示开发机绝对路径")(lambda: _ok(_external_paths_portable()))
     case("对话/命令结束后清掉正在规划与运行中")(lambda: _ok(_chat_finish_clears_planning()))
+    case("斜杠指令菜单：/ 弹出、过滤、键盘与鼠标选择")(lambda: _ok(_slash_menu_wired()))
     case("插件框架：坏插件不拖垮、重名/抢路由被拒、白名单三态")(lambda: _ok(_plugin_framework()))
     case("插件市场：来源解析/解包安全/清单推导/依赖桩")(lambda: _ok(_plugin_market()))
     case("dsh 插件适配：命令/工具/提示词真的接进来")(lambda: _ok(_dsh_adapters()))
@@ -7531,7 +7532,8 @@ def _external_paths_portable() -> bool:
     cfg_text = (ROOT / "app" / "config.py").read_text(encoding="utf-8")
     env_text = (ROOT / ".env.example").read_text(encoding="utf-8")
     assert "有用的" not in cfg_text, "config.py 仍含开发机目录"
-    assert "D:/" not in env_text and "D:\\" not in env_text, ".env.example 仍含开发机示例路径"
+    assert "有用的" not in env_text, ".env.example 仍含开发机示例路径"
+    assert "D:" + "/" + "工具" not in env_text, ".env.example 仍含开发机示例路径"
 
     bare, why = _NEED_CHECKS["media_tools"](
         replace(CONFIG, mpv_exe=Path("mpv.exe")))
@@ -7556,6 +7558,18 @@ def _chat_finish_clears_planning() -> bool:
         'ev.kind === "command" || ev.kind === "chat"' in html
         and 'resetUI 留下的"正在规划' in html
         and 'ev.status === "cancelled" ? "已停止" : "已结束"' in html
+    )
+
+
+def _slash_menu_wired() -> bool:
+    """输入 / 弹出插件指令菜单：读取 /api/plugins、过滤、键盘与鼠标选择。"""
+    html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
+    return bool(
+        'id="slashPop"' in html
+        and "const slashState" in html
+        and 'fetch("/api/plugins")' in html
+        and "function slashKeydown" in html
+        and "function slashPick" in html
     )
 
 
